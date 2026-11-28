@@ -2284,21 +2284,66 @@ mod tests {
         out
     }
 
-    /// A tree built by the writer (`crate::tree::apply`) from `drawn_edits`,
-    /// in entries of 1 to 60 edits: a first phase of 30, 150 or 800 edits,
-    /// one delete in twelve, so that pages split; then half as many, one
-    /// delete in two, so that they shrink and join. Its store, and its root
-    /// after each phase (the store keeps every version's pages).
+    /// Edits for a tall tree the writer builds (`written_from`): `n` edits,
+    /// each a delete one time in `deletes`, of a path put before, else a
+    /// put of a small value at a path of one segment: 3,970 bytes `q` and
+    /// two letters. An item and a separator keep such a key whole, about
+    /// four to a page, so a few hundred of them make a tree of five levels
+    /// and more, whose leaves have index pages two and more levels above
+    /// their parent, with separators that deletes and joins leave loose.
+    fn tall_edits(
+        rng: &mut crate::sim::Rng,
+        paths: &[Vec<Vec<u8>>],
+        n: usize,
+        deletes: u32,
+    ) -> Vec<Edit> {
+        let drawn = |rng: &mut crate::sim::Rng| {
+            let mut segment = vec![b'q'; 3970];
+            segment.extend([b'a' + rng.below(26) as u8, b'a' + rng.below(26) as u8]);
+            vec![segment]
+        };
+        let mut out = Vec::with_capacity(n);
+        for _ in 0..n {
+            if rng.one_in(deletes) {
+                let path = match paths.len() {
+                    0 => drawn(rng),
+                    held => paths[rng.below(held as u64) as usize].clone(),
+                };
+                out.push(Edit::delete(path));
+                continue;
+            }
+            let (path, node) = (drawn(rng), Node::Value(vec![1; 10]));
+            out.push(Edit::Put { path, node });
+        }
+        out
+    }
+
+    /// A tree built by the writer (`crate::tree::apply`) from `drawn_edits`:
+    /// `written_from`, its first phase of 30, 150 or 800 edits.
     fn written(rng: &mut crate::sim::Rng) -> (MemStore, [Root; 2]) {
-        let store = MemStore::new(Numbering::Sequential);
         let size = [30, 150, 800][rng.below(3) as usize];
+        written_from(rng, size, drawn_edits)
+    }
+
+    /// A tree built by the writer (`crate::tree::apply`) from the edits
+    /// `drawn` gives (`drawn_edits`, `tall_edits`), in entries of 1 to 60
+    /// edits: a first phase of `size` edits, one delete in twelve, so that
+    /// pages split; then half as many, one delete in two, so that they
+    /// shrink and join. Its store, and its root after each phase (the store
+    /// keeps every version's pages).
+    fn written_from(
+        rng: &mut crate::sim::Rng,
+        size: usize,
+        drawn: fn(&mut crate::sim::Rng, &[Vec<Vec<u8>>], usize, u32) -> Vec<Edit>,
+    ) -> (MemStore, [Root; 2]) {
+        let store = MemStore::new(Numbering::Sequential);
         let (mut root, mut entry, mut paths) = (None, 1, Vec::new());
         let mut roots = Vec::new();
         for (deletes, mut left) in [(12, size), (2, size / 2)] {
             while left > 0 {
                 let n = (1 + rng.below(60) as usize).min(left);
                 left -= n;
-                let edits = drawn_edits(rng, &paths, n, deletes);
+                let edits = drawn(rng, &paths, n, deletes);
                 let mut unit = store.begin().unwrap();
                 let new = crate::tree::apply(&store, &mut unit, root, entry, &edits).unwrap();
                 unit.commit().unwrap();
@@ -2658,6 +2703,40 @@ mod tests {
         );
         assert!(spilled >= 50, "{spilled} spilled separators");
         assert!(joined >= 5, "{joined} trees whose leaves joined");
+        // Tall trees the writer built: the trees above stop at three
+        // levels, where the root is the only page above a leaf's parent,
+        // and a hosted file of a million records has four. Here a leaf's
+        // range is compared with separators two and more levels above its
+        // parent, loose after the second phase's deletes and joins.
+        let (mut versions, mut items, mut tallest, mut five, mut joined) = (0, 0, 0, 0, 0);
+        for t in 0..6 {
+            let (store, roots) = written_from(&mut rng, 800, tall_edits);
+            let mut before = None;
+            for (phase, root) in roots.into_iter().enumerate() {
+                let report = check(&store, root).unwrap();
+                versions += 1;
+                items += report.items;
+                tallest = tallest.max(report.height);
+                five += usize::from(report.height >= 5);
+                joined += usize::from(before.is_some_and(|n| report.leaves < n));
+                before = Some(report.leaves);
+                let t = format!("tall tree {t}, phase {phase}");
+                let tree = Tree::open(&store, root).unwrap();
+                let keys: Vec<Vec<u8>> = tree
+                    .walk::<Vec<u8>>(&[])
+                    .map(|item| item.unwrap_or_else(|e| panic!("{t}: a walk: {e}")))
+                    .map(|item| item.key.into_bytes())
+                    .collect();
+                assert_eq!(keys.len(), report.items);
+                seeks_and_listings(&t, &tree, &keys, &mut rng, true);
+            }
+        }
+        println!(
+            "{versions} tall versions written: {items} items, {five} of five levels or more, the \
+             tallest of {tallest}, {joined} trees with fewer leaves after the deletes"
+        );
+        assert!(five >= 10, "{five} versions of five levels or more");
+        assert!(joined >= 5, "{joined} tall trees whose leaves joined");
     }
 
     /// The leaf pages of the tree at `root`, in key order.
