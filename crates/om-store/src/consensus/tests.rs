@@ -3403,7 +3403,7 @@ fn long_clusters_keep_the_rules_of_consensus() {
 }
 
 /// The planted defects a seed of the default run must find.
-const PLANTS: [Plant; 19] = [
+const PLANTS: [Plant; 27] = [
     Plant::VoteUnflushed,
     Plant::CountOlderTerm,
     Plant::CommitUnchecked,
@@ -3423,29 +3423,31 @@ const PLANTS: [Plant; 19] = [
     Plant::OpenWithoutEmpty,
     Plant::StandWithoutRestart,
     Plant::BlockedKeptAcrossRestart,
-];
-
-/// Planted defects measured but not required, each held by a core-level
-/// test instead: a success past what the leader sent comes only from a
-/// member that lies, which the trust rule leaves out; and a follower that
-/// follows the protocol never refuses for its size an entry it has
-/// acknowledged within one start (it refuses before it takes anything, and
-/// a new start makes the leader forget what it acknowledged).
-const MEASURED: [Plant; 2] = [Plant::CountPastSent, Plant::SizeRefusalAtMatched];
-
-/// The planted breaches of the fence (section 7.5), measured with the
-/// others.
-const FENCE_PLANTS: [Plant; 10] = [
     Plant::FenceGrantsVote,
     Plant::FenceGrantsPreVote,
     Plant::FenceAcknowledges,
     Plant::FenceStands,
-    Plant::FenceServes,
-    Plant::Unfenced,
     Plant::RepairAfterAnswer,
     Plant::RepairClearedByRestart,
     Plant::MarkUnsettled,
     Plant::UnreadableUnrecorded,
+];
+
+/// Planted defects measured but not required, each held by a fixed test
+/// instead: a success past what the leader sent comes only from a member
+/// that lies, which the trust rule leaves out; a follower that follows the
+/// protocol never refuses for its size an entry it has acknowledged within
+/// one start (it refuses before it takes anything, and a new start makes
+/// the leader forget what it acknowledged); a fenced core never leads, so
+/// whether it would serve is reached only by another defect; and the fence
+/// taken away whole is found only through a double fault followed by the
+/// right election, which few seeds draw (its guard is the fixed schedule
+/// of a member that lost an acknowledged entry).
+const MEASURED: [Plant; 4] = [
+    Plant::CountPastSent,
+    Plant::SizeRefusalAtMatched,
+    Plant::FenceServes,
+    Plant::Unfenced,
 ];
 
 /// The checks a planted defect must break, and for a refusal (when the
@@ -3577,9 +3579,12 @@ fn planted_defects_are_found() {
 fn planted_defects_found_by_how_many_seeds() {
     // `OM_PLANT=<name>[,<name>...]` measures those defects alone.
     let only = std::env::var("OM_PLANT").ok();
-    for plant in PLANTS.into_iter().chain(MEASURED).chain(FENCE_PLANTS) {
+    for plant in PLANTS.into_iter().chain(MEASURED) {
         let name = format!("{plant:?}");
-        if only.as_ref().is_some_and(|o| !o.split(',').any(|n| n == name)) {
+        if only
+            .as_ref()
+            .is_some_and(|o| !o.split(',').any(|n| n == name))
+        {
             continue;
         }
         let seeds = seeds(SEEDS);

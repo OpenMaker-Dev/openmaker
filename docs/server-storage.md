@@ -5358,9 +5358,9 @@ Nor is a run failed where the survivors free of a repair their disks
 record are fewer than a majority of all members: no leader can be
 elected.
 
-Nineteen planted defects (`consensus::Plant`) each name the checks they
-must break, and a seed of the default run must find each one by one of
-them. A leader counting a success of an earlier term is thin: it needs
+Twenty-seven planted defects (`consensus::Plant`) each name the checks
+they must break, and a seed of the default run must find each one by one
+of them. A leader counting a success of an earlier term is thin: it needs
 the returning-leader history and then an acknowledgement past the new
 `empty`, and only 5 seeds of 240 find it (the first 15). Under round 4's
 schedules no seed of the default run found it, and a search pinned to its
@@ -5394,21 +5394,42 @@ hand and fails with the plant in. The plants:
 - a member that stands without restarting its election timer (the
   election check);
 - a leader that keeps a follower blocked when it starts again with a
-  larger limit (the progress check, in the steady phase).
+  larger limit (the progress check, in the steady phase);
+- a fenced member that grants a vote, that grants a pre-vote, and that
+  takes its leader's entries and acknowledges them (the fenced answer
+  check; taking entries past an unreadable end, its log refuses them
+  first, now and then);
+- a fenced member that stands when its timer runs out (the fenced role
+  check);
+- a passed-over copy with no whole batch after the marker whose mark is
+  removed with no record and no fence (the sign check);
+- a repair recorded only once the member has answered another member, a
+  record cleared by a start that finds no sign, and an unreadable end
+  that fences its own start and is never recorded (the fence kept check:
+  a crash in the window before the late record, the start after, and a
+  start that reads the place again).
 
-Two are measured but cannot be found, and a core-level test holds each:
-a leader counting a success past what it sent (only a member that lies
+Four are measured but not required, and a fixed test holds each: a
+leader counting a success past what it sent (only a member that lies
 claims more than it was sent), and a leader taking a size refusal of an
 entry the follower acknowledged (a follower that follows the protocol
 refuses before it takes anything, and a new start makes the leader forget
-what it acknowledged, so it never sends one). The checks that a leader keeps
+what it acknowledged, so it never sends one), each held at the level of
+the core; a fenced member that serves, which no seed can reach, since a
+fenced core never leads, and which a core-level test holds; and the fence
+taken away whole (the member's open records the possible loss as a single
+server does and goes on, as before part 2), run with the fence's own
+checks off so that the checks of consensus must find what it costs. That
+needs a double fault followed by the right election, and @UNFENCED@; its
+guard is the fixed schedule below. The checks that a leader keeps
 its entries, that logs match, that states are equal, that held views
 keep reading and that every server starts have no planted defect. Nor
 are four rules checked whose breach only disturbs on these disks: a
 pre-vote that raises the asker's term, a pre-vote granted while hearing
 from a leader, a leader that keeps leading without a majority, and the
-start count ignored, which becomes unsafe where flushed copies can be
-lost, with repair. Fixed schedules check, at the level of the core or on
+start count ignored, which only lengthens the time a leader counts a copy
+a restart lost: safety rests on the fence (section 7.1, "A restart that
+loses a flushed, acknowledged entry"). Fixed schedules check, at the level of the core or on
 the members themselves, a reply that answers no request or claims more
 than was sent, every check of a message's shape (one message breaking
 each relation of section 7.1's list alone, which changes nothing, the
@@ -5443,8 +5464,27 @@ where the first wins and the other's timer runs out with a grant on its
 way (caught with the timer not restarted on standing; without that
 plant every check holds), and the checker's own hand-built
 cases for the commit record, an acknowledgement at the base and an unconfirmed report of
-behind. Checks 1, 2, 5 to 9, 12 and 13,
-and check 10's repair, are not run on a cluster yet.
+behind; and part 2's: a member that acknowledged entry 3, which its
+leader committed with it, loses its newest copy of `state` and entry 3's
+batch at a restart while the leader is down; without the fence it is
+elected with the third member's vote, neither holding entry 3 (the
+completeness check), and with it no leader is elected until the old
+leader returns, which then leads and commits with the third member (one
+fenced member of three costs nothing); then the third member's start
+finds an unreadable end too, and with two of three fenced nothing more
+is committed, no leader is elected once the leader starts again, and
+nothing committed is lost. The repair outlasts a crash at every step of
+the open that records it, each settled three ways: after a passed-over
+copy with no whole batch the copy the next open reads holds the mark or
+the record and that open is fenced; after an unreadable end the next open
+is fenced while the place cannot be read, and once it reads, exactly
+when the crashed open had made its record durable, judging the log as it
+reads it otherwise. A fenced core refuses a vote and a pre-vote, records
+a higher term, answers an append with `Fenced` taking nothing, does not
+stand and does not serve; a leader takes `Fenced` only for an append it
+sent, reports the member and sends it only empty heartbeats until it
+starts again. Checks 1, 2, 5 to 9, 12 and 13 are not run on a cluster
+yet, and of check 10 only the fence is: leaving repair is not built.
 
 **Both engines behind one server.** Every server test runs against both
 engines, and generated request sequences are sent to both through the real
