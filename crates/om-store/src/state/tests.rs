@@ -1511,10 +1511,7 @@ fn a_version_1_copy_is_read_with_no_cuts() {
         copy.extend_from_slice(hash.as_ref());
         copy
     };
-    assert!(matches!(
-        decode(&as_version(3)),
-        Err(Invalid::Malformed)
-    ));
+    assert!(matches!(decode(&as_version(3)), Err(Invalid::Malformed)));
     assert!(matches!(
         decode(&as_version(4)),
         Ok(Decoded::Valid(20, v, _)) if v.repair == unknown

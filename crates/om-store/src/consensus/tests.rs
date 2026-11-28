@@ -1427,7 +1427,10 @@ impl World {
             Body::PreVote { .. } | Body::Vote { .. } => {
                 return Err(self.fail(
                     Check::FenceStand,
-                    format!("member {i}, fenced, asked for a vote in round {}", m.term + 1),
+                    format!(
+                        "member {i}, fenced, asked for a vote in round {}",
+                        m.term + 1
+                    ),
                 ));
             }
             _ => return Ok(()),
@@ -1962,16 +1965,22 @@ impl World {
         let node = &mut self.nodes[i];
         // A place stays only where nothing writes over it: in `state`, or in
         // the log of a fenced member, which appends nothing.
-        let stays = node.bad.as_ref().is_some_and(|(path, _)| {
-            path == crate::state::FILE || node.fenced_at.is_some()
-        });
+        let stays = node
+            .bad
+            .as_ref()
+            .is_some_and(|(path, _)| path == crate::state::FILE || node.fenced_at.is_some());
         if node.bad.is_some() && (!stays || r.one_in(2)) {
             node.bad = None;
         }
-        let odds = if node.acked { 2 } else { 10 };
+        let acked = node.acked;
         node.acked = false;
-        if node.bad.is_none() && r.one_in(odds) {
-            let shape = r.below(6);
+        if node.bad.is_none() && r.one_in(if acked { 2 } else { 10 }) {
+            // After an acknowledgement, mostly a lost advance with its batch.
+            let shape = if acked && r.one_in(2) {
+                [2, 3, 5][r.below(3) as usize]
+            } else {
+                r.below(6)
+            };
             let tail = r.below(3);
             node.sim.set_rates(Rates::default());
             let done = injure(&node.sim, shape, tail, node.seen_published);
@@ -3170,9 +3179,13 @@ fn batches_in(seg: &[u8]) -> Vec<(u64, u64, u64, u64)> {
     let mut at = 128usize;
     let u64_at = |i: usize| u64::from_le_bytes(seg[i..i + 8].try_into().unwrap());
     while at + 136 <= seg.len() && seg[at..at + 8] == *b"OMBATCH\0" {
-        let count = u64::from(u32::from_le_bytes(seg[at + 12..at + 16].try_into().unwrap()));
+        let count = u64::from(u32::from_le_bytes(
+            seg[at + 12..at + 16].try_into().unwrap(),
+        ));
         let (first, len) = (u64_at(at + 16), u64_at(at + 24));
-        let Some(end) = (at as u64).checked_add(136 + len).filter(|e| *e <= seg.len() as u64)
+        let Some(end) = (at as u64)
+            .checked_add(136 + len)
+            .filter(|e| *e <= seg.len() as u64)
         else {
             break;
         };
@@ -3245,7 +3258,10 @@ fn injure(sim: &Sim, shape: u64, tail: u64, published: u64) -> Option<Injured> {
     let mut bad = None;
     if hits_state {
         if unreadable {
-            bad = Some((crate::state::FILE.to_owned(), (newest * crate::state::SLOT + 100) as u64));
+            bad = Some((
+                crate::state::FILE.to_owned(),
+                (newest * crate::state::SLOT + 100) as u64,
+            ));
         } else {
             crate::store::tests::damage_newest_state(sim);
         }
@@ -5150,6 +5166,11 @@ fn a_message_that_breaks_one_relation_changes_nothing() {
         ("too_large_term", l, too_large(1, 4, 2048)),
         ("too_large_index", l, too_large(2, 3, 2048)),
         ("too_large_size", l, too_large(2, 4, 1024)),
+        (
+            "fenced_term",
+            l,
+            message(3, 1, 1, Body::Fenced { echo: echo(3) }),
+        ),
     ];
     let receivers = [follower, leader, precandidate];
     for (relation, to, m) in cases {
@@ -5505,4 +5526,434 @@ fn a_vote_asked_in_the_opening_election_is_judged_after_it_ends() {
     eprintln!("planted: {failure}");
     assert_eq!(failure.check, Check::Election, "{failure}");
     run(None).unwrap();
+}
+
+/// A change of one leaf at `k`, for the fixed schedules.
+fn put(k: &[u8]) -> Payload {
+    Payload::Change(Change {
+        edits: vec![Edit::leaf(vec![k.to_vec()], b"v".to_vec())],
+        ..Change::default()
+    })
+}
+
+/// Of three members, B acknowledges entry 3 and A commits it with B, C not
+/// having it; B's power fails right after its acknowledgement, and the
+/// fault drawn at its start is shape `shape` of [`injure`]: 2, its newest
+/// copy of `state` (the marker's advance over entry 3) damaged and entry
+/// 3's batch emptied, so that it lost what it acknowledged; 4, a place
+/// right after entry 3's batch that cannot be read, which loses nothing.
+/// Returns the world with B down and A up, B's place that fails reads
+/// set.
+fn acknowledged_then_lost(plant: Option<Plant>, shape: u64) -> Result<World, Failure> {
+    let (a, b, c) = (0, 1, 2);
+    let mut w = World::scripted(3, plant);
+    w.win(a, &[b, c])?;
+    w.exchange(a, &[b, c])?;
+    let added = FileEvent::Added {
+        name: b"f".to_vec(),
+        flags: 0,
+        page0: vec![7; 16],
+    };
+    w.write(a, Payload::File(added))?;
+    w.exchange(a, &[b, c])?;
+    // A heartbeat gives both A's committed position.
+    w.tick_member(a, w.timing.1)?;
+    w.exchange(a, &[b, c])?;
+    // Entry 3 reaches B only.
+    w.write(a, put(b"k"))?;
+    w.take(|m, f, t| f == a && t == c && matches!(m.body, Body::Append { .. }));
+    w.pass(|m, f, t| f == a && t == b && matches!(m.body, Body::Append { .. }))?;
+    // B's power fails right after it acknowledged; A counts the
+    // acknowledgement and commits entry 3.
+    w.nodes[b].sim.crash(Fates::KeepAll);
+    w.nodes[b].member = None;
+    w.nodes[b].down_until = u64::MAX;
+    w.pass(|_, f, t| f == b && t == a)?;
+    assert_eq!(w.core_of(a).committed(), 3);
+    assert_eq!(w.oracle.max(), 3);
+    // What B's next start finds.
+    w.nodes[b].sim.restart();
+    let injured = injure(&w.nodes[b].sim, shape, 2, 0);
+    match shape {
+        2 => assert!(
+            matches!(injured, Some((Some(false), Some(2), None))),
+            "{injured:?}"
+        ),
+        _ => {
+            let Some((None, None, Some(place))) = injured else {
+                panic!("{injured:?}");
+            };
+            w.nodes[b].bad = Some(place);
+        }
+    }
+    Ok(w)
+}
+
+/// The fence's purpose (section 7.5): B, having lost entry 3 that it
+/// acknowledged and A committed, starts again while A is down. Without the
+/// fence B and C, neither holding entry 3, elect one of them (the
+/// completeness check: B is elected with C's vote). With it, no leader is elected without A; A, back,
+/// leads with C and commits, reporting B fenced, so one fenced member of
+/// three costs nothing. Then C's start finds an unreadable end too: with two
+/// of three fenced nothing more commits, no leader is elected once A starts
+/// again, and every check holds.
+#[test]
+fn a_member_that_lost_an_acknowledged_entry_helps_elect_no_leader_without_it() {
+    let (a, b, c) = (0, 1, 2);
+    let start = |plant| -> Result<World, Failure> {
+        let mut w = acknowledged_then_lost(plant, 2)?;
+        w.nodes[a].member = None;
+        w.nodes[a].down_until = u64::MAX;
+        w.take(|_, f, t| f == a || t == a);
+        w.open(b)?;
+        Ok(w)
+    };
+    let mut planted = start(Some(Plant::Unfenced)).unwrap();
+    let election = planted.timing.0;
+    let failure = planted
+        .run_until(20 * election, |w| w.leading().is_some())
+        .expect_err("without the fence, a leader is elected without entry 3");
+    eprintln!("{failure}");
+    assert_eq!(failure.check, Check::Completeness, "{failure}");
+
+    let mut w = start(None).unwrap();
+    assert!(w.core_of(b).repair().is_some());
+    assert!(!w
+        .run_until(20 * election, |w| w.leading().is_some())
+        .unwrap());
+    // A starts again, leads with C, and commits; B answers it fenced.
+    w.nodes[a].down_until = 0;
+    let serving = |w: &World| w.leading().is_some_and(|l| w.core_of(l).serving());
+    assert!(w.run_until(20 * election, serving).unwrap());
+    assert_eq!(w.leading(), Some(a));
+    assert!(w.nodes[a]
+        .member
+        .as_mut()
+        .unwrap()
+        .propose(2, put(b"after")));
+    w.drain(a).unwrap();
+    let target = w.core_of(a).last().index;
+    let committed = |w: &World| w.core_of(a).committed() >= target;
+    assert!(w.run_until(20 * election, committed).unwrap());
+    assert_eq!(w.core_of(a).fenced(), vec![w.ids[b]]);
+    assert!(w.core_of(b).repair().is_some());
+    // C's next start finds an unreadable end: two of three fenced.
+    w.nodes[c].member = None;
+    w.nodes[c].sim.crash(Fates::KeepAll);
+    w.nodes[c].sim.restart();
+    let injured = injure(&w.nodes[c].sim, 4, 0, 0);
+    let Some((None, None, Some(place))) = injured else {
+        panic!("{injured:?}");
+    };
+    w.nodes[c].bad = Some(place);
+    w.open(c).unwrap();
+    assert!(w.core_of(c).repair().is_some());
+    let held = w.oracle.max();
+    assert!(w.nodes[a]
+        .member
+        .as_mut()
+        .unwrap()
+        .propose(2, put(b"stuck")));
+    w.drain(a).unwrap();
+    assert!(!w
+        .run_until(20 * election, |w| w.oracle.max() > held)
+        .unwrap());
+    // A stops and starts again: nothing can be elected.
+    w.restart(a).unwrap();
+    assert!(!w
+        .run_until(20 * election, |w| w.leading().is_some())
+        .unwrap());
+    assert!(w.majority_fenced(&w.up()));
+    assert_eq!(w.oracle.max(), held);
+    w.check_entry(a, held, Check::Completeness, "kept").unwrap();
+}
+
+/// Member B's open in [`acknowledged_then_lost`]'s world, with its disk's
+/// place that fails reads, if any.
+fn open_member(w: &World, i: usize) -> Result<(Member, Opened), MemberError> {
+    let node = &w.nodes[i];
+    let fs: Arc<dyn crate::sys::Fs> = match &node.bad {
+        Some(place) => {
+            let flaky = crate::store::tests::Flaky::new(&node.sim);
+            *flaky.bad.lock().unwrap() = Some(place.clone());
+            Arc::new(flaky)
+        }
+        None => Arc::new(node.sim.fs()),
+    };
+    Member::open(fs, w.setup.store, w.config(i))
+}
+
+/// What the copy of `state` the next open reads holds of the fence: its
+/// mark, or a copy it will pass over (and so mark again), and its repair
+/// (format section 1.3).
+fn fence_on_disk(sim: &Sim) -> (bool, bool) {
+    let image = sim.image();
+    let state = image
+        .iter()
+        .find(|(p, _)| p == crate::state::FILE)
+        .and_then(|(_, b)| b.clone())
+        .unwrap();
+    let copies = crate::state::copies_in(&state);
+    let passed_over = copies.iter().any(|c| c.is_none());
+    let read = copies
+        .into_iter()
+        .flatten()
+        .max_by_key(|(number, _)| *number)
+        .unwrap()
+        .1;
+    (read.mark.is_some() || passed_over, read.repair.is_some())
+}
+
+/// The repair outlasts a crash at every step of the open that records it
+/// (section 7.5), each settled three ways. After a passed-over copy with no
+/// whole batch after the marker, every crash leaves the mark or the record
+/// in the copy the next open reads, and that open is fenced. After an
+/// unreadable end, the next open is fenced while the place cannot be read;
+/// once it reads, the open is fenced exactly when the crashed one had made
+/// its record durable, and otherwise judges the log as it reads it, the
+/// batch after entry 2 there.
+#[test]
+fn the_repair_outlasts_a_crash_at_every_step_of_the_open_that_records_it() {
+    let b = 1;
+    for shape in [2, 4] {
+        let steps = {
+            let w = acknowledged_then_lost(None, shape).unwrap();
+            w.nodes[b].sim.restart();
+            let begin = w.nodes[b].sim.steps();
+            let (member, _) = open_member(&w, b).unwrap();
+            assert!(member.core().repair().is_some());
+            w.nodes[b].sim.steps() - begin
+        };
+        let mut fenced_after_healing = [0u64; 2];
+        for step in 1..=steps {
+            for fates in [Fates::KeepAll, Fates::LoseAll, Fates::Drawn] {
+                for healed in [false, true] {
+                    if shape == 2 && healed {
+                        continue;
+                    }
+                    let mut w = acknowledged_then_lost(None, shape).unwrap();
+                    let sim = w.nodes[b].sim.clone();
+                    sim.restart();
+                    sim.set_crash_fates(fates);
+                    sim.place(sim.steps() + step, Fault::Crash);
+                    let crashed = open_member(&w, b);
+                    assert!(
+                        sim.halted(),
+                        "shape {shape}, step {step}: {:?}",
+                        crashed.err()
+                    );
+                    drop(crashed);
+                    sim.restart();
+                    sim.set_crash_fates(Fates::Drawn);
+                    let (mark, recorded) = fence_on_disk(&sim);
+                    if shape == 2 {
+                        assert!(mark || recorded, "shape {shape}, step {step}");
+                    }
+                    if healed {
+                        w.nodes[b].bad = None;
+                    }
+                    let (member, opened) = open_member(&w, b).unwrap();
+                    let fenced = member.core().repair().is_some();
+                    if healed {
+                        assert_eq!(fenced, recorded, "step {step}");
+                        fenced_after_healing[usize::from(fenced)] += 1;
+                        if !fenced {
+                            // Read as it is: the batch after entry 2 is there.
+                            assert!(opened.log.unreadable_end.is_none());
+                            assert_eq!(member.core().durable().index, 3, "step {step}");
+                        }
+                    } else {
+                        assert!(fenced, "shape {shape}, step {step}");
+                        assert!(member.store.repair_record().is_some());
+                    }
+                }
+            }
+        }
+        if shape == 4 {
+            // Both outcomes were reached.
+            assert!(
+                fenced_after_healing.iter().all(|n| *n > 0),
+                "{fenced_after_healing:?}"
+            );
+        }
+    }
+}
+
+/// A fenced core (section 7.5): it refuses a pre-vote and a vote, takes and
+/// records a higher term, answers an append with `Fenced` and takes nothing
+/// of it, does not stand when its timer runs out, and does not serve even
+/// as a leader. Planted, it serves: no seed can find that, since a fenced
+/// core never leads, so this test holds it.
+#[test]
+fn a_fenced_core_votes_acknowledges_stands_and_serves_for_nothing() {
+    let fenced = |plant| {
+        let mut core = core_of(3, &[1, 1], 1);
+        core.repair = Some(Repair { required_end: None });
+        core.cfg.plant = plant;
+        core
+    };
+    let message = |term, body| Message {
+        from: id(1),
+        to: id(3),
+        term,
+        start: 1,
+        body,
+    };
+    let last = Pos { index: 2, term: 1 };
+    let mut f = fenced(None);
+    let out = f.receive(message(1, Body::PreVote { round: 2, last }));
+    assert!(
+        matches!(
+            &out[..],
+            [Action::Send(Message {
+                body: Body::PreVoteReply { granted: false, .. },
+                ..
+            })]
+        ),
+        "{out:?}"
+    );
+    let out = f.receive(message(2, Body::Vote { last }));
+    assert!(
+        matches!(
+            &out[..],
+            [
+                Action::SaveTerm {
+                    term: 2,
+                    vote: None
+                },
+                Action::Send(Message {
+                    body: Body::VoteReply { granted: false },
+                    ..
+                })
+            ]
+        ),
+        "{out:?}"
+    );
+    let entry = Wire {
+        index: 3,
+        term: 3,
+        kind: crate::entry::Kind::Empty.code(),
+        file: 0,
+        payload: Vec::new(),
+        hash: [0; 32],
+    };
+    let append = Body::Append {
+        prev: last,
+        entries: vec![entry],
+        committed: 3,
+    };
+    let out = f.receive(message(3, append));
+    let echo = Echo {
+        term: 3,
+        start: 1,
+        prev: 2,
+    };
+    assert_eq!(
+        out,
+        vec![
+            Action::SaveTerm {
+                term: 3,
+                vote: None
+            },
+            Action::Send(Message {
+                from: id(3),
+                to: id(1),
+                term: 3,
+                start: 1,
+                body: Body::Fenced { echo },
+            }),
+        ]
+    );
+    assert_eq!(
+        (f.last().index, f.committed(), f.leader()),
+        (2, 0, Some(id(1)))
+    );
+    for _ in 0..100 {
+        assert!(f.tick().is_empty());
+        assert_eq!(f.role(), Role::Follower);
+    }
+    f.role = Role::Leader;
+    assert!(!f.serving());
+    // Planted, each rule gives way.
+    let mut g = fenced(Some(Plant::FenceServes));
+    g.role = Role::Leader;
+    assert!(g.serving());
+    let mut g = fenced(Some(Plant::FenceGrantsPreVote));
+    let out = g.receive(message(1, Body::PreVote { round: 2, last }));
+    assert!(matches!(
+        &out[..],
+        [Action::Send(Message {
+            body: Body::PreVoteReply { granted: true, .. },
+            ..
+        })]
+    ));
+    let mut g = fenced(Some(Plant::FenceStands));
+    assert!((0..100).any(|_| !g.tick().is_empty()));
+}
+
+/// A leader takes `Fenced` only for an append it sent that follower: then
+/// it reports the follower, hears it, and sends it only empty heartbeats
+/// while the other follower gets the entries, until the follower starts
+/// again (section 7.1, "Repair, as built").
+#[test]
+fn a_leader_reports_a_fenced_follower_and_sends_it_nothing() {
+    let mut a = core_of(1, &[1, 1, 1], 1);
+    let sent = elect(&mut a, id(2));
+    let term = a.term();
+    let (_, prev, _, _) = sent.iter().copied().find(|s| s.0 == id(3)).unwrap();
+    let fenced = |start, echo_term, echo_start, prev| Message {
+        from: id(3),
+        to: id(1),
+        term,
+        start,
+        body: Body::Fenced {
+            echo: Echo {
+                term: echo_term,
+                start: echo_start,
+                prev,
+            },
+        },
+    };
+    // Answering no append it sent: another term or start of the leader, or
+    // an entry past what it sent.
+    for m in [
+        fenced(1, term - 1, 1, prev.index),
+        fenced(1, term, 9, prev.index),
+        fenced(1, term, 1, prev.index + 5),
+    ] {
+        assert!(a.receive(m).is_empty());
+    }
+    assert!(a.fenced().is_empty());
+    assert!(a.receive(fenced(1, term, 1, prev.index)).is_empty());
+    assert_eq!(a.fenced(), vec![id(3)]);
+    // B commits the leader's `empty`; the leader serves and writes.
+    recv(&mut a, reply(2, term, prev.index, Some(4), 4));
+    a.published_to(4);
+    assert!(a.serving());
+    let out = a.propose(4, put(b"k")).unwrap();
+    let out = {
+        assert!(matches!(
+            out[..],
+            [Action::Propose { .. }, Action::Flush { .. }]
+        ));
+        let flushed = a.flushed(Pos { index: 5, term });
+        sends(&mut a, &flushed)
+    };
+    assert_eq!(out.iter().map(|s| s.0).collect::<Vec<_>>(), vec![id(2)]);
+    // A heartbeat to it carries nothing.
+    let beats: Vec<_> = (0..2)
+        .flat_map(|_| {
+            let out = a.tick();
+            sends(&mut a, &out)
+        })
+        .collect();
+    let to_c: Vec<_> = beats.into_iter().filter(|s| s.0 == id(3)).collect();
+    assert!(!to_c.is_empty(), "{to_c:?}");
+    assert!(to_c
+        .iter()
+        .all(|(_, prev, first, last)| *last < *first && prev.index == first - 1));
+    assert_eq!(a.fenced(), vec![id(3)]);
+    // It starts again: forgotten.
+    a.receive(fenced(2, term, 1, prev.index));
+    assert!(a.fenced().is_empty());
 }
