@@ -2325,17 +2325,18 @@ mod tests {
         written_from(rng, size, drawn_edits)
     }
 
+    /// What draws the edits of a tree the writer builds (`written_from`):
+    /// `drawn_edits` or `tall_edits`, given the paths put so far, how many
+    /// edits to draw and one delete in how many.
+    type Drawn = fn(&mut crate::sim::Rng, &[Vec<Vec<u8>>], usize, u32) -> Vec<Edit>;
+
     /// A tree built by the writer (`crate::tree::apply`) from the edits
     /// `drawn` gives (`drawn_edits`, `tall_edits`), in entries of 1 to 60
     /// edits: a first phase of `size` edits, one delete in twelve, so that
     /// pages split; then half as many, one delete in two, so that they
     /// shrink and join. Its store, and its root after each phase (the store
     /// keeps every version's pages).
-    fn written_from(
-        rng: &mut crate::sim::Rng,
-        size: usize,
-        drawn: fn(&mut crate::sim::Rng, &[Vec<Vec<u8>>], usize, u32) -> Vec<Edit>,
-    ) -> (MemStore, [Root; 2]) {
+    fn written_from(rng: &mut crate::sim::Rng, size: usize, drawn: Drawn) -> (MemStore, [Root; 2]) {
         let store = MemStore::new(Numbering::Sequential);
         let (mut root, mut entry, mut paths) = (None, 1, Vec::new());
         let mut roots = Vec::new();
