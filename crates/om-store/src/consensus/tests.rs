@@ -156,6 +156,17 @@ enum Check {
     Election,
     /// The cluster did not settle once the faults stopped.
     Settle,
+    /// A fenced member (section 7.5) sent a vote grant, a pre-vote grant or
+    /// an acknowledgement.
+    FenceAnswer,
+    /// A fenced member stood for election, led or served.
+    FenceStand,
+    /// A member that was fenced at an earlier start came up unfenced: its
+    /// repair did not outlast a restart or a crash.
+    FenceKept,
+    /// A member's open found a sign that it may have lost what it
+    /// acknowledged, and the member came up unfenced.
+    FenceFound,
 }
 
 /// A failed check, with what the simulator saw.
@@ -242,6 +253,30 @@ struct Coverage {
     /// until the steady phase, and the size refusals sent.
     small_limit: u64,
     size_refusals: u64,
+    /// Schedules that draw the faults that lead to repair, and those faults
+    /// by kind: a copy of `state` damaged, or unreadable, at a start; with
+    /// the log's tail damaged, cut short or missing its last batch; a place
+    /// at the log's end that cannot be read.
+    repair_schedules: u64,
+    state_damaged: u64,
+    state_unreadable: u64,
+    tail_damaged: u64,
+    tail_torn: u64,
+    tail_missing: u64,
+    end_unreadable: u64,
+    /// Opens that found each sign (section 7.5), and that came up fenced.
+    signs_lost_batch: u64,
+    signs_unreadable_end: u64,
+    fenced_opens: u64,
+    /// `Fenced` answers sent.
+    fenced_answers: u64,
+    /// Members fenced when the cluster settled; ends in which a majority
+    /// was fenced, so that no leader could be elected; and ends with a
+    /// minority down for good in which the rest could not commit for the
+    /// fences among them.
+    fenced_at_end: u64,
+    majority_fenced: u64,
+    minority_fenced: u64,
 }
 
 impl Coverage {
@@ -283,6 +318,20 @@ impl Coverage {
         self.leaderless_tenths = self.leaderless_tenths.max(o.leaderless_tenths);
         self.small_limit += o.small_limit;
         self.size_refusals += o.size_refusals;
+        self.repair_schedules += o.repair_schedules;
+        self.state_damaged += o.state_damaged;
+        self.state_unreadable += o.state_unreadable;
+        self.tail_damaged += o.tail_damaged;
+        self.tail_torn += o.tail_torn;
+        self.tail_missing += o.tail_missing;
+        self.end_unreadable += o.end_unreadable;
+        self.signs_lost_batch += o.signs_lost_batch;
+        self.signs_unreadable_end += o.signs_unreadable_end;
+        self.fenced_opens += o.fenced_opens;
+        self.fenced_answers += o.fenced_answers;
+        self.fenced_at_end += o.fenced_at_end;
+        self.majority_fenced += o.majority_fenced;
+        self.minority_fenced += o.minority_fenced;
     }
 }
 
@@ -312,6 +361,15 @@ struct Node {
     /// In the opening election, the members whose pre-vote grant it last
     /// counted though grant or request did not go under that delay.
     unruled: BTreeSet<ServerId>,
+    /// The tick of the first start at which it came up fenced or found a
+    /// sign that it may have lost what it acknowledged (section 7.5): it
+    /// is fenced at every start from then on.
+    fenced_at: Option<u64>,
+    /// A place of its disk that fails every read, for its next start.
+    bad: Option<(String, u64)>,
+    /// The last message it sent was an acknowledgement: a fault at its next
+    /// start is drawn more often, where a lost write matters.
+    acked: bool,
 }
 
 /// The simulator's own record (module docs): the committed entries, entry
@@ -491,6 +549,12 @@ struct World {
     /// phase, when it starts again with the cluster's (an operator's
     /// mistake and its correction, section 7.1).
     small: Option<usize>,
+    /// Whether the schedule draws the faults that lead to repair (section
+    /// 7.5), at a member's start, from a stream of its own.
+    repair: Option<Rng>,
+    /// Whether the checks of the fence are made: not with the fence planted
+    /// away, where the checks of consensus must find what it costs.
+    judge_fence: bool,
     /// Power losses right after a member answered a vote or an append,
     /// the window in which the answer must already be durable.
     after_answer: u64,
@@ -536,6 +600,13 @@ impl World {
             let mut r = Rng::stream(seed, 11);
             r.one_in(5).then(|| r.below(setup.members as u64) as usize)
         };
+        // One schedule in three draws the faults that lead to repair, from
+        // a stream of its own, so that the others are the schedules they
+        // would be without them.
+        let repair = {
+            let mut r = Rng::stream(seed, 13);
+            r.one_in(3).then(|| Rng::stream(seed, 14))
+        };
         let mut rng = Rng::stream(seed, 7);
         // One schedule in three churns leaders: short timeouts, one entry
         // an append, and new leaders often cut off (Raft's figure 8).
@@ -569,6 +640,12 @@ impl World {
             opening: BTreeSet::new(),
             ruled: BTreeSet::new(),
             small,
+            judge_fence: setup.plant != Some(Plant::Unfenced),
+            cov: Coverage {
+                repair_schedules: u64::from(repair.is_some()),
+                ..Coverage::default()
+            },
+            repair,
             after_answer: 0,
             after_append: 0,
             rng,
@@ -587,7 +664,6 @@ impl World {
             },
             client: Client::default(),
             views: Vec::new(),
-            cov: Coverage::default(),
         };
         for (i, sim) in sims.into_iter().enumerate() {
             let fs: Arc<dyn crate::sys::Fs> = Arc::new(sim.fs());
@@ -608,6 +684,9 @@ impl World {
                 up_since: 0,
                 answering: None,
                 unruled: BTreeSet::new(),
+                fenced_at: None,
+                bad: None,
+                acked: false,
             });
         }
         Ok(w)
@@ -685,6 +764,12 @@ impl World {
             if self.nodes[i].member.is_none() {
                 self.open(i)?;
             }
+        }
+        // With a majority fenced no leader can be elected (section 7.5):
+        // the phase has nothing to judge but what every step checks.
+        if self.majority_fenced(&self.up()) {
+            self.cov.steady_judged += 1;
+            return Ok(());
         }
         self.writing = true;
         self.leaderless = None;
@@ -920,6 +1005,16 @@ impl World {
                     if matches!(m.body, Body::AppendTooLarge { .. }) {
                         self.cov.size_refusals += 1;
                     }
+                    if matches!(m.body, Body::Fenced { .. }) {
+                        self.cov.fenced_answers += 1;
+                    }
+                    self.nodes[i].acked = matches!(
+                        m.body,
+                        Body::AppendReply {
+                            matched: Some(_),
+                            ..
+                        }
+                    );
                     answered = match m.body {
                         Body::VoteReply { granted: true } => 6,
                         Body::AppendReply {
@@ -1179,6 +1274,7 @@ impl World {
     /// log and not ending before its committed position; an acknowledgement
     /// is at or before the durable entry.
     fn check_answer(&self, i: usize, m: &Message) -> Outcome {
+        self.check_fenced_answer(i, m)?;
         let store = &self.nodes[i].member.as_ref().unwrap().store;
         let (term, vote) = store.saved_term();
         let (durable, durable_term, _) = store.durable_entry();
@@ -1303,6 +1399,40 @@ impl World {
             _ => {}
         }
         Ok(())
+    }
+
+    /// Whether member `i` is fenced (section 7.5): its core says so, or it
+    /// was at an earlier start, which nothing undoes yet.
+    fn fenced(&self, i: usize) -> bool {
+        self.nodes[i].fenced_at.is_some()
+            || self.nodes[i]
+                .member
+                .as_ref()
+                .is_some_and(|m| m.core.repair().is_some())
+    }
+
+    /// A fenced member sends no vote grant, no pre-vote grant and no
+    /// acknowledgement, and asks for no vote or pre-vote (it does not
+    /// stand).
+    fn check_fenced_answer(&self, i: usize, m: &Message) -> Outcome {
+        if !self.judge_fence || !self.fenced(i) {
+            return Ok(());
+        }
+        let what = match m.body {
+            Body::VoteReply { granted: true } => "granted a vote",
+            Body::PreVoteReply { granted: true, .. } => "granted a pre-vote",
+            Body::AppendReply {
+                matched: Some(_), ..
+            } => "acknowledged an entry",
+            Body::PreVote { .. } | Body::Vote { .. } => {
+                return Err(self.fail(
+                    Check::FenceStand,
+                    format!("member {i}, fenced, asked for a vote in round {}", m.term + 1),
+                ));
+            }
+            _ => return Ok(()),
+        };
+        Err(self.fail(Check::FenceAnswer, format!("member {i}, fenced, {what}")))
     }
 
     /// Member `i`'s store returned an error in a call made when its disk
@@ -1658,6 +1788,11 @@ impl World {
     /// `f`'s largest.
     fn excused(&self, l: usize, f: usize) -> Outcome<bool> {
         let core = self.core_of(l);
+        // Fenced (section 7.5), reported by the leader and recorded on the
+        // follower's disk: it takes nothing from a leader yet.
+        if core.fenced().contains(&self.ids[f]) && self.fenced_on_disk(f) {
+            return Ok(true);
+        }
         // `meet` finds only a place at or after both logs' bases: none
         // means the logs agree nowhere the leader still holds, so what the
         // follower lacks is retired there.
@@ -1708,14 +1843,28 @@ impl World {
         self.now + 6 * election + 4 * (back + forward) + 10
     }
 
-    /// Opens member `i`'s store again.
+    /// Opens member `i`'s store again. In a schedule that draws them, a
+    /// fault that leads to repair is drawn first ([`World::injure`]). The
+    /// open must come up fenced when it found a sign that the member may
+    /// have lost what it acknowledged, and at every start after one that
+    /// came up fenced (section 7.5): nothing clears a repair yet.
     fn open(&mut self, i: usize) -> Outcome {
         let cfg = self.config(i);
         let store = self.setup.store;
+        self.nodes[i].sim.restart();
+        if self.faults {
+            self.injure(i);
+        }
         let node = &mut self.nodes[i];
-        node.sim.restart();
         let before = disk_faults(&node.sim);
-        let fs: Arc<dyn crate::sys::Fs> = Arc::new(node.sim.fs());
+        let fs: Arc<dyn crate::sys::Fs> = match &node.bad {
+            Some(place) => {
+                let flaky = crate::store::tests::Flaky::new(&node.sim);
+                *flaky.bad.lock().unwrap() = Some(place.clone());
+                Arc::new(flaky)
+            }
+            None => Arc::new(node.sim.fs()),
+        };
         let opened = Member::open(fs, store, cfg).map_err(|e| e.to_string());
         let halted = node.sim.halted();
         let faulted = disk_faults(&node.sim) != before;
@@ -1730,7 +1879,40 @@ impl World {
                 if opened.passed_over_state.is_some() {
                     self.cov.passed_over_state += 1;
                 }
+                let lost_batch = opened.last_batch_may_be_lost;
+                let unreadable = opened.log.unreadable_end.is_some();
+                self.cov.signs_lost_batch += u64::from(lost_batch);
+                self.cov.signs_unreadable_end += u64::from(unreadable);
+                let fenced = member.core().repair().is_some();
+                self.cov.fenced_opens += u64::from(fenced);
+                let earlier = self.nodes[i].fenced_at;
+                if self.judge_fence {
+                    if (lost_batch || unreadable) && !fenced {
+                        return Err(self.fail(
+                            Check::FenceFound,
+                            format!(
+                                "member {i}'s open found a sign that it may have lost what it \
+                                 acknowledged (no whole batch after a copy of state passed \
+                                 over: {lost_batch}; an unreadable end: {unreadable}), and it \
+                                 came up unfenced"
+                            ),
+                        ));
+                    }
+                    if let Some(at) = earlier.filter(|_| !fenced) {
+                        return Err(self.fail(
+                            Check::FenceKept,
+                            format!(
+                                "member {i} was fenced at its start at tick {at}, and came up \
+                                 unfenced"
+                            ),
+                        ));
+                    }
+                }
+                let now = self.now;
                 let node = &mut self.nodes[i];
+                if fenced || lost_batch || unreadable {
+                    node.fenced_at.get_or_insert(now);
+                }
                 node.member = Some(member);
                 node.seen_committed = 0;
                 node.seen_published = 0;
@@ -1740,11 +1922,15 @@ impl World {
                 node.up_since = self.now;
                 node.answering = None;
                 node.unruled.clear();
+                node.acked = false;
                 self.cov.restarts += 1;
                 self.check(i)
             }
             Err(e) => {
-                if !halted && !faulted {
+                // With the fence planted away, an unreadable end fails the
+                // open, as it did before part 2.
+                let unfenced = !self.judge_fence && self.nodes[i].bad.is_some();
+                if !halted && !faulted && !unfenced {
                     return Err(self.fail(
                         Check::Start,
                         format!("member {i} did not start, with no fault: {e}"),
@@ -1756,6 +1942,62 @@ impl World {
                 Ok(())
             }
         }
+    }
+
+    /// In a schedule that draws them, a fault that leads to repair (section
+    /// 7.5) on member `i`'s disk before it starts, each leaving what a real
+    /// disk could leave: the newest copy of `state` damaged, or unreadable,
+    /// alone, or with the log's tail after the marker the other copy holds
+    /// damaged, cut short or missing its batch; a place at the log's end
+    /// that cannot be read, alone or with a damaged copy. Never a flushed
+    /// batch lost with both copies whole and agreeing (section 6.12, "What
+    /// is not found"), never both copies, and never a place at or before
+    /// the marker. Drawn more often after the member acknowledged an entry,
+    /// where a lost advance matters. An unreadable place stays for the next
+    /// start half the time.
+    fn injure(&mut self, i: usize) {
+        let Some(mut r) = self.repair.take() else {
+            return;
+        };
+        let node = &mut self.nodes[i];
+        // A place stays only where nothing writes over it: in `state`, or in
+        // the log of a fenced member, which appends nothing.
+        let stays = node.bad.as_ref().is_some_and(|(path, _)| {
+            path == crate::state::FILE || node.fenced_at.is_some()
+        });
+        if node.bad.is_some() && (!stays || r.one_in(2)) {
+            node.bad = None;
+        }
+        let odds = if node.acked { 2 } else { 10 };
+        node.acked = false;
+        if node.bad.is_none() && r.one_in(odds) {
+            let shape = r.below(6);
+            let tail = r.below(3);
+            node.sim.set_rates(Rates::default());
+            let done = injure(&node.sim, shape, tail, node.seen_published);
+            if self.faults {
+                node.sim.set_rates(disk_rates());
+            }
+            if let Some((state, tail, bad)) = done {
+                node.bad = bad;
+                let c = &mut self.cov;
+                match state {
+                    Some(true) => c.state_unreadable += 1,
+                    Some(false) => c.state_damaged += 1,
+                    None => {}
+                }
+                match tail {
+                    Some(0) => c.tail_damaged += 1,
+                    Some(1) => c.tail_torn += 1,
+                    Some(_) => c.tail_missing += 1,
+                    None => {}
+                }
+                if shape >= 4 {
+                    c.end_unreadable += 1;
+                }
+            }
+        }
+        self.repair = Some(r);
     }
 
     /// A client's entry at the serving leader, if one serves and is idle.
@@ -2436,6 +2678,17 @@ impl World {
         let member = self.nodes[i].member.as_ref().unwrap();
         let core = &member.core;
         let (role, term, id) = (core.role(), core.term(), core.me());
+        // A fenced member stands for nothing, leads nothing and serves
+        // nothing (section 7.5).
+        if self.judge_fence && self.fenced(i) && (role != Role::Follower || core.serving()) {
+            return Err(self.fail(
+                Check::FenceStand,
+                format!(
+                    "member {i}, fenced, is {role:?} in term {term}, serving: {}",
+                    core.serving()
+                ),
+            ));
+        }
         let decided = core.committed();
         let (d_index, _, d_hash) = member.store.durable_entry();
         self.cov.highest_term = self.cov.highest_term.max(term);
@@ -2582,7 +2835,12 @@ impl World {
             }
         }
         if self.run_until(600, |w| w.settled().is_some())? {
-            self.cov.behind += self.settled().unwrap_or(0);
+            let (behind, fenced) = self.settled().unwrap_or_default();
+            self.cov.behind += behind;
+            self.cov.fenced_at_end += fenced;
+            if self.majority_fenced(&self.up()) {
+                self.cov.majority_fenced += 1;
+            }
             return Ok(());
         }
         let state: Vec<String> = self
@@ -2646,6 +2904,11 @@ impl World {
                 .into_iter()
                 .find(|i| w.nodes[*i].member.as_ref().unwrap().core.serving())
         };
+        // Too few left that may vote (section 7.5): nothing can be elected.
+        if self.majority_fenced(&self.up()) {
+            self.cov.minority_fenced += 1;
+            return Ok(());
+        }
         let mut progress = false;
         if self.run_until(600, |w| serving(w).is_some())? {
             let leader = serving(self).unwrap();
@@ -2771,9 +3034,26 @@ impl World {
         self.faults = false;
         self.split = None;
         self.release();
-        for n in &self.nodes {
+        for n in &mut self.nodes {
             n.sim.set_rates(Rates::default());
+            n.bad = None;
         }
+    }
+
+    /// Whether member `i`'s disk records it in repair (section 7.5).
+    fn fenced_on_disk(&self, i: usize) -> bool {
+        self.nodes[i]
+            .member
+            .as_ref()
+            .is_some_and(|m| m.store.repair_record().is_some())
+    }
+
+    /// Whether, of the members `up`, too few are free of a repair their
+    /// disks record to make a majority of all members: no leader can be
+    /// elected, since fenced members neither vote nor stand (section 7.5).
+    fn majority_fenced(&self, up: &[usize]) -> bool {
+        let free = up.iter().filter(|i| !self.fenced_on_disk(**i)).count();
+        free < self.nodes.len() / 2 + 1
     }
 
     /// Runs the members with everything due delivered and done before
@@ -2825,8 +3105,17 @@ impl World {
         Ok(false)
     }
 
-    /// Whether the cluster settled, and how many members are behind.
-    fn settled(&self) -> Option<u64> {
+    /// Whether the cluster settled, and how many members are behind and
+    /// fenced. A fenced member (its disk recording it in repair, the leader
+    /// reporting it) is accepted as one behind is; with a majority fenced
+    /// no leader can be elected, and nothing more is asked.
+    fn settled(&self) -> Option<(u64, u64)> {
+        let fenced: Vec<usize> = (0..self.nodes.len())
+            .filter(|i| self.fenced_on_disk(*i))
+            .collect();
+        if self.majority_fenced(&self.up()) {
+            return Some((0, fenced.len() as u64));
+        }
         let members: Vec<&Member> = self
             .nodes
             .iter()
@@ -2842,6 +3131,12 @@ impl World {
         }
         let mut behind = 0;
         for m in &members {
+            if fenced.contains(&self.who(m.core.me())) {
+                if !lead.fenced().contains(&m.core.me()) {
+                    return None;
+                }
+                continue;
+            }
             if lead.behind().contains(&m.core.me()) {
                 // Behind only when the leader's log no longer holds the
                 // entry after the last it knows is committed.
@@ -2858,8 +3153,125 @@ impl World {
                 return None;
             }
         }
-        Some(behind)
+        Some((behind, fenced.len() as u64))
     }
+}
+
+/// What [`injure`] did: the copy of `state` it made unreadable (`true`) or
+/// damaged (`false`), the log's tail it damaged (0), cut short (1) or
+/// emptied (2), and the place left failing every read.
+type Injured = (Option<bool>, Option<u64>, Option<(String, u64)>);
+
+/// The batches of a segment's bytes, one after the other from its header
+/// (format sections 3.2 and 3.3): each one's offset, first index, entry
+/// count and the bytes its entries take, as far as headers follow.
+fn batches_in(seg: &[u8]) -> Vec<(u64, u64, u64, u64)> {
+    let mut out = Vec::new();
+    let mut at = 128usize;
+    let u64_at = |i: usize| u64::from_le_bytes(seg[i..i + 8].try_into().unwrap());
+    while at + 136 <= seg.len() && seg[at..at + 8] == *b"OMBATCH\0" {
+        let count = u64::from(u32::from_le_bytes(seg[at + 12..at + 16].try_into().unwrap()));
+        let (first, len) = (u64_at(at + 16), u64_at(at + 24));
+        let Some(end) = (at as u64).checked_add(136 + len).filter(|e| *e <= seg.len() as u64)
+        else {
+            break;
+        };
+        out.push((at as u64, first, count, len));
+        at = end as usize;
+    }
+    out
+}
+
+/// Brings about one shape of fault that leads to repair on `sim`'s device
+/// (the member stopped, its disk as the device holds it): 0, the newest
+/// copy of `state` damaged; 1, it unreadable; 2 and 3, the same with the
+/// batch after the marker the other copy holds damaged, cut short or
+/// emptied (`tail` 0, 1, 2); 4, a place right after the marker's batch
+/// that fails every read; 5, the newest copy damaged and that place, after
+/// the other copy's marker, failing. Nothing at or before the entry
+/// `published` (a checkpoint can cover what is published, and a log
+/// cannot be read short of its checkpoint's entry), and nothing unless
+/// both copies are valid. `None` when the disk does not allow the shape.
+fn injure(sim: &Sim, shape: u64, tail: u64, published: u64) -> Option<Injured> {
+    let image = sim.image();
+    let bytes = |path: &str| {
+        image
+            .iter()
+            .find(|(p, _)| p == path)
+            .and_then(|(_, b)| b.clone())
+    };
+    let [Some(a), Some(b)] = crate::state::copies_in(&bytes(crate::state::FILE)?) else {
+        return None;
+    };
+    let newest = usize::from(b.0 > a.0);
+    let (new, old) = if newest == 1 { (b.1, a.1) } else { (a.1, b.1) };
+    let hits_state = shape != 4;
+    // The copy the open will read.
+    let read = if hits_state { old } else { new };
+    let marker = read.marker.index;
+    let run = read.segments;
+    let segs: Vec<(String, Vec<u8>)> = (run.first..run.first.saturating_add(run.count))
+        .filter_map(|n| {
+            let path = format!("{}/{n:016x}", crate::log::FOLDER);
+            bytes(&path).map(|b| (path, b))
+        })
+        .collect();
+    // The batch after that marker, if one is there.
+    let after = segs.iter().find_map(|(path, seg)| {
+        batches_in(seg)
+            .into_iter()
+            .find(|b| b.1 == marker + 1)
+            .map(|b| (path.clone(), b))
+    });
+    if after.as_ref().is_some_and(|(_, b)| b.1 <= published) && shape != 0 && shape != 1 {
+        return None;
+    }
+    // Right after the last batch that ends at or before the marker, in the
+    // last listed segment (its first batch's place when none does).
+    let end_place = segs.last().map(|(path, seg)| {
+        let mut place = 128;
+        for (at, first, count, len) in batches_in(seg) {
+            if first + count.max(1) - 1 > marker {
+                break;
+            }
+            place = at + 136 + len;
+        }
+        (path.clone(), place)
+    });
+    if shape >= 4 && end_place.is_none() {
+        return None;
+    }
+    let unreadable = matches!(shape, 1 | 3);
+    let mut bad = None;
+    if hits_state {
+        if unreadable {
+            bad = Some((crate::state::FILE.to_owned(), (newest * crate::state::SLOT + 100) as u64));
+        } else {
+            crate::store::tests::damage_newest_state(sim);
+        }
+    }
+    let mut done_tail = None;
+    if let (2 | 3, Some((path, (at, _, _, len)))) = (shape, &after) {
+        let zero = |from: u64, to: u64| {
+            let file = sim.fs().open(path, crate::sys::FileOptions::PLAIN).unwrap();
+            file.write_at(from, &vec![0; (to - from) as usize]).unwrap();
+            file.flush().unwrap();
+        };
+        let end = at + 136 + len;
+        match tail {
+            // The first entry's term: its hash no longer matches.
+            0 => sim.damage(path, at + 136 + 8, 8).unwrap(),
+            // Its second half never reached the device.
+            1 => zero(at + 136 + len / 2, end),
+            // None of it did.
+            _ => zero(*at, end),
+        }
+        done_tail = Some(tail);
+    }
+    if shape >= 4 {
+        bad = end_place;
+    }
+    Some((hits_state.then_some(unreadable), done_tail, bad))
 }
 
 /// Whether a tree name is an open group's (`group:` and its id).
@@ -2994,8 +3406,8 @@ const PLANTS: [Plant; 19] = [
 /// a new start makes the leader forget what it acknowledged).
 const MEASURED: [Plant; 2] = [Plant::CountPastSent, Plant::SizeRefusalAtMatched];
 
-/// The checks a planted defect must break, and for a refusal what the
-/// store must have refused.
+/// The checks a planted defect must break, and for a refusal (when the
+/// list is not empty) what the store must have refused.
 fn expected(plant: Plant) -> (&'static [Check], &'static [&'static str]) {
     match plant {
         // A vote answered before its record: the answer disagrees with the
@@ -3049,13 +3461,43 @@ fn expected(plant: Plant) -> (&'static [Check], &'static [&'static str]) {
             (&[Check::Grant], &[])
         }
         Plant::ServeBeforeEmpty => (&[Check::Serving], &[]),
+        // A fenced member's grant or acknowledgement, seen as it is sent; a
+        // fenced member that takes entries past an unreadable end has them
+        // refused by its log.
+        Plant::FenceGrantsVote | Plant::FenceGrantsPreVote => (&[Check::FenceAnswer], &[]),
+        Plant::FenceAcknowledges => (
+            &[Check::FenceAnswer, Check::Refused],
+            &["the log refuses appends: it ends at a place the device failed to read"],
+        ),
+        Plant::FenceStands | Plant::FenceServes => (&[Check::FenceStand], &[]),
+        // A repair that does not outlast the start that found it.
+        Plant::RepairAfterAnswer | Plant::RepairClearedByRestart | Plant::UnreadableUnrecorded => {
+            (&[Check::FenceKept], &[])
+        }
+        Plant::MarkUnsettled => (&[Check::FenceFound], &[]),
+        // No fence: a member that lost an acknowledged entry helps elect a
+        // leader without it, and what follows from that.
+        Plant::Unfenced => (
+            &[
+                Check::Completeness,
+                Check::EarlyCommit,
+                Check::LogMatching,
+                Check::RecordedCommitted,
+                Check::Published,
+                Check::Refused,
+                Check::Settle,
+            ],
+            &[],
+        ),
     }
 }
 
 fn is_expected(plant: Plant, failure: &Failure) -> bool {
     let (checks, reasons) = expected(plant);
     checks.contains(&failure.check)
-        && (reasons.is_empty() || reasons.iter().any(|r| failure.text.contains(r)))
+        && (failure.check != Check::Refused
+            || reasons.is_empty()
+            || reasons.iter().any(|r| failure.text.contains(r)))
 }
 
 /// Every planted defect is found by a seed of the default run, by the
@@ -3155,6 +3597,7 @@ fn core_of(me: u8, terms: &[u64], term: u64) -> Core {
         committed: 0,
         published: 0,
         largest: None,
+        repair: None,
     };
     Core::new(cfg, &rec).unwrap()
 }
@@ -3751,6 +4194,7 @@ impl Net {
                     committed: 0,
                     published: 0,
                     largest: None,
+                    repair: None,
                 };
                 Core::new(cfg, &rec).unwrap()
             })
@@ -3916,6 +4360,7 @@ impl Net {
             committed: c.committed(),
             published: c.published(),
             largest: None,
+            repair: None,
         };
         self.cores[i] = Core::new(cfg, &rec).unwrap();
     }
@@ -4255,6 +4700,7 @@ fn a_size_refusal_counts_only_for_an_entry_carried_and_not_acknowledged() {
         committed: 4,
         published: 4,
         largest: None,
+        repair: None,
     };
     net.cores[b] = Core::new(cfg, &rec).unwrap();
     // A hears B's new start and its success through 4.
@@ -4843,6 +5289,7 @@ fn core_of_five(me: u8, plant: Option<Plant>) -> Core {
         committed: 0,
         published: 0,
         largest: None,
+        repair: None,
     };
     Core::new(cfg, &rec).unwrap()
 }

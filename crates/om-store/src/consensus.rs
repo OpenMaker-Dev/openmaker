@@ -29,11 +29,19 @@
 //! the request it answers, which the reply names by repeating it
 //! ([`Echo`]).
 //!
+//! **Repair** (section 7.5; section 7.1, "Repair, as built"). A member whose
+//! open found a sign that it may have lost what it acknowledged, or whose
+//! `state` records it in repair, is fenced ([`Core::repair`]): it casts no
+//! vote, grants no pre-vote, does not stand, acknowledges nothing and does
+//! not serve, and answers its leader's appends with [`Body::Fenced`],
+//! taking nothing of them. It still takes and records a higher term. The
+//! leader reports it ([`Core::fenced`]) and sends it empty heartbeats.
+//!
 //! Not built here, and where it will act:
-//! - repair (section 7.5) and the faults that lead to it: an unreadable
-//!   end, a passed-over copy of `state` with no whole batch after its
-//!   marker (handled as on a single server for now), a lost write the
-//!   marker covered;
+//! - leaving repair (section 7.5): a fenced member stays fenced; it asks
+//!   no leader for its required end and stores nothing from one. A member
+//!   whose log does not hold every entry through its marker, or that has
+//!   no usable checkpoint, does not open at all;
 //! - the members of section 7.6: [`Config::members`] is the fixed set
 //!   given when the cluster is made. The latest `members` entry in the log
 //!   would replace it in [`Core::members`], which elections, votes and
@@ -53,7 +61,8 @@ use std::sync::Arc;
 
 use crate::entry::{Payload, ServerId};
 use crate::log::MAX_INDEX;
-use crate::store::{OpenError, Opened, Recovered, Store, View, WriteError};
+use crate::state::Repair;
+use crate::store::{Fencing, OpenError, Opened, Recovered, Store, View, WriteError};
 use crate::sys::Fs;
 
 /// Whether the simulator planted a defect (always false outside tests).
@@ -197,6 +206,54 @@ pub enum Plant {
     /// The leader takes a size refusal of an entry the follower has
     /// acknowledged.
     SizeRefusalAtMatched,
+    /// A fenced member grants a vote by the ordinary rules.
+    FenceGrantsVote,
+    /// A fenced member grants a pre-vote by the ordinary rules.
+    FenceGrantsPreVote,
+    /// A fenced member takes its leader's entries and acknowledges them, as
+    /// any follower does.
+    FenceAcknowledges,
+    /// A fenced member stands for election when its timer runs out.
+    FenceStands,
+    /// A fenced member that leads serves.
+    FenceServes,
+    /// No fence at all (before part 2): a member's open that passed over a
+    /// copy of `state` and found no whole batch after the marker records the
+    /// possible loss as a single server does and goes on; an unreadable end
+    /// fails the open.
+    Unfenced,
+    /// A sign fences the start that found it, but its record is written only
+    /// once the member has answered another member, not before.
+    RepairAfterAnswer,
+    /// A start that finds no sign clears the repair record.
+    RepairClearedByRestart,
+    /// A passed-over copy with no whole batch after the marker has its mark
+    /// removed with no record and no fence: neither moved over a whole
+    /// batch nor recorded in repair.
+    MarkUnsettled,
+    /// An unreadable end fences the start that found it, and is never
+    /// recorded.
+    UnreadableUnrecorded,
+}
+
+/// How a member's open keeps the fence, by the planted defect.
+fn fencing(cfg: &Config) -> Fencing {
+    #[cfg(test)]
+    {
+        match cfg.plant {
+            Some(Plant::Unfenced) => Fencing::Unfenced,
+            Some(Plant::RepairAfterAnswer) => Fencing::AfterAnswer,
+            Some(Plant::RepairClearedByRestart) => Fencing::ClearedByRestart,
+            Some(Plant::MarkUnsettled) => Fencing::MarkUnsettled,
+            Some(Plant::UnreadableUnrecorded) => Fencing::UnreadableUnrecorded,
+            _ => Fencing::Kept,
+        }
+    }
+    #[cfg(not(test))]
+    {
+        let _ = cfg;
+        Fencing::Kept
+    }
 }
 
 /// An entry's place: its index and term. Raft compares logs by their last.
@@ -294,6 +351,12 @@ pub enum Body {
         size: u64,
         limit: u64,
     },
+    /// The append `echo` names reached a member in repair (section 7.5):
+    /// it took nothing of it, and acknowledges nothing until it leaves
+    /// repair.
+    Fenced {
+        echo: Echo,
+    },
 }
 
 /// An entry a follower refused for its size: its index, its payload's size
@@ -337,6 +400,7 @@ impl Body {
             Body::AppendTooLarge { echo, index, .. } => {
                 echo.term <= MAX_TERM && echo.prev <= MAX_INDEX && *index <= MAX_INDEX
             }
+            Body::Fenced { echo } => echo.term <= MAX_TERM && echo.prev <= MAX_INDEX,
         }
     }
 }
@@ -428,6 +492,10 @@ struct Progress {
     /// An entry it refused for its size: nothing more is sent to it but
     /// empty heartbeats until it starts again.
     blocked: Option<Oversize>,
+    /// It answered as a member in repair ([`Body::Fenced`]): nothing more
+    /// is sent to it but empty heartbeats until it starts again or
+    /// acknowledges an entry.
+    fenced: bool,
     /// The leader's tick when the follower last answered: a new leader
     /// takes every follower as heard when it begins.
     heard_at: u64,
@@ -443,6 +511,7 @@ impl Progress {
             probe: None,
             probing: true,
             blocked: None,
+            fenced: false,
             heard_at: now,
         }
     }
@@ -495,6 +564,9 @@ pub struct Core {
     floor: u64,
     pending: Option<Pending>,
     behind: BTreeSet<ServerId>,
+    /// This member is in repair, and so fenced (section 7.5): what its
+    /// open left in force. Nothing here lowers or clears it.
+    repair: Option<Repair>,
     rng: u64,
 }
 
@@ -538,6 +610,7 @@ impl Core {
             floor: 0,
             pending: None,
             behind: BTreeSet::new(),
+            repair: rec.repair,
             rng,
             cfg,
         })
@@ -605,12 +678,37 @@ impl Core {
     }
 
     /// Whether this member leads and may answer clients: its `empty`
-    /// entry committed and published (section 7.1).
+    /// entry committed and published (section 7.1), and it is not fenced
+    /// (section 7.5; a fenced member never leads anyway).
     pub fn serving(&self) -> bool {
+        let fenced = self.repair.is_some() && !planted!(self, FenceServes);
         if planted!(self, ServeBeforeEmpty) {
-            return self.role == Role::Leader;
+            return self.role == Role::Leader && !fenced;
         }
-        self.role == Role::Leader && self.committed >= self.empty && self.published >= self.empty
+        self.role == Role::Leader
+            && self.committed >= self.empty
+            && self.published >= self.empty
+            && !fenced
+    }
+
+    /// Whether this member is in repair, and so fenced (section 7.5), and
+    /// its required end (`None` inside while not yet known): it casts no
+    /// vote, grants no pre-vote, does not stand, acknowledges nothing and
+    /// does not serve. Whatever runs the member reports it.
+    pub fn repair(&self) -> Option<Repair> {
+        self.repair
+    }
+
+    /// The followers that answered the leader as members in repair
+    /// ([`Body::Fenced`]), until they start again or acknowledge an entry:
+    /// they cannot count for a commit, and are sent only empty heartbeats.
+    /// Whatever drives the cluster reports them.
+    pub fn fenced(&self) -> Vec<ServerId> {
+        self.progress
+            .iter()
+            .filter(|(_, p)| p.fenced)
+            .map(|(id, _)| *id)
+            .collect()
     }
 
     /// The followers the leader's log no longer reaches back for: a probe
@@ -747,6 +845,10 @@ impl Core {
     /// committed position, or at the highest term.
     fn pre_vote(&mut self, out: &mut Vec<Action>) {
         if self.durable < self.committed || self.term >= MAX_TERM {
+            return;
+        }
+        // A fenced member does not stand (section 7.5).
+        if self.repair.is_some() && !planted!(self, FenceStands) {
             return;
         }
         let round = self.term + 1;
@@ -938,7 +1040,7 @@ impl Core {
         // Behind or blocked: empty heartbeats only. Probed: one position
         // at a time, a heartbeat sending it again with what the log holds
         // from there.
-        let empty = self.behind.contains(&to) || p.blocked.is_some();
+        let empty = self.behind.contains(&to) || p.blocked.is_some() || p.fenced;
         if (empty || (p.probing && p.probe.is_some())) && !heartbeat {
             return;
         }
@@ -1043,7 +1145,10 @@ impl Core {
                 // rules of a vote.
                 let hears = self.role == Role::Leader
                     || (self.leader.is_some() && self.elapsed < self.cfg.election);
-                let granted = round > self.term && !hears && self.up_to_date(&last);
+                // A grant promises the vote this member would cast, and a
+                // fenced one casts none (section 7.5).
+                let fenced = self.repair.is_some() && !planted!(self, FenceGrantsPreVote);
+                let granted = round > self.term && !hears && self.up_to_date(&last) && !fenced;
                 self.send(&mut out, m.from, Body::PreVoteReply { round, granted });
             }
             Body::PreVoteReply { round, granted } => {
@@ -1058,10 +1163,13 @@ impl Core {
             }
             Body::Vote { last } => {
                 let checked = planted!(self, VoteNoUpToDate) || self.up_to_date(&last);
+                // A fenced member casts no vote (section 7.5).
+                let fenced = self.repair.is_some() && !planted!(self, FenceGrantsVote);
                 let granted = m.term == self.term
                     && matches!(self.role, Role::Follower | Role::PreCandidate)
                     && self.vote.is_none_or(|v| v == m.from)
-                    && checked;
+                    && checked
+                    && !fenced;
                 if granted {
                     self.vote = Some(m.from);
                     self.elapsed = 0;
@@ -1116,6 +1224,7 @@ impl Core {
                 let oversize = Oversize { index, size, limit };
                 self.on_too_large(&mut out, m.from, echo, oversize);
             }
+            Body::Fenced { echo } => self.on_fenced(m.from, echo),
         }
         out
     }
@@ -1133,7 +1242,8 @@ impl Core {
     /// at least the entry it names and the follower's log reaches it; a
     /// refusal in the term it repeats names where to try next before the
     /// entry the append named; a size refusal is of an entry after the one
-    /// named, larger than the limit it gives. What is not changes nothing
+    /// named, larger than the limit it gives; a fenced answer's term is at
+    /// least the term it repeats. What is not changes nothing
     /// (section 7.1). An entry past this member's largest is not
     /// malformed: it is refused with its reason ([`Body::AppendTooLarge`]).
     // Each relation is a named binding, the single ones too.
@@ -1209,6 +1319,10 @@ impl Core {
                 let too_large_size = size > limit;
                 too_large_term && too_large_index && too_large_size
             }
+            Body::Fenced { echo } => {
+                let fenced_term = m.term >= echo.term;
+                fenced_term
+            }
         }
     }
 
@@ -1260,6 +1374,21 @@ impl Core {
         self.replicate(out, from, true);
     }
 
+    /// A follower answered as a member in repair (section 7.5): taken only
+    /// for an append this leader sent it ([`Core::answers`]). It is heard,
+    /// reported ([`Core::fenced`]) and sent only empty heartbeats; it counts
+    /// for no commit.
+    fn on_fenced(&mut self, from: ServerId, echo: Echo) {
+        if self.role != Role::Leader || !self.answers(from, &echo) {
+            return;
+        }
+        let now = self.ticks;
+        if let Some(p) = self.progress.get_mut(&from) {
+            p.heard_at = now;
+            p.fenced = true;
+        }
+    }
+
     /// A leader takes a follower's answer to an append it sent it
     /// ([`Core::answers`]). A success counts no further than the leader
     /// sent and holds, and only if it then still reaches the entry it
@@ -1303,6 +1432,7 @@ impl Core {
                     return;
                 }
                 p.heard_at = now;
+                p.fenced = false;
                 p.matched = p.matched.max(k);
                 if !p.probing {
                     p.next = p.next.max(k + 1);
@@ -1376,6 +1506,13 @@ impl Core {
         // Its term recorded before it answers, however it came by it.
         if !planted!(self, AppendTermUnsaved) {
             self.persist(out);
+        }
+        // A fenced member takes nothing from a leader while its required end
+        // is not yet known, which every fence built so far is, and
+        // acknowledges nothing (section 7.5): it says so.
+        if self.repair.is_some() && !planted!(self, FenceAcknowledges) {
+            self.send(out, from, Body::Fenced { echo });
+            return;
         }
         // An entry past this member's largest is refused with its reason:
         // nothing of the append is taken. An entry at or before its base is
@@ -1582,7 +1719,8 @@ impl Member {
                 "the largest entry is past what the store's log takes",
             ));
         }
-        let (store, opened) = Store::open_member(fs, config).map_err(MemberError::Open)?;
+        let (store, opened) =
+            Store::open_member(fs, config, fencing(&cfg)).map_err(MemberError::Open)?;
         if store.server() != cfg.me {
             return Err(MemberError::Config("the store is another member's"));
         }
@@ -1771,7 +1909,13 @@ impl Member {
                 self.core.compacted(self.store.log_base());
                 done.published = Some(published);
             }
-            Action::Send(m) => done.sent = Some(m),
+            Action::Send(m) => {
+                // Planted: the repair recorded only once the member has
+                // answered another member.
+                #[cfg(test)]
+                self.store.record_late_repair()?;
+                done.sent = Some(m);
+            }
             Action::SendAppend {
                 to,
                 term,
