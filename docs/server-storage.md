@@ -3138,7 +3138,8 @@ level (its first key at or above the separator before it, its last below
 the one after it), and a read's items only move on. A read gives the
 items it reaches in key order, from such leaves, or fails as malformed;
 a listing or a walk in pages ends on any tree, and never ends early
-without an error because a key lies outside its leaf's range
+without an error because the first or the last key of a leaf lies
+outside the leaf's range
 ([#998](https://github.com/OpenMaker-Dev/openmaker/issues/998),
 [#1149](https://github.com/OpenMaker-Dev/openmaker/issues/1149),
 [#1180](https://github.com/OpenMaker-Dev/openmaker/issues/1180)). The
@@ -3149,13 +3150,21 @@ keys the read may not return, and a page that cannot be read there
 fails the read (a paged read's look past a full page leaves it to its
 next call, as section 5 says). Listing a million records makes 242,841
 more comparisons, 1.6% of 15.2 million, in no more time than the spread
-of the runs
-([store-engine-file.md](performance/store-engine-file.md)). It does not
+of the runs. Among keys longer than 1,024 bytes that begin alike, where
+the check reads those overflow pages, a read of one key reads 1.5 to
+1.6 times the pages in about twice the time, and a read of a short key
+that lies between such keys, which read no overflow page before, takes
+19 times as long
+([store-engine-file.md](performance/store-engine-file.md),
+[#1237](https://github.com/OpenMaker-Dev/openmaker/issues/1237)). It does not
 make a damaged tree whole: a lookup routed past a misplaced key, and a
 read that never
 enters its leaf, answer that it is absent; within a leaf whose bytes
 cannot prove its keys in order only its first and last key are held to
-the range ([#1228](https://github.com/OpenMaker-Dev/openmaker/issues/1228));
+the range, and a key between them that lies past it can still end a
+listing or a walk in pages without the keys after it, those of the
+leaves that follow included
+([#1228](https://github.com/OpenMaker-Dev/openmaker/issues/1228));
 and only a check of the whole tree (section 6.12) finds every key where
 a search will find it
 ([#1181](https://github.com/OpenMaker-Dev/openmaker/issues/1181)).

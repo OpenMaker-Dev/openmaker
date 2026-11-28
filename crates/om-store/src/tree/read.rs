@@ -2621,8 +2621,10 @@ mod tests {
     /// on 24 trees the writer built (`written`), after each of their two
     /// phases: inserts that split pages, then deletes that join them, with
     /// keys and separators that spill, and leaves and index pages that
-    /// cannot prove their order. Each tree the writer built passes the
-    /// whole-tree check (`tree::check`) first.
+    /// cannot prove their order; and on 6 tall ones the writer built
+    /// (`tall_edits`), of five levels, where a leaf's range is compared
+    /// with separators two and more levels above its parent. Each tree
+    /// the writer built passes the whole-tree check (`tree::check`) first.
     #[test]
     fn a_cursor_that_seeks_from_what_it_holds_finds_what_one_from_the_root_finds() {
         let mut rng = crate::sim::Rng::new(767);

@@ -472,8 +472,9 @@ past the one before, and a walk in pages, each page sought past its last
 item, end on any tree
 ([#998](https://github.com/OpenMaker-Dev/openmaker/issues/998),
 [#1149](https://github.com/OpenMaker-Dev/openmaker/issues/1149)), and
-neither ends early, without an error, because a key lies outside its
-leaf's range: a key placed in a leaf left of its range was given where
+neither ends early, without an error, because the first or the last key
+of a leaf lies outside the leaf's range: a key placed in a leaf left of
+its range was given where
 the leaf was read, and the seek past it, routed beyond it, found nothing
 after it and ended the read, the keys after it left out; that leaf now
 fails the read on entering it. What the rules do not reach: a
@@ -481,7 +482,9 @@ lookup (`Tree::get`), which descends once, and a read that never enters
 the leaf holding a misplaced key, find it absent; and in a leaf whose
 bytes cannot prove its keys in order, the keys between the first and
 the last are bounded only by the cursor's checks of order, so one out of
-order there can still end a listing without what follows it
+order there, which can lie past the leaf's range, can still end a
+listing or a walk in pages without the keys after it, in that leaf and
+in the leaves that follow
 ([#1228](https://github.com/OpenMaker-Dev/openmaker/issues/1228)). Only a
 check of the whole tree (`tree::check`, section 6.12 of the design) finds
 every key where a search will find it. A page the store cannot find is
