@@ -1631,9 +1631,12 @@ fn a_look_ahead_reads_no_value_and_the_page_that_gives_it_fails() {
 /// damaged (its checksum), missing, unreadable (an I/O error that stays),
 /// misplaced (another page's bytes at its number) and stale (another
 /// version of it). The page is the leaf past the last child given, which
-/// holds the next child, or the overflow page of the next child's key,
-/// which spills and shares its first 1,024 bytes with the bound the look
-/// seeks. Listed in pages, the children before it come whole, and the
+/// holds the next child; the overflow page of the next child's key, which
+/// spills and shares its first 1,024 bytes with the bound the look seeks;
+/// or the overflow page of a spilled separator before the next leaf, which
+/// the look's seek does not need to route (the bytes in the page decide
+/// it) and reads only to check that leaf's range on entering it (#1180).
+/// Listed in pages, the children before it come whole, and the
 /// next page fails before it gives anything: no page is empty with more
 /// to follow, no child given twice or left out. An I/O error that fails
 /// the look's read alone leaves the next page to give the child the look
@@ -1641,6 +1644,14 @@ fn a_look_ahead_reads_no_value_and_the_page_that_gives_it_fails() {
 #[test]
 fn a_look_ahead_that_cannot_read_a_page_leaves_it_to_the_next_page() {
     use om_store::tree::{built, key};
+    /// The page that fails: the leaf of the next child, the overflow page
+    /// of its key, or that of the separator before its leaf.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Site {
+        Leaf,
+        Key,
+        Separator,
+    }
     #[derive(Clone, Copy, Debug)]
     enum Fails {
         Damaged,
@@ -1656,8 +1667,32 @@ fn a_look_ahead_that_cannot_read_a_page_leaves_it_to_the_next_page() {
     let under = |segment: &[u8]| key::encode(&[long.as_slice(), segment]);
     // The tree, with `value` for the children past the page given; its
     // root, the page the look reads, and another page of it.
-    let build = |spilled: bool, store: &MemStore, value: &[u8]| {
-        if spilled {
+    let build = |site: Site, store: &MemStore, value: &[u8]| {
+        if site == Site::Separator {
+            // The root's child `a` in one leaf, `P a` and `P z` in the next
+            // (`P` 4,200 bytes `p`), under the separator `P a`, which spills
+            // (another separator, `P A`, for the other version of its page):
+            // the look past `a` routes by its first 1,024 bytes, unlike `a`,
+            // and reads its overflow page only to show that `P a` is not
+            // below it, on entering the second leaf.
+            let p = |tail: u8| [vec![b'p'; 4200], vec![tail]].concat();
+            let tail = if value == b"v" { b'a' } else { b'A' };
+            let shape = built::Shape::Index(
+                vec![
+                    built::Shape::Leaf(vec![item(one(b"a"), b"v")]),
+                    built::Shape::Leaf(vec![
+                        item(one(&p(b'a')), value),
+                        item(one(&p(b'z')), value),
+                    ]),
+                ],
+                vec![one(&p(tail))],
+            );
+            let root = built::shaped(store, &shape);
+            let top = store.read(root.page, &root.hash).unwrap();
+            let references = top.references();
+            assert_eq!(references.len(), 3, "two children and the separator's page");
+            (root, references[2].0, root.page)
+        } else if site == Site::Key {
             // One leaf: `long`, and its children `a` and `b`, every key
             // spilled to one overflow page.
             let leaves = [vec![
@@ -1681,9 +1716,15 @@ fn a_look_ahead_that_cannot_read_a_page_leaves_it_to_the_next_page() {
         }
     };
     let all = |names: &[&[u8]]| names.iter().map(|n| n.to_vec()).collect::<Vec<_>>();
-    for (spilled, path, max, children, before) in [
-        (false, vec![], 2, all(&[b"a", b"b", b"c", b"d"]), 2),
-        (true, vec![long.clone()], 1, all(&[b"a", b"b"]), 1),
+    let spilled_children = all(&[
+        b"a",
+        &[vec![b'p'; 4200], b"a".to_vec()].concat(),
+        &[vec![b'p'; 4200], b"z".to_vec()].concat(),
+    ]);
+    for (site, path, max, children, before) in [
+        (Site::Leaf, vec![], 2, all(&[b"a", b"b", b"c", b"d"]), 2),
+        (Site::Key, vec![long.clone()], 1, all(&[b"a", b"b"]), 1),
+        (Site::Separator, vec![], 1, spilled_children, 1),
     ] {
         for fails in [
             Fails::Damaged,
@@ -1693,9 +1734,9 @@ fn a_look_ahead_that_cannot_read_a_page_leaves_it_to_the_next_page() {
             Fails::Stale,
             Fails::IoOnce,
         ] {
-            let case = format!("{fails:?}, spilled {spilled}");
+            let case = format!("{fails:?}, {site:?}");
             let store = MemStore::new(Numbering::Sequential);
-            let (root, page, other) = build(spilled, &store, b"v");
+            let (root, page, other) = build(site, &store, b"v");
             let why = match fails {
                 Fails::Damaged => {
                     assert!(store.damage(page, 100, 0xff));
@@ -1719,7 +1760,7 @@ fn a_look_ahead_that_cannot_read_a_page_leaves_it_to_the_next_page() {
                 }
                 Fails::Stale => {
                     let again = MemStore::new(Numbering::Sequential);
-                    let (_, same, _) = build(spilled, &again, b"w");
+                    let (_, same, _) = build(site, &again, b"w");
                     assert_eq!(same, page, "{case}");
                     store.put_bytes(page, &again.bytes(page).unwrap());
                     "stale"
