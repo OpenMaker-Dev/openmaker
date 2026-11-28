@@ -633,9 +633,12 @@ impl<'s, S: PageStore + ?Sized> Tree<'s, S> {
     /// Backward, a child is found from the last key under it. When the
     /// child's own key is longer than the 1,024 bytes a spilled key keeps in
     /// its page, that last key's overflow pages are read as far as the
-    /// child's key goes: the one case in which a listing reads a page of a
-    /// key it does not return (`docs/server-storage-format.md` section
-    /// 2.6).
+    /// child's key goes. That, the check of each leaf the listing enters
+    /// ([`Cursor::enter`]: its first and last keys against the separators
+    /// around it, reading their overflow pages where the bytes in the pages
+    /// do not decide), and the comparisons of its seeks, are where a listing
+    /// reads pages of keys it does not return (`docs/server-storage-format.md`
+    /// section 2.6).
     pub fn children<P: AsRef<[u8]>>(
         &self,
         path: &[P],
@@ -846,6 +849,17 @@ impl<'t, 's, S: PageStore + ?Sized> Cursor<'t, 's, S> {
     /// leaf it holds ([`Cursor::reposition`]), with the same pages above
     /// it, does not check it again, and a cursor that stays in its leaf
     /// pays nothing.
+    ///
+    /// It can read pages of keys the read never gives: the overflow pages
+    /// of the leaf's first and last keys, and the whole of a spilled
+    /// separator around it, where the bytes the pages hold do not decide a
+    /// comparison ([`Pages::cmp_item_separator`]). A fault reading one fails
+    /// the read here, before anything of the leaf is given, even when the
+    /// read would give none of those keys (a range that ends at the leaf's
+    /// first key). A paged read's look past a full page leaves such a page
+    /// fault to its next call (`om_server`'s `met_again`), which enters the
+    /// same leaf below the same pages and reads it again; the range check's
+    /// own failure is malformed and is not left.
     ///
     /// Without it, an item placed in a leaf to the left of the range its
     /// separators give it (the leaves `a, d` and `b, c` under the

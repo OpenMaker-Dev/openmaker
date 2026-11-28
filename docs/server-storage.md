@@ -1183,7 +1183,8 @@ Nothing of its write side is built.
   (`tree::Children::more`), so a value that cannot be read fails the
   page that gives its child. When that seek cannot read a page (one the
   store does not have or could not read, one damaged, or not the page and
-  version its parent names), the page gives its children and says more
+  version its parent names; one the range check of a leaf it enters
+  reads among them), the page gives its children and says more
   follow: the next call starts with the same seek, whose choices are
   those of a descent from the root wherever it starts, and reads that
   page again before it gives anything: it fails there, or, after a read
@@ -3142,9 +3143,13 @@ without an error because a key lies outside its leaf's range
 [#1149](https://github.com/OpenMaker-Dev/openmaker/issues/1149),
 [#1180](https://github.com/OpenMaker-Dev/openmaker/issues/1180)). The
 check costs at most two key comparisons a level for each leaf a read
-enters, and nothing while it stays in one: listing a million records
-makes 242,841 more, 1.6% of 15.2 million, in no more time than the
-spread of the runs
+enters, and nothing while it stays in one; where a key and a separator
+agree in the bytes their pages hold it reads their overflow pages, of
+keys the read may not return, and a page that cannot be read there
+fails the read (a paged read's look past a full page leaves it to its
+next call, as section 5 says). Listing a million records makes 242,841
+more comparisons, 1.6% of 15.2 million, in no more time than the spread
+of the runs
 ([store-engine-file.md](performance/store-engine-file.md)). It does not
 make a damaged tree whole: a lookup routed past a misplaced key, and a
 read that never
