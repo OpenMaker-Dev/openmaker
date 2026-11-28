@@ -5196,7 +5196,15 @@ make a sign too, now and then: a crash that tears a write of `state` that
 covers no new batch leaves a damaged copy beside a log that ends at the
 marker, and the member is fenced though it lost nothing (section 7.5).
 Since nothing clears a repair yet, a schedule can end with a majority
-fenced.
+fenced. Of 240 seeds, 82 draw the faults that lead to repair: 98 copies
+damaged and 64 unreadable at a start, 25 tails after them (9 damaged, 5
+cut short, 11 emptied) and 78 places at a log's end that fail reads; 192
+opens found a passed-over copy with no whole batch after the marker and
+118 an unreadable end (the first counts include signs the crashes made
+on their own, in every kind of schedule), 673 opens came up fenced, 157
+members were fenced when their cluster settled, 40 runs ended with a
+majority fenced, and 2 with a leader in office that the members neither
+fenced nor behind could not give a majority.
 
 What is committed is the simulator's own record, taken from the disks
 and not from any member's core. Each term has one chain: every entry of
