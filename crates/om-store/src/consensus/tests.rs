@@ -288,6 +288,9 @@ struct Coverage {
     fenced_at_end: u64,
     majority_fenced: u64,
     minority_fenced: u64,
+    /// Ends in which a leader served but the members neither fenced nor
+    /// behind, with it, were fewer than a majority: it could not commit.
+    stuck_at_end: u64,
 }
 
 impl Coverage {
@@ -343,6 +346,7 @@ impl Coverage {
         self.fenced_at_end += o.fenced_at_end;
         self.majority_fenced += o.majority_fenced;
         self.minority_fenced += o.minority_fenced;
+        self.stuck_at_end += o.stuck_at_end;
     }
 }
 
@@ -1995,6 +1999,12 @@ impl World {
             let tail = r.below(3);
             node.sim.set_rates(Rates::default());
             let done = injure(&node.sim, shape, tail, node.seen_published);
+            if std::env::var("OM_TRACE").is_ok() {
+                eprintln!(
+                    "TRACE tick {} member {i}: shape {shape} tail {tail} published {} -> {done:?}",
+                    self.now, node.seen_published
+                );
+            }
             if self.faults {
                 node.sim.set_rates(disk_rates());
             }
@@ -2855,11 +2865,13 @@ impl World {
             }
         }
         if self.run_until(600, |w| w.settled().is_some())? {
-            let (behind, fenced) = self.settled().unwrap_or_default();
+            let (behind, fenced, stuck) = self.settled().unwrap_or_default();
             self.cov.behind += behind;
             self.cov.fenced_at_end += fenced;
             if self.majority_fenced(&self.up()) {
                 self.cov.majority_fenced += 1;
+            } else if stuck {
+                self.cov.stuck_at_end += 1;
             }
             return Ok(());
         }
@@ -2868,14 +2880,18 @@ impl World {
             .iter()
             .map(|n| match &n.member {
                 Some(m) => format!(
-                    "{:?} term {} start {} last {} committed {} published {} base {}{}",
+                    "{:?} term {} start {} last {} durable {} committed {} published {} base {} \
+                     repair {:?} (recorded {:?}){}",
                     m.core.role(),
                     m.core.term(),
                     m.core.start(),
                     m.core.last().index,
+                    m.store.durable_entry().0,
                     m.core.committed(),
                     m.core.published(),
                     m.core.base().index,
+                    m.core.repair(),
+                    m.store.repair_record(),
                     if m.core.role() == Role::Leader {
                         // What the leader knows of each follower.
                         let progress: Vec<String> = m
@@ -2884,8 +2900,8 @@ impl World {
                             .values()
                             .map(|p| {
                                 format!(
-                                    "next {} matched {} sent {} probe {:?}",
-                                    p.next, p.matched, p.sent, p.probe
+                                    "next {} matched {} sent {} probe {:?} probing {} fenced {}",
+                                    p.next, p.matched, p.sent, p.probe, p.probing, p.fenced
                                 )
                             })
                             .collect();
@@ -3125,31 +3141,43 @@ impl World {
         Ok(false)
     }
 
-    /// Whether the cluster settled, and how many members are behind and
-    /// fenced. A fenced member (its disk recording it in repair, the leader
-    /// reporting it) is accepted as one behind is; with a majority fenced
-    /// no leader can be elected, and nothing more is asked.
-    fn settled(&self) -> Option<(u64, u64)> {
+    /// Whether the cluster settled: how many members are behind and fenced,
+    /// and whether those leave too few to commit. A fenced member (its disk
+    /// recording it in repair, the leader reporting it) is accepted as one
+    /// behind is. With a majority fenced no leader can be elected, and
+    /// nothing more is asked; with the leader in office and the members
+    /// neither fenced nor behind fewer than a majority, the leader cannot
+    /// commit its last entries (its `empty` among them, so that it may not
+    /// serve), and each of those members must hold its log and what it
+    /// committed.
+    fn settled(&self) -> Option<(u64, u64, bool)> {
         let fenced: Vec<usize> = (0..self.nodes.len())
             .filter(|i| self.fenced_on_disk(*i))
             .collect();
         if self.majority_fenced(&self.up()) {
-            return Some((0, fenced.len() as u64));
+            return Some((0, fenced.len() as u64, true));
         }
         let members: Vec<&Member> = self
             .nodes
             .iter()
             .filter_map(|n| n.member.as_ref())
             .collect();
-        let leaders: Vec<&&Member> = members.iter().filter(|m| m.core.serving()).collect();
+        // The leader in office: of the newest term any member leads.
+        let top = members
+            .iter()
+            .filter(|m| m.core.role() == Role::Leader)
+            .map(|m| m.core.term())
+            .max()?;
+        let leaders: Vec<&&Member> = members
+            .iter()
+            .filter(|m| m.core.role() == Role::Leader && m.core.term() == top)
+            .collect();
         let [leader] = leaders[..] else {
             return None;
         };
         let lead = &leader.core;
-        if lead.committed() != lead.last().index {
-            return None;
-        }
         let mut behind = 0;
+        let mut able = Vec::new();
         for m in &members {
             if fenced.contains(&self.who(m.core.me())) {
                 if !lead.fenced().contains(&m.core.me()) {
@@ -3166,6 +3194,15 @@ impl World {
                 behind += 1;
                 continue;
             }
+            able.push(m);
+        }
+        // Too few to commit: the leader's last entries, its `empty` among
+        // them perhaps, wait, and it may not serve.
+        let stuck = able.len() < self.nodes.len() / 2 + 1;
+        if !stuck && (!lead.serving() || lead.committed() != lead.last().index) {
+            return None;
+        }
+        for m in able {
             if m.core.committed() != lead.committed()
                 || m.core.published() != lead.committed()
                 || m.core.last() != lead.last()
@@ -3173,7 +3210,7 @@ impl World {
                 return None;
             }
         }
-        Some((behind, fenced.len() as u64))
+        Some((behind, fenced.len() as u64, stuck))
     }
 }
 
@@ -3186,8 +3223,13 @@ type Injured = (Option<bool>, Option<u64>, Option<(String, u64)>);
 /// (format sections 3.2 and 3.3): each one's offset, first index, entry
 /// count and the bytes its entries take, as far as headers follow.
 fn batches_in(seg: &[u8]) -> Vec<(u64, u64, u64, u64)> {
+    batches_in_from(seg, 128)
+}
+
+/// [`batches_in`] from offset `from` of the segment.
+fn batches_in_from(seg: &[u8], from: u64) -> Vec<(u64, u64, u64, u64)> {
     let mut out = Vec::new();
-    let mut at = 128usize;
+    let mut at = from as usize;
     let u64_at = |i: usize| u64::from_le_bytes(seg[i..i + 8].try_into().unwrap());
     while at + 136 <= seg.len() && seg[at..at + 8] == *b"OMBATCH\0" {
         let count = u64::from(u32::from_le_bytes(
@@ -3206,16 +3248,42 @@ fn batches_in(seg: &[u8]) -> Vec<(u64, u64, u64, u64)> {
     out
 }
 
+/// The place right after entry `index` in the segments `segs` (paths and
+/// bytes, in order): found by the batch headers to the batch that holds it,
+/// then by its entries' lengths (format section 3.4: 32 fixed bytes, the
+/// payload, whose length is at byte 28, and a 32-byte hash).
+fn place_after(segs: &[(String, Vec<u8>)], index: u64) -> Option<(String, u64)> {
+    for (path, seg) in segs {
+        for (at, first, count, _) in batches_in(seg) {
+            if !(first..first.saturating_add(count)).contains(&index) {
+                continue;
+            }
+            let mut place = at + 136;
+            for k in first..=index {
+                let p = place as usize;
+                let len = seg.get(p + 28..p + 32)?;
+                let len = u64::from(u32::from_le_bytes(len.try_into().ok()?));
+                place += 32 + len + 32;
+                if k == index {
+                    return Some((path.clone(), place));
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Brings about one shape of fault that leads to repair on `sim`'s device
 /// (the member stopped, its disk as the device holds it): 0, the newest
 /// copy of `state` damaged; 1, it unreadable; 2 and 3, the same with the
 /// batch after the marker the other copy holds damaged, cut short or
-/// emptied (`tail` 0, 1, 2); 4, a place right after the marker's batch
-/// that fails every read; 5, the newest copy damaged and that place, after
-/// the other copy's marker, failing. Nothing at or before the entry
-/// `published` (a checkpoint can cover what is published, and a log
-/// cannot be read short of its checkpoint's entry), and nothing unless
-/// both copies are valid. `None` when the disk does not allow the shape.
+/// emptied (`tail` 0, 1, 2); 4, the place right after the marker's entry
+/// failing every read; 5, the newest copy damaged and that place, after
+/// the other copy's marker, failing. The log is touched only after the
+/// marker's own entry, and only when that entry is at or past `published`
+/// (a checkpoint can cover what is published, and a log cannot be read
+/// short of its checkpoint's entry); nothing is done unless both copies
+/// are valid. `None` when the disk does not allow the shape.
 fn injure(sim: &Sim, shape: u64, tail: u64, published: u64) -> Option<Injured> {
     let image = sim.image();
     let bytes = |path: &str| {
@@ -3240,31 +3308,35 @@ fn injure(sim: &Sim, shape: u64, tail: u64, published: u64) -> Option<Injured> {
             bytes(&path).map(|b| (path, b))
         })
         .collect();
-    // The batch after that marker, if one is there.
-    let after = segs.iter().find_map(|(path, seg)| {
-        batches_in(seg)
-            .into_iter()
-            .find(|b| b.1 == marker + 1)
+    // The place right after the marker's entry, where the open reads next
+    // (a cut can leave the marker inside a batch), and the batch that
+    // begins there, if one does. Nothing at or before the published entry
+    // is touched: a checkpoint can cover it.
+    let touches_log = shape >= 2;
+    if touches_log && marker < published.max(1) {
+        return None;
+    }
+    let end_place = place_after(&segs, marker);
+    if touches_log && end_place.is_none() {
+        return None;
+    }
+    let header = |seg: &[u8], at: u64| {
+        batches_in_from(seg, at)
+            .first()
+            .copied()
+            .filter(|b| b.1 == marker + 1)
+    };
+    let after = end_place.as_ref().and_then(|(path, place)| {
+        let k = segs.iter().position(|(p, _)| p == path)?;
+        header(&segs[k].1, *place)
             .map(|b| (path.clone(), b))
+            .or_else(|| {
+                // The marker ends its segment: the batch after it begins
+                // the next one.
+                let (next, seg) = segs.get(k + 1)?;
+                header(seg, 128).map(|b| (next.clone(), b))
+            })
     });
-    if after.as_ref().is_some_and(|(_, b)| b.1 <= published) && shape != 0 && shape != 1 {
-        return None;
-    }
-    // Right after the last batch that ends at or before the marker, in the
-    // last listed segment (its first batch's place when none does).
-    let end_place = segs.last().map(|(path, seg)| {
-        let mut place = 128;
-        for (at, first, count, len) in batches_in(seg) {
-            if first + count.max(1) - 1 > marker {
-                break;
-            }
-            place = at + 136 + len;
-        }
-        (path.clone(), place)
-    });
-    if shape >= 4 && end_place.is_none() {
-        return None;
-    }
     let unreadable = matches!(shape, 1 | 3);
     let mut bad = None;
     if hits_state {

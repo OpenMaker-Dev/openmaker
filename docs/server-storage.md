@@ -5344,7 +5344,11 @@ At the end the faults stop: one leader must serve, and every member must
 hold and publish everything committed or be one the leader reports as
 behind or fenced (a fenced one also recorded in repair on its disk); with
 a majority fenced no leader is asked for, and the run passes on the
-checks every step made, the fenced counted. Then a minority goes down for
+checks every step made, the fenced counted. Where the leader in office
+and the members neither fenced nor behind are fewer than a majority, the
+leader cannot commit its last entries, its `empty` perhaps among them, so
+that it may not serve: each of those members must hold its log and what
+it committed, and no more is asked. Then a minority goes down for
 good, the leader first, and the
 rest must elect a leader that serves and commit a new entry. A run where
 they cannot is passed only where the disks show a barrier: some survivor's
