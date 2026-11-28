@@ -5163,6 +5163,30 @@ follower whose acknowledgements are held back, the rest elect a leader
 that cuts its entries, and it leads again, with one real follower, before
 the held acknowledgements arrive.
 
+One schedule in three, drawn from a stream of its own so that the others
+are the schedules they would be without it, also draws the faults that
+lead to repair (section 7.5), each on a member's disk as it starts and
+each leaving what a real disk could leave (they reuse the store's own
+test machinery: its damage of the newest copy of `state`, and its disk
+with a place that fails every read): the newest copy of `state` damaged,
+or unreadable, alone; either with the batch after the marker the other
+copy holds damaged, cut short or emptied; and a place right after the
+marker's batch that fails every read, alone or with a damaged copy. One
+start in ten draws one, one in two right after the member acknowledged
+an entry, and then half the time a lost advance with its batch, where a
+lost write matters. A place that fails reads stays for the next start
+half the time, where nothing writes over it (in `state`, or in a fenced
+member's log). Never drawn: a flushed batch lost with both copies whole
+and agreeing (section 6.12, "What is not found"), both copies at once (no
+valid copy: the member would not start), and anything at or before the
+marker or the member's published entry, where the log, or its checkpoint,
+cannot be opened short of it (#1227's case, not built). The other faults
+make a sign too, now and then: a crash that tears a write of `state` that
+covers no new batch leaves a damaged copy beside a log that ends at the
+marker, and the member is fenced though it lost nothing (section 7.5).
+Since nothing clears a repair yet, a schedule can end with a majority
+fenced.
+
 What is committed is the simulator's own record, taken from the disks
 and not from any member's core. Each term has one chain: every entry of
 term `t` that any member's disk held while its `state` recorded `t`,
@@ -5222,10 +5246,12 @@ every step it checks:
   member up, delivery keeping up) and one leader leads the newest term,
   every follower comes to hold the leader's durable entry, as it was when
   the watch began (its target), by a deadline fixed then, which later
-  writes do not move. A follower the leader reports behind or blocked is
-  exempt only once the disks confirm it: their logs agree nowhere at or
-  after the leader's base (what it lacks is retired there), or the entry
-  it refused is in the leader's log and larger than its own largest. The
+  writes do not move. A follower the leader reports behind, blocked or
+  fenced is exempt only once the disks confirm it: their logs agree
+  nowhere at or after the leader's base (what it lacks is retired there),
+  the entry it refused is in the leader's log and larger than its own
+  largest, or its `state` records it in repair (it takes nothing from a
+  leader yet). The
   deadline is
   six election timeouts and ten ticks, plus a round trip of the slowest
   healthy network (four ticks) for each entry of the follower's log past
@@ -5237,7 +5263,21 @@ every step it checks:
   election's bound (the election check);
 - that every server starts (check 11);
 - that every error a member's store returns follows a fault its disk
-  injected during that very call.
+  injected during that very call;
+- that a fenced member (section 7.5) sends no vote grant, no pre-vote
+  grant and no acknowledgement (the fenced answer check), seen as it
+  sends it;
+- that a fenced member asks for no vote or pre-vote, and is never a
+  pre-candidate, candidate or leader, and never serves (the fenced role
+  check);
+- that a member's open that found a sign, a passed-over copy with no
+  whole batch after the marker or an unreadable end, comes up fenced (the
+  sign check);
+- that a member that came up fenced at a start comes up fenced at every
+  later one, across stops, power losses and crashes inside its opens (the
+  fence kept check): nothing clears a repair yet. A member counts as
+  fenced for the first two checks from the start at which it came up so,
+  whatever its core says later.
 
 The progress check needs writes while the network is healthy: in a calm
 phase the client writes only now and then, and the settle phase below
@@ -5288,8 +5328,11 @@ opening election's delay and the phase's later largest delay, two ticks:
 timeouts make split votes rare but not impossible, which the attempts allow for; the longest time without a
 leader the runs measure, in attempts, is given with them. At the phase's close the writes go on until every member has
 its verdict under a leader in office: a target reached, or the disks
-confirming it behind or blocked (a target dropped because the leader
-changed is armed again under the next one). The election and progress
+confirming it behind, blocked or fenced (a target dropped because the
+leader changed is armed again under the next one). A steady phase that
+opens with a majority of members fenced, as their disks say, has no
+leader to elect (fenced members neither vote nor stand) and nothing to
+judge but what every step checks. The election and progress
 deadlines bound the close, so every steady phase ends with a verdict on
 every member or the run fails; none is excused. The deadline is the
 simulator's, not a measured latency. It first counted only the entries a
@@ -5299,7 +5342,10 @@ step back one entry, slower than that bound but not stuck.
 
 At the end the faults stop: one leader must serve, and every member must
 hold and publish everything committed or be one the leader reports as
-behind. Then a minority goes down for good, the leader first, and the
+behind or fenced (a fenced one also recorded in repair on its disk); with
+a majority fenced no leader is asked for, and the run passes on the
+checks every step made, the fenced counted. Then a minority goes down for
+good, the leader first, and the
 rest must elect a leader that serves and commit a new entry. A run where
 they cannot is passed only where the disks show a barrier: some survivor's
 log agrees nowhere at or after the base of the log that would have to
@@ -5308,6 +5354,9 @@ is not built). That log is the leader's in office, which a behind follower
 keeps in office by answering its empty heartbeats; with none in office,
 it is each survivor's that could be elected (the most up to date: every
 survivor's vote is needed). The leader's own report does not decide it.
+Nor is a run failed where the survivors free of a repair their disks
+record are fewer than a majority of all members: no leader can be
+elected.
 
 Nineteen planted defects (`consensus::Plant`) each name the checks they
 must break, and a seed of the default run must find each one by one of

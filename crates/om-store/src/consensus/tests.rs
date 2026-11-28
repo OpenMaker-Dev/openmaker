@@ -8,11 +8,16 @@
 //! the clock, a client's entry at the serving leader, a checkpoint, a view
 //! taken and held, and a fault. The network delays, drops, repeats and
 //! reorders messages, and splits the members in two for a while. The
-//! faults of this part are power losses between steps and in the middle
-//! of a disk call, a process that stops with the cache kept, and failed
-//! writes and flushes: faults after which a disk still holds what it
-//! flushed, as Raft assumes. Faults that break that assumption, and the
-//! repair they lead to (section 7.5), are not drawn.
+//! faults are power losses between steps and in the middle of a disk call,
+//! a process that stops with the cache kept, and failed writes and flushes:
+//! faults after which a disk still holds what it flushed, as Raft assumes.
+//! One schedule in three also draws, at a member's start, faults that
+//! break it where the store can see it and the member is fenced (section
+//! 7.5, [`World::injure`]): a copy of `state` damaged or unreadable, with
+//! or without the log's tail after it damaged, cut short or missing, and
+//! a place at the log's end that cannot be read. Never a flushed batch lost
+//! with both copies of `state` whole and agreeing, which no store can see
+//! (section 6.12).
 //!
 //! **What is committed** is the simulator's own record, taken from the
 //! disks, not from any member's core: an entry of term `t` is committed
@@ -46,15 +51,21 @@
 //!   leader's durable entry within a bound ([`World::watch_progress`]);
 //! - every member starts from what the faults left, and every error a
 //!   member's store returns follows a fault its disk injected during that
-//!   very call: an operation the store refuses otherwise is a defect.
+//!   very call: an operation the store refuses otherwise is a defect;
+//! - a fenced member sends no vote or pre-vote grant and no
+//!   acknowledgement, stands for nothing, leads nothing and serves nothing;
+//!   an open that found a sign comes up fenced, and so does every later
+//!   start of a member that came up fenced once.
 //!
 //! At the end the faults stop and the network heals: the client writes at
 //! every tick for a while ([`World::steady`]); every member must start,
 //! one leader must serve, and every member must hold and publish
 //! everything committed, or be one the leader reports as behind
-//! ([`Core::behind`], state transfer not built). Then a minority goes down
-//! for good, and the rest must commit a new entry unless the disks show
-//! one of them behind.
+//! ([`Core::behind`], state transfer not built) or fenced ([`Core::fenced`],
+//! its disk recording the repair). With a majority fenced no leader can be
+//! elected, and only the checks of every step are asked. Then a minority
+//! goes down for good, and the rest must commit a new entry unless the
+//! disks show one of them behind, or too few of them free to vote.
 //!
 //! `OM_STORE_SCALE=<n>` runs `n` times as many seeds, `OM_STORE_SEEDS=<n>`
 //! seeds 0 to `n - 1` and `OM_STORE_SEEDS=<a>..<b>` seeds `a` to `b - 1`,
@@ -3422,6 +3433,21 @@ const PLANTS: [Plant; 19] = [
 /// a new start makes the leader forget what it acknowledged).
 const MEASURED: [Plant; 2] = [Plant::CountPastSent, Plant::SizeRefusalAtMatched];
 
+/// The planted breaches of the fence (section 7.5), measured with the
+/// others.
+const FENCE_PLANTS: [Plant; 10] = [
+    Plant::FenceGrantsVote,
+    Plant::FenceGrantsPreVote,
+    Plant::FenceAcknowledges,
+    Plant::FenceStands,
+    Plant::FenceServes,
+    Plant::Unfenced,
+    Plant::RepairAfterAnswer,
+    Plant::RepairClearedByRestart,
+    Plant::MarkUnsettled,
+    Plant::UnreadableUnrecorded,
+];
+
 /// The checks a planted defect must break, and for a refusal (when the
 /// list is not empty) what the store must have refused.
 fn expected(plant: Plant) -> (&'static [Check], &'static [&'static str]) {
@@ -3549,10 +3575,11 @@ fn planted_defects_are_found() {
 #[test]
 #[ignore = "a measurement: run in release, OM_STORE_SCALE to scale"]
 fn planted_defects_found_by_how_many_seeds() {
-    // `OM_PLANT=<name>` measures that defect alone.
+    // `OM_PLANT=<name>[,<name>...]` measures those defects alone.
     let only = std::env::var("OM_PLANT").ok();
-    for plant in PLANTS.into_iter().chain(MEASURED) {
-        if only.as_ref().is_some_and(|o| *o != format!("{plant:?}")) {
+    for plant in PLANTS.into_iter().chain(MEASURED).chain(FENCE_PLANTS) {
+        let name = format!("{plant:?}");
+        if only.as_ref().is_some_and(|o| !o.split(',').any(|n| n == name)) {
             continue;
         }
         let seeds = seeds(SEEDS);
