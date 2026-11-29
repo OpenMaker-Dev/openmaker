@@ -291,6 +291,16 @@ struct Coverage {
     /// Ends in which a leader served but the members neither fenced nor
     /// behind, with it, were fewer than a majority: it could not commit.
     stuck_at_end: u64,
+    /// Ends with a minority down for good, judged: with the leader among
+    /// them (an election follows), and without it (the fenced went down,
+    /// as many as may).
+    minority_leader_down: u64,
+    minority_leader_kept: u64,
+    /// Of the ends with a majority fenced, and of those that skipped the
+    /// minority phase, the schedules that draw none of the faults that lead
+    /// to repair (the crashes alone fenced them).
+    majority_fenced_plain: u64,
+    minority_fenced_plain: u64,
 }
 
 impl Coverage {
@@ -347,6 +357,10 @@ impl Coverage {
         self.majority_fenced += o.majority_fenced;
         self.minority_fenced += o.minority_fenced;
         self.stuck_at_end += o.stuck_at_end;
+        self.minority_leader_down += o.minority_leader_down;
+        self.minority_leader_kept += o.minority_leader_kept;
+        self.majority_fenced_plain += o.majority_fenced_plain;
+        self.minority_fenced_plain += o.minority_fenced_plain;
     }
 }
 
@@ -2862,6 +2876,7 @@ impl World {
             self.cov.fenced_at_end += fenced;
             if self.majority_fenced(&self.up()) {
                 self.cov.majority_fenced += 1;
+                self.cov.majority_fenced_plain += u64::from(self.repair.is_none());
             } else if stuck {
                 self.cov.stuck_at_end += 1;
             }
@@ -2911,19 +2926,37 @@ impl World {
         ))
     }
 
-    /// After the cluster settled, a minority goes down for good, the leader
-    /// first: the rest must elect a leader that serves and commit a new
+    /// After the cluster settled, a minority goes down for good, the fenced
+    /// first, then the leader if the number allows: the rest must elect a
+    /// leader that serves, or keep the one in office, and commit a new
     /// entry. Where they cannot because one of them is behind (its log ends
     /// before another's base: state transfer, #849, is not built), the end
     /// is counted, not failed.
     fn settle_minority(&mut self) -> Outcome {
         let n = self.nodes.len();
-        let mut order: Vec<usize> = (0..n).collect();
-        if let Some(l) = self.leading() {
-            order.retain(|i| *i != l);
-            order.insert(0, l);
+        let minority = (n - 1) / 2;
+        // More fenced than may go down (section 7.5): what is left cannot
+        // elect, whoever goes down, and the run is counted, not judged.
+        let fenced: Vec<usize> = (0..n).filter(|i| self.fenced_on_disk(*i)).collect();
+        if fenced.len() > minority {
+            self.cov.minority_fenced += 1;
+            self.cov.minority_fenced_plain += u64::from(self.repair.is_none());
+            return Ok(());
         }
-        for &i in order.iter().take((n - 1) / 2) {
+        // The fenced first, as part of the minority the cluster can lose,
+        // then the leader if the number allows, then the lowest-numbered.
+        let leader = self.leading();
+        let mut order = fenced.clone();
+        order.extend(leader.filter(|l| !fenced.contains(l)));
+        let rest: Vec<usize> = (0..n).filter(|i| !order.contains(i)).collect();
+        order.extend(rest);
+        let down: Vec<usize> = order.into_iter().take(minority).collect();
+        if leader.is_some_and(|l| down.contains(&l)) {
+            self.cov.minority_leader_down += 1;
+        } else {
+            self.cov.minority_leader_kept += 1;
+        }
+        for &i in &down {
             self.nodes[i].member = None;
             self.nodes[i].down_until = u64::MAX;
         }
@@ -2932,11 +2965,6 @@ impl World {
                 .into_iter()
                 .find(|i| w.nodes[*i].member.as_ref().unwrap().core.serving())
         };
-        // Too few left that may vote (section 7.5): nothing can be elected.
-        if self.majority_fenced(&self.up()) {
-            self.cov.minority_fenced += 1;
-            return Ok(());
-        }
         let mut progress = false;
         if self.run_until(600, |w| serving(w).is_some())? {
             let leader = serving(self).unwrap();

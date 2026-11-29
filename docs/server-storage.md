@@ -4032,18 +4032,29 @@ no fence built so far has a known required end. The member's core
   acknowledgement.
 
 The leader takes `Fenced` only as it takes any reply (its own term and
-start repeated, an entry no later than `sent` named). It then counts the
-member as heard, reports it (`Core::fenced`, beside `Core::behind` and
-`Core::blocked`), and sends it only empty heartbeats, which read nothing
-from the log, until the member starts again (a higher start count) or
-acknowledges an entry. Counting a fenced member as heard keeps a leader
-in office with fenced members in its majority (OpenMaker's decision): it
-cannot commit with them, but nothing is lost by its staying, hearing from
-a member says only that it has not moved to a later term, and a leader in
-office is what a fenced member will recover from. With one member of
-three fenced the other two commit; with a majority fenced no leader can
-be elected (fenced members neither vote nor stand), and the cluster waits
-for an administrator, as section 7.5 says.
+start repeated, an entry no later than `sent` named). It then reports the
+member (`Core::fenced`, beside `Core::behind` and `Core::blocked`) and
+sends it only empty heartbeats, which read nothing from the log, until
+the member starts again (a higher start count) or acknowledges an entry.
+It does not count the answer as hearing from the member (OpenMaker's
+decision): a leader stays in office on the word of members that could
+elect another, so that one that cannot reach such a majority gives way
+to one that can, and a fenced member votes for no one and grants no
+pre-vote, so its answer says nothing either way. Counted, it would keep in
+office a leader that cannot commit and block the election that would let
+another commit: of five, two fenced, a leader that heard only one member
+that may vote and the two fenced ones would stay, unable to commit, while
+the member it could not hear stood in vain, the other refusing its
+pre-vote for still hearing the leader (the review by experiment's cut
+link). Not counted, that leader steps down after an election timeout and
+the member that still heard it is elected with the other two's votes.
+What it costs: a leader whose majority is fenced steps down, and no
+leader can be elected after it, so the cluster waits for an
+administrator, which is what section 7.5 says of a majority fenced; a
+leader kept in office could have let the fenced members recover from it
+once leaving repair is built. With one member of three fenced the other
+two commit; with a majority fenced no leader is in office (fenced
+members neither vote nor stand).
 
 **A restart that loses a flushed, acknowledged entry.** The leader keeps
 counting a follower's acknowledgements across its restart until it hears
@@ -5383,8 +5394,13 @@ and the members neither fenced nor behind are fewer than a majority, the
 leader cannot commit its last entries, its `empty` perhaps among them, so
 that it may not serve: each of those members must hold its log and what
 it committed, and no more is asked. Then a minority goes down for
-good, the leader first, and the
-rest must elect a leader that serves and commit a new entry. A run where
+good: the fenced members first, as part of the minority the cluster can
+lose, then the leader if the number allows, then the lowest-numbered
+others; the rest must elect a leader that serves, or keep the one in
+office, and commit a new entry. With as many fenced as may go down (one
+of three, two of five) the leader stays up, and the run checks that the
+cluster goes on committing without the fenced, but not an election after
+the leader's loss; the runs of each kind are counted. A run where
 they cannot is passed only where the disks show a barrier: some survivor's
 log agrees nowhere at or after the base of the log that would have to
 send it what it lacks, so what it lacks is retired there (state transfer
@@ -5392,9 +5408,9 @@ is not built). That log is the leader's in office, which a behind follower
 keeps in office by answering its empty heartbeats; with none in office,
 it is each survivor's that could be elected (the most up to date: every
 survivor's vote is needed). The leader's own report does not decide it.
-Nor is a run failed where the survivors free of a repair their disks
-record are fewer than a majority of all members: no leader can be
-elected.
+Only where more members are fenced than may go down, as their disks
+record, is the phase skipped, counted: whoever goes down, what is left
+cannot elect.
 
 Twenty-seven planted defects (`consensus::Plant`) each name the checks
 they must break, and a seed of the default run must find each one by one
@@ -5447,19 +5463,22 @@ hand and fails with the plant in. The plants:
   a crash in the window before the late record, the start after, and a
   start that reads the place again).
 
-Four are measured but not required, and a fixed test holds each: a
+Five are measured but not required, and a fixed test holds each: a
 leader counting a success past what it sent (only a member that lies
 claims more than it was sent), and a leader taking a size refusal of an
 entry the follower acknowledged (a follower that follows the protocol
 refuses before it takes anything, and a new start makes the leader forget
 what it acknowledged, so it never sends one), each held at the level of
 the core; a fenced member that serves, which no seed can reach, since a
-fenced core never leads, and which a core-level test holds; and the fence
+fenced core never leads, and which a core-level test holds; the fence
 taken away whole (the member's open records the possible loss as a single
 server does and goes on, as before part 2), run with the fence's own
-checks off so that the checks of consensus must find what it costs. That
-needs a double fault followed by the right election, and @UNFENCED@; its
-guard is the fixed schedule below. The checks that a leader keeps
+checks off so that the checks of consensus must find what it costs, which
+needs a double fault followed by the right election and @UNFENCED@ (its
+guard is the fixed schedule below); and a leader that counts a fenced
+member's answer as hearing from it, which costs nothing on a network
+split in two sides, the only kind the simulator draws, and which the
+fixed test of one cut link holds. The checks that a leader keeps
 its entries, that logs match, that states are equal, that held views
 keep reading and that every server starts have no planted defect. Nor
 are four rules checked whose breach only disturbs on these disks: a
@@ -5521,7 +5540,13 @@ reads it otherwise. A fenced core refuses a vote and a pre-vote, records
 a higher term, answers an append with `Fenced` taking nothing, does not
 stand and does not serve; a leader takes `Fenced` only for an append it
 sent, reports the member and sends it only empty heartbeats until it
-starts again. Checks 1, 2, 5 to 9, 12 and 13 are not run on a cluster
+starts again. Of five bare cores, two fenced, a leader cut off from one
+unfenced follower, on a link cut both ways, steps down, and the follower
+that still heard it is elected and commits (the review by experiment's
+cut link; with the fenced members' answers counted as hearing, the old
+leader stays and nothing more is committed). And a measurement, not a
+test that fails: elections of bare cores by the members free of a repair,
+the attempts they take against the bound above. Checks 1, 2, 5 to 9, 12 and 13 are not run on a cluster
 yet, and of check 10 only the fence is: leaving repair is not built.
 
 **Both engines behind one server.** Every server test runs against both
