@@ -5347,9 +5347,9 @@ At a timeout of 4 the delay is one
 tick: one round trip takes two ticks, the pre-vote's and the vote's
 together four, so a member that does not restart its timer on standing
 has its votes processed after the tick a timeout drawn at 4 falls due,
-and the seeded runs find it there too: of 240 seeds with that plant, 105
+and the seeded runs find it there too: of 240 seeds with that plant, 106
 fail, all by this timing check, 39 of the 142 schedules with a timeout
-of 4, 32 of 52 with 10 and 34 of 46 with 16 (126 before part 2's faults:
+of 4, 33 of 52 with 10 and 34 of 46 with 16 (126 before part 2's faults:
 where members are fenced, fewer elections run). The fixed test below holds it on a
 network that delays every message two ticks. Then
 the client writes on every tick for twenty election timeouts (after five
@@ -5490,8 +5490,8 @@ fenced core never leads, and which a core-level test holds; the fence
 taken away whole (the member's open records the possible loss as a single
 server does and goes on, as before part 2), run with the fence's own
 checks off so that the checks of consensus must find what it costs, which
-needs a double fault followed by the right election and is found by 2
-seeds of 240, the first 75, by the completeness check (its guard is the
+needs a double fault followed by the right election and is found by 4
+seeds of 240, the first 58, by the completeness check (its guard is the
 fixed schedule below); and a leader that counts a fenced
 member's answer as hearing from it, which costs nothing on a network
 split in two sides, the only kind the simulator draws, and which the
