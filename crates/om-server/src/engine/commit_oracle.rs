@@ -36,8 +36,8 @@
 //! (by the seed's remainder by 16, 8) with a length header `[00]`, as a
 //! value split into pieces begins, put beside the children of a node the
 //! commits write beneath, so that the node reads as a value once the
-//! commits took out its other children ([`length_header`]). Then twelve
-//! operations drawn from
+//! commits took out its other children ([`length_header`]), then commits
+//! aimed at them ([`header_commit`]). Then twelve operations drawn from
 //! the seed: op70 edits of one to three records (a Name moved to another
 //! key, Count or Due changed, Due set to a date that does not parse, a field
 //! without an index changed, Name's case changed so that its keys stay, or
@@ -152,11 +152,11 @@ fn reshaped(seed: u64, tree: &mut OwnedNode, draws: &mut Draws64) -> Option<u64>
             return None;
         }
         0 => {
-            length_header(tree, draws);
-            if draws.next() % 2 == 0 {
-                length_header(tree, draws);
-            }
-            return None;
+            let first = length_header(tree, draws);
+            let second = (draws.next() % 2 == 0)
+                .then(|| length_header(tree, draws))
+                .flatten();
+            return first.or(second);
         }
         _ => {}
     }
@@ -338,8 +338,9 @@ fn other_index_shape(tree: &mut OwnedNode, draws: &mut Draws64) {
 /// value index replaced by the header and its counts taken out, so that
 /// the node reads as a value once its word index goes; or Count's value
 /// index with a header of 8 bytes and the table's last issued id `[T, 00]`
-/// four bytes long, as a header is.
-fn length_header(tree: &mut OwnedNode, draws: &mut Draws64) {
+/// four bytes long, as a header is. Returns the record of Due's entry left
+/// beside the header, for the commits that aim at it.
+fn length_header(tree: &mut OwnedNode, draws: &mut Draws64) -> Option<u64> {
     let t = uint_segment(fixture::TABLE);
     let name = uint_segment(fixture::NAME);
     let count = uint_segment(fixture::COUNT);
@@ -376,6 +377,10 @@ fn length_header(tree: &mut OwnedNode, draws: &mut Draws64) {
                 }
                 tree.remove(&[&t, &[1], &due, &[0], &entry.segment]);
             }
+            let left = entries
+                .first()
+                .and_then(|entry| RidList::from_owned(entry).ok())
+                .and_then(|ids| ids.iter().next());
             let at: [&[u8]; 5] = [&t, &[1], &due, &[0], &[0]];
             if variant == 0 {
                 beside(tree, &at, header(0, 4));
@@ -387,6 +392,7 @@ fn length_header(tree: &mut OwnedNode, draws: &mut Draws64) {
                     OwnedNode::leaf(Vec::new(), b"abc".to_vec()),
                 );
             }
+            return left;
         }
         2 => beside(tree, &[&t, &[1], &name, &[1], &[0]], header(0, 4)),
         3 => beside(tree, &[&t, &[1], &name, &[0], &[0]], header(0, 12)),
@@ -405,6 +411,62 @@ fn length_header(tree: &mut OwnedNode, draws: &mut Draws64) {
             );
         }
     }
+    None
+}
+
+/// A commit aimed at the nodes [`length_header`] put a header beside:
+/// `record`, which holds Due's entry left beside the header (or another
+/// record), given another Due and Name, which takes it out of that entry
+/// and puts it under another; every record but that one deleted, with its
+/// Due and Name changed in the same commit or not, which leaves each index
+/// holding a header with one entry or with none; or a new record with a
+/// Due, which joins an entry beside the header.
+fn header_commit(
+    file: &Hosted,
+    record: Option<u64>,
+    held: &[u64],
+    next_new: &mut u64,
+    draws: &mut Draws64,
+) -> Option<Operation> {
+    let t = uint_segment(fixture::TABLE);
+    let name = uint_segment(fixture::NAME);
+    let due = uint_segment(fixture::DUE);
+    let kept = record
+        .filter(|id| held.contains(id))
+        .or_else(|| held.first().copied())?;
+    let date =
+        |draws: &mut Draws64| format!("{}/{}/2026", 1 + draws.next() % 12, 1 + draws.next() % 28);
+    let moved = |draws: &mut Draws64| -> Option<OwnedNode> {
+        let mut edit = node_at(file, &[t.clone(), vec![5], serial::encode(kept)])?;
+        edit.set_child(text_node(&due, &date(draws)));
+        let text = NAMES[(draws.next() % NAMES.len() as u64) as usize];
+        edit.set_child(text_node(&name, text));
+        let count = crate::modcount::serial_value(edit.child(&[MOD_COUNT]));
+        edit.set_child(serial_leaf(MOD_COUNT, count + 1));
+        Some(edit)
+    };
+    let entries = match draws.next() % 4 {
+        0 => vec![(kept, Some((moved(draws)?, false)))],
+        kind @ (1 | 2) => {
+            let mut entries: Vec<_> = held
+                .iter()
+                .filter(|id| **id != kept)
+                .map(|&id| (id, None))
+                .collect();
+            if kind == 1 {
+                entries.push((kept, Some((moved(draws)?, false))));
+            }
+            entries
+        }
+        _ => {
+            let id = *next_new;
+            *next_new += 1;
+            let mut new = new_record(id, draws);
+            new.set_child(text_node(&due, &date(draws)));
+            vec![(id, Some((new, true)))]
+        }
+    };
+    Some(client_commit(file, entries))
 }
 
 /// The records of Tasks `file` holds, by id.
@@ -681,6 +743,9 @@ fn commit_oracle() {
             let aimed_at = match (seed % 8, aimed) {
                 (4, Some(record)) if draws.next() % 2 == 0 => {
                     aimed_commit(&file, record, held.as_slice(), &mut next_new, &mut draws)
+                }
+                (0, aimed) if seed % 16 == 8 && draws.next() % 2 == 0 => {
+                    header_commit(&file, aimed, held.as_slice(), &mut next_new, &mut draws)
                 }
                 (5, _) if draws.next() % 2 == 0 => library_commit(
                     &file,
