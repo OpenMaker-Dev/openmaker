@@ -3989,7 +3989,10 @@ way into repair that section names:
   whatever `state` showed: the open records the same, both slots
   flushed, before it returns, so before the member answers anyone. The
   log keeps refusing appends. A crash before the record leaves the place
-  for the next start to find, or to read.
+  for the next start to find, or to read. The sign is where the log ends
+  as the open opens it: a place that failed to read in the first walk of
+  a marked open, after a whole batch that settled the mark, and reads in
+  the open's own walk, is read (section 7.5).
 - A member that `state` records in repair opens fenced, whatever its
   open finds. Nothing a member does lowers or clears the record yet:
   leaving repair is not built (below).
@@ -4034,9 +4037,13 @@ no fence built so far has a known required end. The member's core
 The leader takes `Fenced` only as it takes any reply (its own term and
 start repeated, an entry no later than `sent` named). It then reports the
 member (`Core::fenced`, beside `Core::behind` and `Core::blocked`) and
-sends it only empty heartbeats, which read nothing from the log, until
-the member starts again (a higher start count) or acknowledges an entry.
-It does not count the answer as hearing from the member (OpenMaker's
+sends it only empty heartbeats, which read nothing from the log, across
+the member's restarts (a restart ends no repair), until it acknowledges
+an entry: a member that leaves repair answers those heartbeats as any
+follower, its refusals moving the probe back as for any follower, and its
+first acknowledgement ends the report. The leader does not count the
+answer as hearing from the member, nor the member, once reported, toward
+staying in office, however recently it answered before (OpenMaker's
 decision): a leader stays in office on the word of members that could
 elect another, so that one that cannot reach such a majority gives way
 to one that can, and a fenced member votes for no one and grants no
@@ -4111,7 +4118,10 @@ Not built yet, and what stands in for it:
   7.4). The transport must keep at most one unanswered append per
   follower queued, a newer one replacing an older repetition, because the
   core sends a probed follower one more at every heartbeat and does not
-  count them (part 2).
+  count them (part 2). What serves clients must ask `Core::serving`
+  before it reads: `Member::view` is the member's own published state,
+  for inspection and comparison, and gives it of a follower and of a
+  member in repair too, which `Core::serving` answers no.
 
 ### 7.2 Who executes
 
@@ -4301,7 +4311,16 @@ it.
   every later start honors it. A place that cannot be read is still
   there for the next start to find; if a crash comes before the record
   below is durable and the place then reads, that start judges the log
-  as it reads it, and nothing was passed over unseen. The
+  as it reads it, and nothing was passed over unseen. The sign is where
+  the log ends as the start opens it. A start whose copy was passed over
+  first walks the log writing nothing, to decide whether it must record
+  a possible loss; a place that failed to read in that walk and reads in
+  the walk the open then makes is read, and is no sign. Nor can that
+  walk's failure hide what the server acknowledged: when it came after a
+  whole batch after the marker, that batch makes up for the one advance a
+  passed-over copy can lose, and nothing past it was acknowledged; when
+  it came before one, no whole batch was found, and the server is in
+  repair anyway. The
   update of `state` that removes the mark is the one that settles it: it
   moves the marker over a whole batch the log held, or records the server
   in repair with its required end not yet known. A log that ended at a

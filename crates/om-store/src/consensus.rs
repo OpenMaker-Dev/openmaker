@@ -234,8 +234,9 @@ pub enum Plant {
     /// An unreadable end fences the start that found it, and is never
     /// recorded.
     UnreadableUnrecorded,
-    /// A leader counts a fenced member's answer as hearing from it, so that
-    /// fenced members keep it in office though it cannot commit.
+    /// A leader counts a fenced member's answer as hearing from it, and a
+    /// member it reports in repair toward staying in office, so that fenced
+    /// members keep it in office though it cannot commit.
     FencedKeepsLeader,
 }
 
@@ -496,8 +497,9 @@ struct Progress {
     /// empty heartbeats until it starts again.
     blocked: Option<Oversize>,
     /// It answered as a member in repair ([`Body::Fenced`]): nothing more
-    /// is sent to it but empty heartbeats until it starts again or
-    /// acknowledges an entry.
+    /// is sent to it but empty heartbeats, across its restarts, until it
+    /// acknowledges an entry, and it does not count toward staying in
+    /// office.
     fenced: bool,
     /// The leader's tick when the follower last answered: a new leader
     /// takes every follower as heard when it begins.
@@ -703,9 +705,10 @@ impl Core {
     }
 
     /// The followers that answered the leader as members in repair
-    /// ([`Body::Fenced`]), until they start again or acknowledge an entry:
-    /// they cannot count for a commit, and are sent only empty heartbeats.
-    /// Whatever drives the cluster reports them.
+    /// ([`Body::Fenced`]), until they acknowledge an entry (a restart ends
+    /// no repair): they count neither for a commit nor toward staying in
+    /// office, and are sent only empty heartbeats. Whatever drives the
+    /// cluster reports them.
     pub fn fenced(&self) -> Vec<ServerId> {
         self.progress
             .iter()
@@ -813,12 +816,15 @@ impl Core {
             self.beat = self.beat.saturating_add(1);
             self.ticks = self.ticks.saturating_add(1);
             // A leader that has not heard from a majority within an
-            // election timeout steps down.
+            // election timeout steps down. A member it reports in repair
+            // does not count, whenever it was last heard: it could elect no
+            // other leader (section 7.1, "Repair, as built").
             let (now, election) = (self.ticks, self.cfg.election);
+            let counts_fenced = planted!(self, FencedKeepsLeader);
             let heard = self
                 .progress
                 .values()
-                .filter(|p| now - p.heard_at < election)
+                .filter(|p| (!p.fenced || counts_fenced) && now - p.heard_at < election)
                 .count()
                 + 1;
             if heard < self.majority() {
@@ -1122,12 +1128,16 @@ impl Core {
             let now = self.ticks;
             let keep_blocked = planted!(self, BlockedKeptAcrossRestart);
             if let Some(p) = self.progress.get_mut(&m.from).filter(|_| rose) {
-                let (heard_at, blocked) = (p.heard_at, p.blocked);
+                let (heard_at, blocked, fenced) = (p.heard_at, p.blocked, p.fenced);
                 *p = Progress::new(next, now);
                 p.heard_at = heard_at;
                 if keep_blocked {
                     p.blocked = blocked;
                 }
+                // A restart ends no repair (section 7.5): the member stays
+                // reported, and on empty heartbeats, until it acknowledges
+                // an entry.
+                p.fenced = fenced;
             }
         }
         // Raft's rule, for every message: a higher term is taken and
@@ -1751,7 +1761,12 @@ impl Member {
         ))
     }
 
-    /// A view of the published state (section 6.6).
+    /// A view of the member's own published state (section 6.6), for
+    /// inspection and comparison, whatever the member's role: of a
+    /// follower and of a member in repair too. Whether a client may be
+    /// served from this member is [`Core::serving`], which a follower and a
+    /// member in repair answer no; what serves clients asks it before it
+    /// reads (section 7.1, "Not built yet").
     pub fn view(&self) -> Result<View, WriteError> {
         self.store.view()
     }

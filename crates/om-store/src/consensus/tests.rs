@@ -6163,9 +6163,9 @@ fn a_fenced_core_votes_acknowledges_stands_and_serves_for_nothing() {
 }
 
 /// A leader takes `Fenced` only for an append it sent that follower: then
-/// it reports the follower, hears it, and sends it only empty heartbeats
-/// while the other follower gets the entries, until the follower starts
-/// again (section 7.1, "Repair, as built").
+/// it reports the follower and sends it only empty heartbeats while the
+/// other follower gets the entries, across the follower's restart, until it
+/// acknowledges an entry (section 7.1, "Repair, as built").
 #[test]
 fn a_leader_reports_a_fenced_follower_and_sends_it_nothing() {
     let mut a = core_of(1, &[1, 1, 1], 1);
@@ -6224,8 +6224,38 @@ fn a_leader_reports_a_fenced_follower_and_sends_it_nothing() {
         .iter()
         .all(|(_, prev, first, last)| *last < *first && prev.index == first - 1));
     assert_eq!(a.fenced(), vec![id(3)]);
-    // It starts again: forgotten.
+    // It starts again, still in repair: still reported, and sent nothing
+    // but empty heartbeats, though its first answer repeats an append of
+    // before its restart, which the leader no longer takes.
     a.receive(fenced(2, term, 1, prev.index));
+    assert_eq!(a.fenced(), vec![id(3)]);
+    let out = a.propose(4, put(b"j")).unwrap();
+    assert!(matches!(
+        out[..],
+        [Action::Propose { .. }, Action::Flush { .. }]
+    ));
+    let flushed = a.flushed(Pos { index: 6, term });
+    let out = sends(&mut a, &flushed);
+    assert_eq!(out.iter().map(|s| s.0).collect::<Vec<_>>(), vec![id(2)]);
+    let beat = a.tick();
+    let to_c: Vec<_> = sends(&mut a, &beat)
+        .into_iter()
+        .filter(|s| s.0 == id(3))
+        .collect();
+    assert!(to_c.iter().all(|(_, _, first, last)| *last < *first));
+    // An ordinary acknowledgement ends the report: the member left repair.
+    let (_, beat_prev, _, _) = to_c[0];
+    let ack = reply_to(
+        3,
+        term,
+        2,
+        term,
+        1,
+        beat_prev.index,
+        Some(beat_prev.index),
+        6,
+    );
+    recv(&mut a, ack);
     assert!(a.fenced().is_empty());
 }
 
@@ -6447,6 +6477,64 @@ fn cut_link(plant: Option<Plant>) -> (u64, u64) {
     let after = (0..5).map(|i| net.cores[i].committed()).max().unwrap();
     assert!(written > 0);
     (before, after)
+}
+
+/// A member the leader reports in repair does not count toward staying in
+/// office, however recently it answered before (section 7.1): of three,
+/// the leader hears C's acknowledgements while B is silent, past its first
+/// election timeout; C then starts again in repair and answers `Fenced`,
+/// and the leader steps down at its next tick, not an election timeout
+/// after C's last acknowledgement. Planted (a fenced answer counted as
+/// hearing, round 0's rule), it stays.
+fn reported_member_counts(plant: Option<Plant>) -> Role {
+    let mut a = core_of(1, &[1, 1, 1], 1);
+    a.cfg.plant = plant;
+    let sent = elect(&mut a, id(2));
+    let term = a.term();
+    let (_, mut prev, _, _) = sent.iter().copied().find(|s| s.0 == id(3)).unwrap();
+    for _ in 0..6 {
+        let last = a.last().index;
+        recv(&mut a, reply(3, term, prev.index, Some(last), last));
+        let beat = a.tick();
+        let to_c = sends(&mut a, &beat).into_iter().find(|s| s.0 == id(3));
+        prev = to_c.expect("a heartbeat to C").1;
+    }
+    assert_eq!(a.role(), Role::Leader);
+    // C's last acknowledgement, then its restart in repair.
+    let last = a.last().index;
+    recv(&mut a, reply(3, term, prev.index, Some(last), last));
+    let beat = a.tick();
+    prev = sends(&mut a, &beat)
+        .into_iter()
+        .find(|s| s.0 == id(3))
+        .unwrap()
+        .1;
+    let fenced = Message {
+        from: id(3),
+        to: id(1),
+        term,
+        start: 1,
+        body: Body::Fenced {
+            echo: Echo {
+                term,
+                start: 1,
+                prev: prev.index,
+            },
+        },
+    };
+    a.receive(fenced);
+    assert_eq!(a.fenced(), vec![id(3)]);
+    a.tick();
+    a.role()
+}
+
+#[test]
+fn a_member_reported_in_repair_counts_not_toward_staying_in_office() {
+    assert_eq!(reported_member_counts(None), Role::Follower);
+    assert_eq!(
+        reported_member_counts(Some(Plant::FencedKeepsLeader)),
+        Role::Leader
+    );
 }
 
 #[test]
