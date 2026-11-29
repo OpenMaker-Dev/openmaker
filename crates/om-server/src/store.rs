@@ -180,7 +180,7 @@ pub struct Store {
     unknown: Option<String>,
     /// Counts the changes of what the derived state reads (a write the
     /// derived state reads, op73's field work, a roll-back): the
-    /// verified-index marks ([`Store::index_agrees`]) and the accounts
+    /// verified-index marks and kept counts (`engine::records`) and the accounts
     /// ([`Store::follow_accounts`]) read before a change are stale after
     /// it.
     generation: u64,
@@ -1665,8 +1665,14 @@ impl Store {
         release
     }
 
-    /// [`Store::store_container_in`], a new member's unique id taken from
-    /// `unique_id`.
+    /// Store container data op73's recalculation made into a field of a
+    /// record of `table` in the table's library (containers.md 3.4, as op88
+    /// stores a client's upload): a member that already holds the data
+    /// counts one more reference, otherwise a new member holds it with
+    /// count 1, the library made on first use. Returns the member; what the
+    /// store changes goes into `journal`. A new member's unique id comes
+    /// from `unique_id`. (A commit's container data goes through the
+    /// transaction, `engine::records`.)
     fn store_container_with(
         &mut self,
         journal: &mut Journal,
@@ -2285,9 +2291,11 @@ impl Store {
         None
     }
 
-    /// Forget the verified-index marks ([`Store::index_agrees`]) a write at
-    /// `path` that is not a commit's own upkeep can make wrong: at, above or
-    /// below a table's records `[T, 05]` or its record list `[T, 0d]`, or
+    /// Forget the verified-index marks and the kept counts
+    /// (`derived::Marks`, `derived::Counts`) a write at `path` that is not
+    /// a commit's own upkeep (`engine::records`) can make wrong, the counts
+    /// by the marks' rules: at, above or below a table's records `[T, 05]`
+    /// or its record list `[T, 0d]`, or
     /// at or above its indexes `[T, 01]` and a field's `[T, 01, F]`, a mark
     /// of that table or field; at or below a field's postings, value
     /// `[T, 01, F, 00]` or word `[T, 01, F, 01]`, a mark of that index. The

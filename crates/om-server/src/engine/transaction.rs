@@ -702,8 +702,8 @@ thread_local! {
     /// (`engine::tests`).
     pub(super) static PANIC_STORING_INDEXES: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
-    /// Makes [`Transaction::write_record`] panic on this thread once it
-    /// wrote (`engine::tests`).
+    /// Makes a commit's record write (`engine::records`) panic on this
+    /// thread once it wrote (`engine::tests`).
     pub(super) static PANIC_WRITING_RECORDS: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
     /// Makes [`Transaction::recover`] panic on this thread once it

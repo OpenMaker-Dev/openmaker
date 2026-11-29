@@ -122,7 +122,7 @@ pub struct Derived {
 }
 
 /// Whether each index a write checked holds the keys the current rules
-/// give its records (`Store::index_agrees`), by index: a cache of the
+/// give its records (`engine::records`), by index: a cache of the
 /// version's tree, derived from it as the rest of this state is
 /// (docs/server-storage.md 5, "The verified-index marks"). A mark that an
 /// index agrees is never wrong for the version it is kept with; any mark
@@ -767,8 +767,9 @@ pub(crate) fn written_form(
 /// or time that does not parse, text the form does not key), which another
 /// rule (FileMaker's) may key, so an index holding such a record does not
 /// agree with the current rules. One rule for the check of an index
-/// ([`index_entries`], `Store::check_index`) and for the commit that keeps
-/// it current (`Store::reindex_plan`), so a commit cannot keep a mark that
+/// ([`index_entries`], `engine::records::check_index`) and for the commit
+/// that keeps it current (`engine::records`, its plan of index moves), so a
+/// commit cannot keep a mark that
 /// an index agrees past a value the check would refuse.
 pub(crate) fn record_keys(
     kind: u8,
