@@ -182,6 +182,8 @@
 
 #[cfg(debug_assertions)]
 mod checking;
+#[cfg(test)]
+mod commit_timings;
 #[cfg(debug_assertions)]
 mod copies;
 #[cfg(debug_assertions)]
@@ -191,6 +193,7 @@ mod file;
 mod overlay;
 pub(crate) mod paged;
 mod reading;
+pub(crate) mod records;
 mod running;
 mod schema;
 mod state;
