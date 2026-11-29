@@ -69,7 +69,10 @@
 //!
 //! `OM_STORE_SCALE=<n>` runs `n` times as many seeds, `OM_STORE_SEEDS=<n>`
 //! seeds 0 to `n - 1` and `OM_STORE_SEEDS=<a>..<b>` seeds `a` to `b - 1`,
-//! `OM_STORE_SEED=<s>` seed `s` alone.
+//! `OM_STORE_SEED=<s>` seed `s` alone; `OM_STORE_PLAIN` keeps of them only
+//! the seeds whose schedules draw none of the faults that lead to repair.
+//! The plant measurement takes `OM_PLANT=<name>[,<name>...]` to measure
+//! those defects alone, and `OM_PLANT_LIST` to list each seed's verdict.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
@@ -632,10 +635,7 @@ impl World {
         // One schedule in three draws the faults that lead to repair, from
         // a stream of its own, so that the others are the schedules they
         // would be without them.
-        let repair = {
-            let mut r = Rng::stream(seed, 13);
-            r.one_in(3).then(|| Rng::stream(seed, 14))
-        };
+        let repair = draws_repair(seed).then(|| Rng::stream(seed, 14));
         let mut rng = Rng::stream(seed, 7);
         // One schedule in three churns leaders: short timeouts, one entry
         // an append, and new leaders often cut off (Raft's figure 8).
@@ -3409,11 +3409,24 @@ fn is_group(name: &TreeName) -> bool {
 
 /// Runs one schedule.
 fn run(seed: u64, setup: Setup) -> Outcome<Coverage> {
-    let mut w = World::new(seed, setup)?;
-    w.run()?;
-    w.settle_minority()?;
-    for (_, view) in &w.views {
-        w.check_view(view)?;
+    run_counting(seed, setup).0
+}
+
+/// [`run`], and how many opens came up fenced, whatever the outcome.
+fn run_counting(seed: u64, setup: Setup) -> (Outcome<Coverage>, u64) {
+    let mut w = match World::new(seed, setup) {
+        Ok(w) => w,
+        Err(e) => return (Err(e), 0),
+    };
+    let outcome = w.run().and_then(|()| w.settle_minority()).and_then(|()| {
+        for (_, view) in &w.views {
+            w.check_view(view)?;
+        }
+        Ok(())
+    });
+    let fenced = w.cov.fenced_opens;
+    if let Err(e) = outcome {
+        return (Err(e), fenced);
     }
     w.cov.schedules = 1;
     w.cov.steps = w.step;
@@ -3422,11 +3435,27 @@ fn run(seed: u64, setup: Setup) -> Outcome<Coverage> {
     w.cov.after_append = w.after_append;
     w.cov.disk_faults = w.nodes.iter().map(|n| disk_faults(&n.sim)).sum();
     w.cov.faults += w.cov.disk_faults;
-    Ok(w.cov)
+    (Ok(w.cov), fenced)
 }
 
-/// The seeds of a run: `default` of them, scaled.
+/// Whether seed `seed`'s schedule draws the faults that lead to repair
+/// ([`World::new`]).
+fn draws_repair(seed: u64) -> bool {
+    Rng::stream(seed, 13).one_in(3)
+}
+
+/// The seeds of a run: `default` of them, scaled; with `OM_STORE_PLAIN`
+/// set, only those whose schedules draw none of the faults that lead to
+/// repair.
 fn seeds(default: u64) -> Vec<u64> {
+    let mut all = all_seeds(default);
+    if std::env::var("OM_STORE_PLAIN").is_ok() {
+        all.retain(|s| !draws_repair(*s));
+    }
+    all
+}
+
+fn all_seeds(default: u64) -> Vec<u64> {
     let read = |name: &str| std::env::var(name).ok().and_then(|v| v.parse::<u64>().ok());
     if let Some(seed) = read("OM_STORE_SEED") {
         return vec![seed];
@@ -3738,8 +3767,18 @@ fn planted_defects_found_by_how_many_seeds() {
         }
         let seeds = seeds(SEEDS);
         let mut kinds: BTreeMap<String, (u64, u64, String)> = BTreeMap::new();
+        // With `OM_PLANT_LIST`, each seed's verdict, and whether an open of
+        // that run came up fenced.
+        let list = std::env::var("OM_PLANT_LIST").is_ok();
+        let mut listed = Vec::new();
         for seed in &seeds {
-            if let Err(e) = run(*seed, setup(*seed, STEPS, Some(plant))) {
+            let (outcome, fenced) = run_counting(*seed, setup(*seed, STEPS, Some(plant)));
+            if list {
+                let fenced = if fenced > 0 { "fenced" } else { "unfenced" };
+                let found = if outcome.is_err() { "found" } else { "missed" };
+                listed.push(format!("{seed} {found} {fenced}"));
+            }
+            if let Err(e) = outcome {
                 let what = e.text.split_once(": ").map_or(e.text.as_str(), |(_, w)| w);
                 let what: String = what
                     .chars()
@@ -3759,6 +3798,9 @@ fn planted_defects_found_by_how_many_seeds() {
         }
         let found: u64 = kinds.values().map(|k| k.0).sum();
         eprintln!("{plant:?}: found by {found} of {} seeds", seeds.len());
+        if list {
+            eprintln!("  each seed: {}", listed.join(", "));
+        }
         for (kind, (n, first, text)) in kinds {
             eprintln!("  {n} seeds, the first {first}: {kind}");
             eprintln!("    in full: {text}");
