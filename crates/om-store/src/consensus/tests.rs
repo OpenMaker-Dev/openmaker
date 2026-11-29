@@ -72,7 +72,9 @@
 //! `OM_STORE_SEED=<s>` seed `s` alone; `OM_STORE_PLAIN` keeps of them only
 //! the seeds whose schedules draw none of the faults that lead to repair.
 //! The plant measurement takes `OM_PLANT=<name>[,<name>...]` to measure
-//! those defects alone, and `OM_PLANT_LIST` to list each seed's verdict.
+//! those defects alone, and `OM_PLANT_LIST` to list each seed's verdict;
+//! the cluster run takes `OM_STORE_LIST` to list each seed that ends with a
+//! member fenced.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
@@ -304,6 +306,8 @@ struct Coverage {
     /// to repair (the crashes alone fenced them).
     majority_fenced_plain: u64,
     minority_fenced_plain: u64,
+    /// Steady phases that opened with a majority fenced: no election.
+    steady_skipped: u64,
 }
 
 impl Coverage {
@@ -364,6 +368,7 @@ impl Coverage {
         self.minority_leader_kept += o.minority_leader_kept;
         self.majority_fenced_plain += o.majority_fenced_plain;
         self.minority_fenced_plain += o.minority_fenced_plain;
+        self.steady_skipped += o.steady_skipped;
     }
 }
 
@@ -798,6 +803,7 @@ impl World {
         // the phase has nothing to judge but what every step checks.
         if self.majority_fenced(&self.up()) {
             self.cov.steady_judged += 1;
+            self.cov.steady_skipped += 1;
             return Ok(());
         }
         self.writing = true;
@@ -3509,9 +3515,25 @@ fn report(name: &str, cov: &Coverage, secs: f64) {
 fn run_all(name: &str, seeds: Vec<u64>, steps: u64) {
     let started = Instant::now();
     let mut total = Coverage::default();
+    // With `OM_STORE_LIST`, a line for each seed whose run ends with a
+    // member fenced.
+    let list = std::env::var("OM_STORE_LIST").is_ok();
     for seed in seeds {
         match run(seed, setup(seed, steps, None)) {
-            Ok(cov) => total.add(&cov),
+            Ok(cov) => {
+                if list && cov.fenced_at_end > 0 {
+                    eprintln!(
+                        "seed {seed}: repair faults {}, fenced at the end {}, steady phase \
+                         skipped {}, minority phase skipped {}, stuck {}",
+                        draws_repair(seed),
+                        cov.fenced_at_end,
+                        cov.steady_skipped,
+                        cov.minority_fenced,
+                        cov.stuck_at_end
+                    );
+                }
+                total.add(&cov)
+            }
             Err(e) => panic!("{e}"),
         }
     }
