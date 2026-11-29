@@ -102,73 +102,90 @@ fn entries_at(
     })
 }
 
-/// Each entry of the index at `path`, in key order, with the record-id
-/// runs below it, read in one walk of the index (`View::walk`), which on
-/// the file engine costs about twice reading the index whole and a fifth of
-/// listing its keys and reading each entry by key (docs/server-storage.md
-/// 5, "Moving the other readers"). A run with nodes below it is given one
-/// empty child, which no run has: the entry is then not plain
-/// ([`plain_entry`]), and decodes as it does whole (`RidList::from_owned`
-/// reads its runs' keys and values only).
-fn walked_entries<'v>(
+/// A record-id run of an index entry, as a walk gives it (lent by the file
+/// engine's tree): its key, its value, and whether a node lies below it,
+/// which no run in the form OpenMaker writes has.
+struct Run<'v> {
+    segment: Cow<'v, [u8]>,
+    value: Option<Cow<'v, [u8]>>,
+    below: bool,
+}
+
+/// Each entry of the index at `path`, in key order, given to `each` with
+/// its own value and its runs, read in one walk of the index (`View::walk`),
+/// which on the file engine costs about twice reading the index whole and a
+/// fifth of listing its keys and reading each entry by key
+/// (docs/server-storage.md 5, "Moving the other readers"). Nothing is
+/// copied: `each` reads what the walk lends, in a buffer of runs used again
+/// for each entry. `each` answers whether to go on.
+fn each_walked_entry<'v>(
     view: &'v dyn View,
     path: &[&[u8]],
-) -> impl Iterator<Item = Read<OwnedNode>> + 'v {
-    let mut walk = view.walk(path).peekable();
-    let mut failed = false;
-    std::iter::from_fn(move || {
-        if failed {
-            return None;
-        }
-        loop {
-            let step = match walk.next()? {
-                Ok(step) => step,
-                Err(error) => {
-                    failed = true;
-                    return Some(Err(error.into()));
-                }
-            };
+    mut each: impl FnMut(&[u8], Option<&[u8]>, &[Run<'v>]) -> Read<bool>,
+) -> Read<()> {
+    type Entry<'v> = (Cow<'v, [u8]>, Option<Cow<'v, [u8]>>);
+    let mut runs: Vec<Run<'v>> = Vec::new();
+    let mut entry: Option<Entry<'v>> = None;
+    for step in view.walk(path) {
+        let step = step?;
+        match step.depth {
             // The index node itself.
-            if step.depth != 1 {
-                continue;
-            }
-            let mut entry = OwnedNode {
-                segment: step.segment.into_owned(),
-                value: step.head.value.map(Cow::into_owned),
-                push: step.head.list,
-                children: Vec::new(),
-            };
-            loop {
-                match walk.peek() {
-                    Some(Ok(next)) if next.depth >= 2 => {}
-                    Some(Err(_)) => {
-                        let Some(Err(error)) = walk.next() else {
-                            unreachable!("the step looked at")
-                        };
-                        failed = true;
-                        return Some(Err(error.into()));
-                    }
-                    _ => break,
-                }
-                let Some(Ok(step)) = walk.next() else {
-                    unreachable!("the step looked at")
-                };
-                if step.depth == 2 {
-                    entry.children.push(OwnedNode {
-                        segment: step.segment.into_owned(),
-                        value: step.head.value.map(Cow::into_owned),
-                        push: step.head.list,
-                        children: Vec::new(),
-                    });
-                } else if let Some(run) = entry.children.last_mut() {
-                    if run.children.is_empty() {
-                        run.children.push(OwnedNode::default());
+            0 => {}
+            1 => {
+                if let Some((segment, value)) = entry.take() {
+                    if !each(&segment, value.as_deref(), &runs)? {
+                        return Ok(());
                     }
                 }
+                runs.clear();
+                entry = Some((step.segment, step.head.value));
             }
-            return Some(Ok(entry));
+            2 => runs.push(Run {
+                segment: step.segment,
+                value: step.head.value,
+                below: false,
+            }),
+            _ => {
+                if let Some(run) = runs.last_mut() {
+                    run.below = true;
+                }
+            }
         }
-    })
+    }
+    if let Some((segment, value)) = entry {
+        each(&segment, value.as_deref(), &runs)?;
+    }
+    Ok(())
+}
+
+/// The records an entry with `value` and `runs` holds when it is plain, as
+/// `store::plain_entry` reads a whole entry: no value of its own, and runs
+/// that are exactly those `RidList::entries` writes for its records, with
+/// nothing below them.
+fn plain_runs(value: Option<&[u8]>, runs: &[Run<'_>]) -> Option<RidList> {
+    if value.is_some() {
+        return None;
+    }
+    let list = decoded_runs(runs)?;
+    let ours = list.entries();
+    let same = ours.len() == runs.len()
+        && ours.iter().zip(runs).all(|(ours, run)| {
+            ours.segment == *run.segment
+                && ours.value.as_deref() == run.value.as_deref()
+                && !run.below
+        });
+    same.then_some(list)
+}
+
+/// The records `runs` hold, as `RidList::from_owned` decodes an entry's
+/// runs; `None` when one does not decode.
+fn decoded_runs(runs: &[Run<'_>]) -> Option<RidList> {
+    let mut list = RidList::new();
+    for run in runs {
+        list.add_entry(&run.segment, run.value.as_deref().unwrap_or_default())
+            .ok()?;
+    }
+    Some(list)
 }
 
 /// Whether the node at `path` has a child.
@@ -776,20 +793,22 @@ fn checked_index(
     }
     let mut wanted = built.iter();
     let (mut entries, mut distinct) = (0u64, 0u64);
-    for entry in walked_entries(view, &path) {
-        let entry = entry?;
-        let Some((key, ids)) = wanted.next() else {
-            return Ok((false, None));
+    let mut agrees = true;
+    each_walked_entry(view, &path, |segment, value, runs| {
+        let held = wanted.next().filter(|(key, ids)| {
+            segment == key.as_slice() && plain_runs(value, runs).as_ref() == Some(*ids)
+        });
+        let Some((_, ids)) = held else {
+            agrees = false;
+            return Ok(false);
         };
-        if entry.segment != *key || plain_entry(&entry).as_ref() != Some(ids) {
-            return Ok((false, None));
-        }
         entries += ids.len() as u64;
         distinct += 1;
-    }
-    match wanted.next() {
-        None => Ok((true, Some((entries, distinct)))),
-        Some(_) => Ok((false, None)),
+        Ok(true)
+    })?;
+    match agrees && wanted.next().is_none() {
+        true => Ok((true, Some((entries, distinct)))),
+        false => Ok((false, None)),
     }
 }
 
@@ -955,29 +974,28 @@ fn sweep_index(
     // held before and whether the walk passed it (an entry, empty or not,
     // against a key that had none).
     let mut changed: BTreeMap<Vec<u8>, (Option<OwnedNode>, usize, bool)> = BTreeMap::new();
-    for entry in walked_entries(tx, &path) {
-        let entry = entry?;
-        let plain = plain_entry(&entry);
+    each_walked_entry(tx, &path, |segment, value, runs| {
+        let plain = plain_runs(value, runs);
         held += match &plain {
             Some(list) => list.len(),
-            None => RidList::from_owned(&entry).map_or(0, |ids| ids.len()),
+            None => decoded_runs(runs).map_or(0, |ids| ids.len()),
         } as u64;
         distinct += 1;
-        let want = wanted.remove(entry.segment.as_slice());
+        let want = wanted.remove(segment);
         let Some(list) = plain else {
-            continue;
+            return Ok(true);
         };
         let leaving = list
             .and(&swept)
             .and_not(want.as_ref().unwrap_or(&RidList::new()));
         let joining = want.map_or_else(RidList::new, |w| w.and_not(&list));
-        if leaving.is_empty() && joining.is_empty() {
-            continue;
+        if !leaving.is_empty() || !joining.is_empty() {
+            let kept = list.and_not(&leaving).or(&joining);
+            let replacement = (!kept.is_empty()).then(|| kept.to_node(segment.to_vec()));
+            changed.insert(segment.to_vec(), (replacement, list.len(), true));
         }
-        let kept = list.and_not(&leaving).or(&joining);
-        let replacement = (!kept.is_empty()).then(|| kept.to_node(entry.segment.clone()));
-        changed.insert(entry.segment, (replacement, list.len(), true));
-    }
+        Ok(true)
+    })?;
     // Only missing keys remain in `wanted`.
     for (key, ids) in wanted {
         changed.insert(key.to_vec(), (Some(ids.to_node(key.to_vec())), 0, false));
