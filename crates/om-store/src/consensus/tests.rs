@@ -3621,10 +3621,10 @@ const SMALL_ENTRY: u64 = 512;
 
 /// The longest an election attempt of the steady phase takes, with an
 /// election timeout of `election` ticks, the unit the runs give the longest
-/// spell without a leader in: a timeout running out (at most `2 * election
-/// - 1` ticks) and two round trips, the pre-vote's and the vote's, each at
-/// most twice the larger of the opening election's delay and the phase's
-/// later largest delay, two ticks.
+/// spell without a leader in: a timeout running out (at most twice the
+/// election timeout less a tick) and two round trips, the pre-vote's and
+/// the vote's, each at most twice the larger of the opening election's
+/// delay and the phase's later largest delay, two ticks.
 fn attempt_ticks(election: u64) -> u64 {
     2 * election - 1 + 2 * 2 * longest_delay(election)
 }
