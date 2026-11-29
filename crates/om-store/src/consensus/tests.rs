@@ -3631,7 +3631,7 @@ const ATTEMPTS: u64 = 8;
 /// first splits the vote. So each case gets as many attempts as leave the
 /// chance that all fail that [`ATTEMPTS`] leave a full cluster of three,
 /// by the share of attempts that fail at the opening election's delay, the
-/// worst, measured by [`election_attempts_by_voters`] over 20,000
+/// worst, measured over 20,000
 /// elections each: 0.425 for three of three, 0.676 for two of three, 0.406
 /// for five of five, 0.580 for four of five, 0.789 for three of five.
 fn election_attempts(members: usize, voters: usize) -> u64 {
@@ -3654,8 +3654,14 @@ fn election_attempts(members: usize, voters: usize) -> u64 {
 /// vote's, each at most twice the larger of the opening election's delay
 /// and the phase's later largest delay, two ticks.
 fn attempt_ticks(election: u64) -> u64 {
-    let delay = ((election - 1) / 2).max(1).max(2);
-    2 * election - 1 + 2 * 2 * delay
+    2 * election - 1 + 2 * 2 * longest_delay(election)
+}
+
+/// The longest a message takes in the steady phase, with an election
+/// timeout of `election` ticks: the opening election's delay, or the two
+/// ticks of later in the phase.
+fn longest_delay(election: u64) -> u64 {
+    ((election - 1) / 2).max(1).max(2)
 }
 
 /// How long an election may take in the steady phase, with an election
@@ -6472,6 +6478,25 @@ impl Timed {
         }
     }
 
+    /// Member `i` starts again from what it holds: a fresh timer, its next
+    /// start count, its messages in flight left to arrive.
+    fn restart(&mut self, i: usize) {
+        let c = &self.cores[i];
+        let rec = Recovered {
+            server: c.me(),
+            start_count: c.start() + 1,
+            term: c.term(),
+            vote: c.vote,
+            base: c.base(),
+            terms: c.terms.clone(),
+            committed: c.committed(),
+            published: c.published(),
+            largest: None,
+            repair: c.repair(),
+        };
+        self.cores[i] = Core::new(c.cfg.clone(), &rec).unwrap();
+    }
+
     /// The leader of the newest term any member leads.
     fn leader(&self) -> Option<usize> {
         (0..self.cores.len())
@@ -6605,47 +6630,60 @@ fn a_leader_whose_majority_is_fenced_or_cut_off_gives_way() {
     assert_eq!(after, before, "planted, nothing more is committed");
 }
 
-/// How often an election attempt of the steady phase fails (section 12,
-/// the election check), by the members that may vote: bare cores of
-/// `members` with `fenced` of them in repair, all followers of term 1 with
-/// fresh timers, on a network where every message takes the opening
-/// election's delay, or one or two ticks after it. Prints, for each
-/// timing, the attempts (terms raised before a leader) per election, the
-/// share of attempts that failed, the most attempts and ticks seen, and how
-/// many elections took longer than the bound gives.
+/// How long the steady phase's elections take (section 12, the election
+/// check), by the members free of a repair: bare cores of `members`,
+/// `fenced` of them in repair, a leader in office that its followers have
+/// heard for a while, every message taking the timing's longest delay in
+/// the phase ([`longest_delay`]); then the leader starts again, with a
+/// fresh timer and its messages in flight still delivered, as the steady
+/// phase restarts a leader, and the ticks until a leader is in office are
+/// counted, the cores carrying their timers and messages from one attempt
+/// to the next. Prints, for each timing, the largest count seen, the
+/// counts that 1 in 10,000 and 1 in 100,000 elections exceed, and the
+/// deadline in force ([`election_bound`]), with how many passed it.
 #[test]
 #[ignore = "a measurement: run in release"]
-fn election_attempts_by_voters() {
-    let trials: u64 = std::env::var("OM_TRIALS")
+fn election_ticks_by_voters() {
+    let trials: usize = std::env::var("OM_TRIALS")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(20_000);
+        .unwrap_or(200_000);
     for (members, fenced) in [(3, 0), (3, 1), (5, 0), (5, 1), (5, 2)] {
         let fenced: Vec<usize> = (1..=fenced).collect();
         for timing in [(4, 1), (10, 3), (16, 4)] {
-            let opening = ((timing.0 - 1) / 2).max(1);
-            for delay in [(opening, opening), (1, 2)] {
-                let (mut attempts, mut most, mut longest, mut over) = (0u64, 0u64, 0u64, 0u64);
-                let bound = election_bound(timing.0, members, members - fenced.len());
-                for seed in 0..trials {
-                    let mut net = Timed::new(members, &fenced, timing, delay, seed);
-                    let l = net.elect(100_000).expect("a leader");
-                    let a = net.cores[l].term() - 1;
-                    attempts += a;
-                    most = most.max(a);
-                    longest = longest.max(net.now);
-                    over += u64::from(net.now > bound);
+            let delay = longest_delay(timing.0);
+            let bound = election_bound(timing.0, members, members - fenced.len());
+            let mut ticks = Vec::with_capacity(trials);
+            for seed in 0..trials as u64 {
+                let mut net = Timed::new(members, &fenced, timing, (delay, delay), seed);
+                net.elect(100_000).expect("a first leader");
+                // Heard a while, for a random part of a timeout more.
+                let heard = 2 * timing.0 + net.rng.below(2 * timing.0);
+                for _ in 0..heard {
+                    net.step();
                 }
-                let failed = (attempts - trials) as f64 / attempts as f64;
-                eprintln!(
-                    "members {members}, fenced {}, timeout {}, delay {delay:?}: {:.3} attempts \
-                     per election, {failed:.3} of attempts failed, at most {most} attempts and \
-                     {longest} ticks; bound {bound} ticks, passed by {over} of {trials}",
-                    fenced.len(),
-                    timing.0,
-                    attempts as f64 / trials as f64,
-                );
+                let l = net.leader().expect("a leader in office");
+                net.restart(l);
+                let from = net.now;
+                net.elect(1_000_000).expect("a leader");
+                ticks.push(net.now - from);
             }
+            ticks.sort_unstable();
+            let n = ticks.len();
+            let (largest, one_in_10k, one_in_100k) = (
+                ticks[n - 1],
+                ticks[n - 1 - n / 10_000],
+                ticks[n - 1 - n / 100_000],
+            );
+            let over = ticks.iter().filter(|t| **t > bound).count();
+            eprintln!(
+                "members {members}, fenced {}, timeout {}, delay {delay}: median {}, largest \
+                 {largest}, exceeded by 1 in 10,000: {one_in_10k}, by 1 in 100,000: \
+                 {one_in_100k}; deadline {bound}, passed by {over} of {n}",
+                fenced.len(),
+                timing.0,
+                ticks[n / 2],
+            );
         }
     }
 }

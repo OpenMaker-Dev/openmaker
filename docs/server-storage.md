@@ -5323,8 +5323,13 @@ every step it checks:
 - that every error a member's store returns follows a fault its disk
   injected during that very call;
 - that a fenced member (section 7.5) sends no vote grant, no pre-vote
-  grant and no acknowledgement (the fenced answer check), seen as it
-  sends it;
+  grant and no acknowledgement, answers an append of its own term only
+  with `Fenced`, and takes no entry, its log ending where its start left
+  it (the fenced answer check), seen as it sends or takes;
+- that the first message a member releases after a start that found a
+  sign, or came up fenced, finds the repair in both copies of `state` on
+  its disk (the record check: recorded before the member answers
+  anyone);
 - that a fenced member asks for no vote or pre-vote, and is never a
   pre-candidate, candidate or leader, and never serves (the fenced role
   check);
@@ -5481,22 +5486,19 @@ hand and fails with the plant in. The plants:
 - a leader that keeps a follower blocked when it starts again with a
   larger limit (the progress check, in the steady phase);
 - a fenced member that grants a vote, that grants a pre-vote, and that
-  takes its leader's entries and acknowledges them (the fenced answer
-  check; now and then what follows from such a member first: its log
-  refuses entries past an unreadable end, it writes over a place of its
-  log that the simulator keeps failing reads, or, never answering
-  `Fenced`, it is not reported by the leader);
+  takes its leader's entries and refuses or acknowledges them as any
+  follower does (the fenced answer check, as it takes them or answers);
 - a fenced member that stands when its timer runs out (the fenced role
   check);
 - a passed-over copy with no whole batch after the marker whose mark is
   removed with no record and no fence (the sign check);
-- a repair recorded only once the member has answered another member, a
-  record cleared by a start that finds no sign, and an unreadable end
-  that fences its own start and is never recorded (the fence kept check:
-  a crash in the window before the late record, the start after, and a
-  start that reads the place again; for the last, now and then the
-  progress or the election check first, which hold a member with no
-  record to what its disk says, free of a repair).
+- a repair recorded only after the start's first answer has gone out
+  (the record check, at that answer);
+- a record cleared by a start that finds no sign (the fence kept check);
+- an unreadable end that fences its own start and is never recorded (the
+  record check at the member's first answer, or, when it starts again
+  before answering anyone and the place then reads, the fence kept
+  check).
 
 Five are measured but not required, and a fixed test holds each: a
 leader counting a success past what it sent (only a member that lies
