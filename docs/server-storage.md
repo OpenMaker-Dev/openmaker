@@ -5400,7 +5400,9 @@ phase's longest delay at the timing (the opening election's, 4 and 7
 ticks at timeouts of 10 and 16; at 4, whose opening delay is one tick,
 the later network's one or two), and the cores carrying their timers and
 messages from one attempt to the next: over 200,000 elections of each
-case, the ticks from the restart to a leader in office, largest seen,
+case, the ticks from the restart to a leader in office (a leader of the
+highest term any member has, the election check's own condition, by one
+shared predicate), largest seen,
 exceeded by 1 in 10,000 and by 1 in 100,000 elections, at timeouts of 4,
 10 and 16, are 79/62/71, 329/215/284 and 600/391/497 with three voters of
 three; 231/141/169, 651/465/569 and 1189/827/1019 with two of three;
@@ -5410,10 +5412,8 @@ three; 231/141/169, 651/465/569 and 1189/827/1019 with two of three;
 is half again the largest seen, rounded up to ten ticks: 120, 500 and 900
 ticks with three of three; 350, 980 and 1790 with two of three; 140, 440
 and 900 with five of five; 210, 580 and 1170 with four of five; 480, 1600
-and 3470 with three of five. From the count 1 in 10,000 exceed to the one
-1 in 100,000 exceed the tail grows by at most a quarter of the largest,
-so the margin is at least two more tenfold drops in chance beyond the
-largest seen, were the tail to go on so. The bound it replaces (eight
+and 3470 with three of five: an empirical choice, which says nothing of
+how rare a longer election is. The bound it replaces (eight
 attempts of a timeout and two round trips each, more for fewer voters, by
 the share of failed attempts raised to the number of attempts) was a rule
 of thumb: a failed pre-vote uses time without raising a term, and a split

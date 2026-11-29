@@ -3650,11 +3650,9 @@ fn longest_delay(election: u64) -> u64 {
 /// measured: the ticks from a leader's restart to a leader in office, over
 /// 200,000 elections of each case, at the phase's longest delays. The
 /// deadline is half again the largest count seen, rounded up to ten ticks:
-/// from the count 1 in 10,000 elections exceed to the one 1 in 100,000
-/// exceed the tail grows by at most a quarter of the largest in every case,
-/// so the margin is at least two more tenfold drops in chance beyond the
-/// largest seen, were the tail to go on so. Fewer voters leave fewer to
-/// break a tie, and their elections take longer.
+/// an empirical choice, which says nothing of how rare a longer election
+/// is. Fewer voters leave fewer to break a tie, and their elections take
+/// longer.
 fn election_bound(election: u64, members: usize, voters: usize) -> u64 {
     // The largest of 200,000 at timeouts of 4, 10 and 16.
     let largest: [u64; 3] = match (members, voters) {
