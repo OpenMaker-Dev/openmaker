@@ -5228,14 +5228,14 @@ make a sign too, now and then: a crash that tears a write of `state` that
 covers no new batch leaves a damaged copy beside a log that ends at the
 marker, and the member is fenced though it lost nothing (section 7.5).
 Since nothing clears a repair yet, a schedule can end with a majority
-fenced. Of 240 seeds, 82 draw the faults that lead to repair: 89 copies
-damaged and 63 unreadable at a start, 22 tails after them (8 damaged, 6
-cut short, 8 emptied) and 72 places at a log's end that fail reads (none
+fenced. Of 240 seeds, 82 draw the faults that lead to repair: 90 copies
+damaged and 64 unreadable at a start, 22 tails after them (8 damaged, 6
+cut short, 8 emptied) and 71 places at a log's end that fail reads (none
 is drawn on a disk whose cache shows other bytes than the device, after
-a stop with a write pending, since the open reads the cache); 147 opens
-found a passed-over copy with no whole batch after the marker and 108 an
+a stop with a write pending, since the open reads the cache); 149 opens
+found a passed-over copy with no whole batch after the marker and 107 an
 unreadable end (the first counts include signs the crashes made on their
-own, in every kind of schedule), 565 opens came up fenced, 149 members
+own, in every kind of schedule), 568 opens came up fenced, 149 members
 were fenced when their cluster settled, and 36 runs ended with a
 majority fenced, skipping the steady phase's election and the minority
 phase, all of them schedules that draw the faults. Of the other 158, 7
