@@ -5345,9 +5345,10 @@ At a timeout of 4 the delay is one
 tick: one round trip takes two ticks, the pre-vote's and the vote's
 together four, so a member that does not restart its timer on standing
 has its votes processed after the tick a timeout drawn at 4 falls due,
-and the seeded runs find it there too: of 240 seeds with that plant, 126
-fail, all by this timing check, 48 of the 142 schedules with a timeout
-of 4, 36 of 52 with 10 and 42 of 46 with 16. The fixed test below holds it on a
+and the seeded runs find it there too: of 240 seeds with that plant, 105
+fail, all by this timing check, 39 of the 142 schedules with a timeout
+of 4, 32 of 52 with 10 and 34 of 46 with 16 (126 before part 2's faults:
+where members are fenced, fewer elections run). The fixed test below holds it on a
 network that delays every message two ticks. Then
 the client writes on every tick for twenty election timeouts (after five
 more for the member with a smaller largest entry, which then starts
@@ -5460,8 +5461,10 @@ hand and fails with the plant in. The plants:
   larger limit (the progress check, in the steady phase);
 - a fenced member that grants a vote, that grants a pre-vote, and that
   takes its leader's entries and acknowledges them (the fenced answer
-  check; taking entries past an unreadable end, its log refuses them
-  first, now and then);
+  check; now and then what follows from such a member first: its log
+  refuses entries past an unreadable end, it writes over a place of its
+  log that the simulator keeps failing reads, or, never answering
+  `Fenced`, it is not reported by the leader);
 - a fenced member that stands when its timer runs out (the fenced role
   check);
 - a passed-over copy with no whole batch after the marker whose mark is
@@ -5470,7 +5473,9 @@ hand and fails with the plant in. The plants:
   record cleared by a start that finds no sign, and an unreadable end
   that fences its own start and is never recorded (the fence kept check:
   a crash in the window before the late record, the start after, and a
-  start that reads the place again).
+  start that reads the place again; for the last, now and then the
+  progress or the election check first, which hold a member with no
+  record to what its disk says, free of a repair).
 
 Five are measured but not required, and a fixed test holds each: a
 leader counting a success past what it sent (only a member that lies
@@ -5483,8 +5488,9 @@ fenced core never leads, and which a core-level test holds; the fence
 taken away whole (the member's open records the possible loss as a single
 server does and goes on, as before part 2), run with the fence's own
 checks off so that the checks of consensus must find what it costs, which
-needs a double fault followed by the right election and @UNFENCED@ (its
-guard is the fixed schedule below); and a leader that counts a fenced
+needs a double fault followed by the right election and is found by 2
+seeds of 240, the first 75, by the completeness check (its guard is the
+fixed schedule below); and a leader that counts a fenced
 member's answer as hearing from it, which costs nothing on a network
 split in two sides, the only kind the simulator draws, and which the
 fixed test of one cut link holds. The checks that a leader keeps

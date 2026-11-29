@@ -3714,15 +3714,26 @@ fn expected(plant: Plant) -> (&'static [Check], &'static [&'static str]) {
         // fenced member that takes entries past an unreadable end has them
         // refused by its log.
         Plant::FenceGrantsVote | Plant::FenceGrantsPreVote => (&[Check::FenceAnswer], &[]),
+        // Or, now and then, what follows from a fenced member that acts as a
+        // follower: it never answers `Fenced`, so the leader never reports
+        // it, and it writes over a place of its log that fails reads, which
+        // the simulator keeps only where a fenced member writes nothing.
         Plant::FenceAcknowledges => (
-            &[Check::FenceAnswer, Check::Refused],
+            &[
+                Check::FenceAnswer,
+                Check::Refused,
+                Check::LogMatching,
+                Check::Settle,
+            ],
             &["the log refuses appends: it ends at a place the device failed to read"],
         ),
         Plant::FenceStands | Plant::FenceServes => (&[Check::FenceStand], &[]),
         // A repair that does not outlast the start that found it.
-        Plant::RepairAfterAnswer | Plant::RepairClearedByRestart | Plant::UnreadableUnrecorded => {
-            (&[Check::FenceKept], &[])
-        }
+        Plant::RepairAfterAnswer | Plant::RepairClearedByRestart => (&[Check::FenceKept], &[]),
+        // Or, before a later start, a member fenced with no record held to
+        // what its disk says, a member free of a repair: to catch up, and
+        // to count as a voter for the election's bound.
+        Plant::UnreadableUnrecorded => (&[Check::FenceKept, Check::Progress, Check::Election], &[]),
         Plant::MarkUnsettled => (&[Check::FenceFound], &[]),
         // A leader kept in office by fenced members, which cannot elect
         // another: the simulator's splits put every member on one side or
