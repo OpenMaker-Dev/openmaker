@@ -1071,7 +1071,7 @@ pub(crate) fn commit(
     // uploads for it: the client never had it (`views::keep_hidden`).
     let hidden = crate::views::hidden_fields(&derived, &access);
     tx.begin_commit();
-    let changes = tx.guarded(|tx| {
+    let written = tx.guarded(|tx| {
         let mut writes = RecordWrites::default();
         let (changes, failed) = commit_list(
             file,
@@ -1083,11 +1083,32 @@ pub(crate) fn commit(
             &hidden,
             &mut writes,
         );
-        if let Some(error) = failed.err().or_else(|| writes.finish(tx).err()) {
-            tx.refuse(format!("a read of the file failed: {error}"));
+        match failed.and_then(|()| writes.finish(tx)) {
+            Ok(()) => Ok(changes),
+            // Nothing written yet, as the journal says: refused as
+            // `unstorable` refuses a commit, every upload still staged.
+            Err(error) if !tx.has_written() => {
+                tx.withdraw_commit();
+                Err(read_failed(&error))
+            }
+            Err(error) => {
+                tx.refuse(format!("a read of the file failed: {error}"));
+                Ok(changes)
+            }
         }
-        changes
     });
+    let changes = match written {
+        Ok(changes) => changes,
+        Err(refused) => {
+            return (
+                CommitReply {
+                    result: Err(refused),
+                    unused: staged,
+                },
+                Vec::new(),
+            )
+        }
+    };
     for change in &changes {
         locks.release_once_stored(change.path.clone(), user);
         tx.once_stored(change_line(file, "", change));
@@ -1103,7 +1124,10 @@ pub(crate) fn commit(
 
 /// A commit refused before its first write because a read of the file
 /// failed (the file engine's reads never fail): refused as [`unstorable`]
-/// refuses one, nothing written and the staged records left staged.
+/// refuses one, nothing written and the staged records left staged. Before
+/// the first write is decided by what the transaction's journal holds
+/// ([`Transaction::has_written`]), wherever the read is: in the checks
+/// before the commit begins, or among its writes before the first.
 /// OpenMaker's own rule: FileMaker has no such failure to compare.
 fn read_failed(error: &om_hbam::Error) -> CommitError {
     CommitError::Refused(format!(
@@ -1355,7 +1379,9 @@ fn unstorable(
 /// out of `staged`, through `writes`; an edited record keeps its stored
 /// values of the `hidden` fields. Every entry passed [`unstorable`]: what
 /// it leaves out below asked for nothing. Returns the changes made, and a
-/// read that failed, which ends the writes.
+/// read that failed, which ends the writes: a record taken out of `staged`
+/// and not written goes back while the commit has written nothing, so that
+/// a refusal then leaves every upload staged.
 #[allow(clippy::too_many_arguments)]
 fn commit_list(
     file: &str,
@@ -1447,19 +1473,31 @@ fn commit_entry(
         warn!("{file:?}: commit of record {id} refused: its modification count is not one");
         return Ok(None);
     }
-    let existed = held(tx)?;
-    if let Some(fields) = hidden.get(t) {
-        let segments: Vec<&[u8]> = path.iter().map(Vec::as_slice).collect();
-        if let Some(stored) = tx.subtree(&segments, NO_LIMIT)? {
-            let stored = stored.into_owned();
-            crate::views::keep_hidden(&mut record, &stored, fields);
+    // The upload as it came, to go back to `staged` if a read fails before
+    // the commit's first write (`commit`): copied only until then.
+    let upload = (!tx.has_written()).then(|| record.clone());
+    let written = (|| {
+        if let Some(fields) = hidden.get(t) {
+            let segments: Vec<&[u8]> = path.iter().map(Vec::as_slice).collect();
+            if let Some(stored) = tx.subtree(&segments, NO_LIMIT)? {
+                let stored = stored.into_owned();
+                crate::views::keep_hidden(&mut record, &stored, fields);
+            }
         }
+        writes.write(tx, t, id, Some(record))
+    })();
+    if let Err(error) = written {
+        if let Some(upload) = upload.filter(|_| !tx.has_written()) {
+            staged.insert(path.to_vec(), upload);
+        }
+        return Err(error);
     }
-    writes.write(tx, t, id, Some(record))?;
-    Ok(Some(if existed {
-        attention::MODIFY
-    } else {
+    // An edit is of a record there, a new record of none: both were read
+    // just above, and nothing was written since.
+    Ok(Some(if new {
         attention::ADD
+    } else {
+        attention::MODIFY
     }))
 }
 
@@ -1576,9 +1614,10 @@ pub(crate) fn commit_records(
         }
     }
     let tables: std::collections::BTreeSet<u64> = records.iter().map(|r| r.table).collect();
-    // The commit is saved even when it writes nothing, as it always was.
+    // The commit is saved even when it writes nothing, as it always was,
+    // unless a read fails before its first write, which refuses it.
     tx.begin_commit();
-    let changes = tx.guarded(|tx| {
+    let written = tx.guarded(|tx| {
         let mut writes = RecordWrites::default();
         let (changes, failed) = write_records(tx, records, environment, &mut writes);
         let done = failed.and_then(|()| {
@@ -1592,13 +1631,27 @@ pub(crate) fn commit_records(
             }
             writes.finish(tx)
         });
-        // A read that fails once the commit wrote refuses it: the engine
-        // takes it back, and the step fails with the save's error.
-        if let Err(error) = done {
-            tx.refuse(format!("a read of the file failed: {error}"));
+        match done {
+            Ok(()) => Ok(changes),
+            // Nothing written yet, as the journal says: refused with 802,
+            // as a read that fails before the commit begins refuses it.
+            Err(error) if !tx.has_written() => {
+                tx.withdraw_commit();
+                Err((802, format!("a read of the file failed: {error}")))
+            }
+            // A read that fails once the commit wrote refuses it: the
+            // engine takes it back, and the step fails with the save's
+            // error.
+            Err(error) => {
+                tx.refuse(format!("a read of the file failed: {error}"));
+                Ok(changes)
+            }
         }
-        changes
     });
+    let changes = match written {
+        Ok(changes) => changes,
+        Err(refused) => return (Err(refused), Vec::new()),
+    };
     for change in &changes {
         locks.release_once_stored(change.path.clone(), user);
         tx.once_stored(change_line(file, "script ", change));

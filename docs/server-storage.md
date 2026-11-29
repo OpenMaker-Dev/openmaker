@@ -2106,11 +2106,15 @@ file cannot hold there (`om_hbam::writer::put_refusals`, checked on the
 node where it is: beneath a value, or a node the writer cannot write) is
 refused and changes nothing; an operation logs it as before, or, where its
 own checks leave no refusal to expect (op87, op88, op240), fails its
-commit with it (`Transaction::refuse`). One write is not checked so: a
-server script's commit's change to a container library, which the commit
-always made in place beneath whatever the library holds, asking only the
-library's own rules (`Transaction::replace_unchecked`; "Moving the other
-readers", item 5). Whether a write reaches the
+commit with it (`Transaction::refuse`). Two kinds of write are not
+checked so, each made as the commit always made it, in place, its
+questions asked before: a commit's upkeep of its records, record lists,
+index entries and counts (`Transaction::upkeep`), whose questions are
+asked of the tree as it stands before each record is written; and a
+server script's commit's change to a container library, beneath whatever
+the library holds, asking only the library's own rules
+(`Transaction::replace_unchecked`; both in "Moving the other readers",
+item 5). Whether a write reaches the
 derived state is decided by its path (`store::feeds_derived`): everything
 outside the tables and the file's container library `[1f]` does, and in a
 table its root and its field catalog `[T, 03]` do, but for a field's next
@@ -2321,11 +2325,21 @@ first, each with the test view's runs of its tests:
    hold what it leaves, as before, with the save's error, where the check
    would have refused it with another text
    ([#1242](https://github.com/OpenMaker-Dev/openmaker/issues/1242)). The
-   commit's other writes (its records, record lists, index entries and
-   counts) are refused by that check only where the commit refused them
-   before: a record by the same check, and the rest beneath the nodes
-   the record's own check reads (`engine::records::record_refusal`), with
-   index keys cut below the writer's longest key. What a commit's save did before
+   commit's other writes, its upkeep (its records, record lists, index
+   entries and counts, `Transaction::upkeep`), are made the same way, in
+   place, without that check: before it writes a record the commit asks
+   the questions it always asked, of the tree as it stands then (the
+   record's own and each index's, `engine::records::record_refusal`),
+   and none of its writes after them is asked again, so that none is
+   refused part way by a shape the commit's own writes left a moment
+   before. A move that takes a record out of the last entry beside a
+   length header leaves the index node reading as a value of length zero
+   (`OwnedNode::assembled`); the entry it joins is put beneath it all the
+   same, as when the commit edited the store's tree in place, where the
+   check refused it (#1241's second review). A record that a later
+   record of the same commit, or a later commit, would write beneath
+   such a node is refused by its own questions, as before. A node the
+   file cannot hold fails the save, as before. What a commit's save did before
    it wrote the file (each table's record list, the sweeps, the counts)
    is the end of the operation now, so the checking transaction checks
    it and an entry would carry it, and the save writes only the file.
@@ -2334,12 +2348,17 @@ first, each with the test view's runs of its tests:
    each operation, and no reading can be taken between them; and the
    bookkeeping writes what it wrote, after every record, as before. A
    read that fails (the store engine's; the file engine's never fail)
-   refuses the commit: before its first write as one that cannot be
-   stored, nothing written and op70's staged records left staged, op70
-   answering with its system exception and a server script's step with
-   802, as a read that fails ends a script run ("A read that fails ends
-   the run", above); after it, the commit is taken back whole and
-   answered as not stored, op70's system exception and the step's 800.
+   refuses the commit. Before its first write, as the transaction's
+   journal tells it (`Transaction::has_written`), wherever the read is
+   (in the checks before the commit begins or among its writes before
+   the first), it is refused as one that cannot be stored and not saved:
+   nothing written, every upload of op70's left staged (the one a record
+   write had taken out put back), op70 answering with its system
+   exception and a server script's step with 802, as a read that fails
+   ends a script run ("A read that fails ends the run", above). After
+   it, the commit is taken back whole and answered as not stored, op70's
+   system exception and the step's 800, and an upload it had taken out
+   is lost with those it wrote, as a save that fails loses them.
    That is OpenMaker's own rule: FileMaker has no such failure to compare
    (`engine::tests::a_read_that_fails_refuses_the_commit_and_changes_nothing`
    fails each read of a commit in turn). Still on the store, through the

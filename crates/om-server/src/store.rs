@@ -652,6 +652,12 @@ impl Journal {
         self.refused.is_some()
     }
 
+    /// Whether the change wrote the tree: a node put, replaced or removed,
+    /// which a roll-back would put back.
+    pub(crate) fn wrote_tree(&self) -> bool {
+        !self.undo.is_empty()
+    }
+
     /// Whether the change has effects to store or take back: it changed
     /// the tree, a basis of stored calculations, or a write of it was
     /// refused.

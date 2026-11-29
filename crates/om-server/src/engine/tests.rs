@@ -4364,20 +4364,24 @@ fn a_move_out_of_the_last_entry_beside_a_length_header_is_written() {
 
 /// docs/server-storage.md 5 (a commit's reads, OpenMaker's own rule): a
 /// read of the file that fails refuses the commit. Before the commit's
-/// first write it is refused as one that cannot be stored: nothing written,
-/// op70's staged records left staged, a server script's step answering
-/// 802. After it, the commit is taken back whole and answered as not
-/// stored: op70's system exception, the script step's 800. Each read of an
-/// op70 (an edit that moves a record between keys, a new record, a
-/// deletion) and of a server script's commit (a new record with container
+/// first write, as its journal tells it, it is refused as one that cannot
+/// be stored: nothing written, every upload of op70's left staged (the one
+/// its record write had taken out put back), a server script's step
+/// answering 802. After it, the commit is taken back whole and answered as
+/// not stored: op70's system exception, with the uploads it had not taken
+/// still staged, and the script step's 800. Each read of an op70 (an edit
+/// that moves a record between keys, which writes first, a deletion, a new
+/// record) and of a server script's commit (a new record with container
 /// data and the deletion of the record holding the photo, whose reference
-/// it releases) fails in turn, on a file with stored indexes, and every
-/// node and flag stays as it was. The file engine's reads never fail; a
-/// test switch fails them (`transaction::READ_FAULT`). The check of the
-/// commits' writes is on, as in every test of the server.
+/// it releases) fails in turn, on a file with stored indexes; for each, the
+/// test switch says whether the transaction had written the tree when the
+/// read failed (`transaction::READ_FAULT_WROTE`), and so which answer is
+/// right, and every node and flag stays as it was. The file engine's reads
+/// never fail; a test switch fails them (`transaction::READ_FAULT`). The
+/// check of the commits' writes is on, as in every test of the server.
 #[test]
 fn a_read_that_fails_refuses_the_commit_and_changes_nothing() {
-    use super::transaction::READ_FAULT;
+    use super::transaction::{READ_FAULT, READ_FAULT_WROTE};
     use crate::writes::RecordWrite;
     let t = uint_segment(fixture::TABLE);
     let mut tree = fixture::tree(&[], true);
@@ -4479,8 +4483,10 @@ fn a_read_that_fails_refuses_the_commit_and_changes_nothing() {
         let mut answers = BTreeMap::new();
         for fails in 1.. {
             READ_FAULT.with(|fault| fault.set((0, fails)));
+            READ_FAULT_WROTE.with(|wrote| wrote.set(None));
             let outcome = engine.submit(&file, operation());
             let (reads, _) = READ_FAULT.with(|fault| fault.replace((0, 0)));
+            let wrote = READ_FAULT_WROTE.with(std::cell::Cell::take);
             if reads < fails {
                 // Every read of the commit made, none failed: it was stored.
                 assert!(
@@ -4501,37 +4507,62 @@ fn a_read_that_fails_refuses_the_commit_and_changes_nothing() {
                 "{kind}: read {fails} failed"
             );
             assert!(outcome.notices.changes.is_empty(), "{kind}: read {fails}");
+            let wrote = wrote.expect("the read that failed says whether a write came before it");
             let answer = match &outcome.reply {
                 Reply::CommitRecords(CommitReply {
                     result: Err(CommitError::Refused(why)),
                     unused,
                 }) => {
+                    assert!(!wrote, "{kind}: read {fails} came after a write: {why}");
                     assert!(why.contains("a read of the file failed"), "{why}");
-                    assert_eq!(unused, &staged, "the staged records stay staged");
-                    "refused, staged records kept"
+                    assert_eq!(unused, &staged, "every upload stays staged");
+                    "refused before a write, every upload staged"
                 }
                 Reply::CommitRecords(CommitReply {
                     result: Err(CommitError::NotSaved(why)),
-                    ..
+                    unused,
                 }) => {
+                    assert!(wrote, "{kind}: read {fails} came before any write: {why}");
                     assert!(why.contains("a read of the file failed"), "{why}");
-                    "not stored"
+                    // Record 2's edit writes first, so its upload was taken;
+                    // record 7's stays staged until its entry takes it.
+                    let seven = vec![t.clone(), vec![5], serial::encode(7)];
+                    match unused.len() {
+                        0 => "not stored after a write, nothing staged",
+                        1 => {
+                            assert_eq!(unused.get(&seven), staged.get(&seven));
+                            "not stored after a write, record 7 staged"
+                        }
+                        _ => panic!("{kind}: read {fails}: {unused:?} staged"),
+                    }
                 }
                 Reply::CommitScriptRecords(Err((802, why))) => {
+                    assert!(!wrote, "{kind}: read {fails} came after a write: {why}");
                     assert!(why.contains("a read of the file failed"), "{why}");
-                    "802"
+                    "802 before a write"
                 }
                 Reply::CommitScriptRecords(Err((800, why))) => {
+                    assert!(wrote, "{kind}: read {fails} came before any write: {why}");
                     assert!(why.contains("a read of the file failed"), "{why}");
-                    "800"
+                    "800 after a write"
                 }
                 other => panic!("{kind}: read {fails}: {other:?}"),
             };
             *answers.entry(answer).or_insert(0) += 1;
         }
-        // Both kinds of answer happened: some reads came before the first
-        // write, others after.
-        assert_eq!(answers.len(), 2, "{kind}: {answers:?}");
+        println!("{kind}: {answers:?}");
+        // Every kind of answer happened: some reads came before the first
+        // write, others after, before and after op70's last upload was
+        // taken.
+        let expected: &[&str] = match kind {
+            "op70" => &[
+                "not stored after a write, nothing staged",
+                "not stored after a write, record 7 staged",
+                "refused before a write, every upload staged",
+            ],
+            _ => &["800 after a write", "802 before a write"],
+        };
+        assert!(answers.keys().eq(expected), "{kind}: {answers:?}");
     }
 }
 

@@ -451,6 +451,20 @@ impl<'a> Transaction<'a> {
         self.committing = true;
     }
 
+    /// Whether the operation wrote the tree, as its journal knows: a commit
+    /// that has not is refused, not taken back, when a read fails
+    /// (`writes::commit`, `writes::commit_records`).
+    pub fn has_written(&self) -> bool {
+        self.journal.wrote_tree()
+    }
+
+    /// The commit begun ([`Self::begin_commit`]) is refused before its
+    /// first write: like one refused before it began, it is not saved.
+    pub fn withdraw_commit(&mut self) {
+        debug_assert!(!self.has_written(), "a commit withdrawn after it wrote");
+        self.committing = false;
+    }
+
     /// Run `work`: when it panics, the operation's changes are put back
     /// before the panic goes on, as `Store::guarded` does, so the store a
     /// poisoned lock hands to the next request is the one before the
@@ -568,7 +582,7 @@ impl View for Transaction<'_> {
 
     fn node(&self, path: &[&[u8]]) -> Result<Option<Head<'_>>, ReadError> {
         #[cfg(test)]
-        read_fault(path)?;
+        self.read_fault(path)?;
         let ours = self.store.tree_view().head(path);
         #[cfg(debug_assertions)]
         if let Some(check) = &self.check {
@@ -586,7 +600,7 @@ impl View for Transaction<'_> {
         limit: usize,
     ) -> Result<Option<Cow<'_, OwnedNode>>, ReadError> {
         #[cfg(test)]
-        read_fault(path)?;
+        self.read_fault(path)?;
         let ours = self.store.tree_view().lend(path, limit);
         #[cfg(debug_assertions)]
         if let Some(check) = &self.check {
@@ -608,7 +622,7 @@ impl View for Transaction<'_> {
         out: &mut Vec<Child<'v>>,
     ) -> Result<bool, ReadError> {
         #[cfg(test)]
-        read_fault(path)?;
+        self.read_fault(path)?;
         let given = out.len();
         let more = self
             .store
@@ -640,7 +654,7 @@ impl View for Transaction<'_> {
         out: &mut Vec<Cow<'v, OwnedNode>>,
     ) -> Result<bool, ReadError> {
         #[cfg(test)]
-        read_fault(path)?;
+        self.read_fault(path)?;
         let given = out.len();
         let more = self
             .store
@@ -674,7 +688,7 @@ impl View for Transaction<'_> {
         out: &mut Vec<Step<'v>>,
     ) -> Result<Option<Vec<Vec<u8>>>, ReadError> {
         #[cfg(test)]
-        read_fault(path)?;
+        self.read_fault(path)?;
         let given = out.len();
         let resume = self.store.tree_view().walk_into(path, after, max, out);
         #[cfg(debug_assertions)]
@@ -710,7 +724,7 @@ impl View for Transaction<'_> {
 
     fn count_children(&self, path: &[&[u8]]) -> Result<usize, ReadError> {
         #[cfg(test)]
-        read_fault(path)?;
+        self.read_fault(path)?;
         let ours = self.store.tree_view().count_children(path)?;
         #[cfg(debug_assertions)]
         if let Some(check) = &self.check {
@@ -763,27 +777,36 @@ thread_local! {
     /// counted), as storage that cannot be read fails it (`engine::tests`).
     pub(super) static READ_FAULT: std::cell::Cell<(u64, u64)> =
         const { std::cell::Cell::new((0, 0)) };
+    /// Whether the transaction whose read [`READ_FAULT`] failed had written
+    /// the tree before it ([`Transaction::has_written`]).
+    pub(super) static READ_FAULT_WROTE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
 }
 
-/// A read at `path` of the file through a transaction, failed when it is
-/// the one [`READ_FAULT`] names: the file engine's reads never fail, so a
-/// test fails them here to see what an operation does with one that does.
 #[cfg(test)]
-fn read_fault(path: &[&[u8]]) -> Result<(), ReadError> {
-    READ_FAULT.with(|fault| {
-        let (reads, fails) = fault.get();
-        if fails == 0 {
-            return Ok(());
-        }
-        fault.set((reads + 1, fails));
-        if reads + 1 != fails {
-            return Ok(());
-        }
-        Err(ReadError::Unreadable {
-            path: path.iter().map(|s| s.to_vec()).collect(),
-            why: "a test fails this read".into(),
+impl Transaction<'_> {
+    /// A read at `path` of the file through the transaction, failed when it
+    /// is the one [`READ_FAULT`] names: the file engine's reads never fail,
+    /// so a test fails them here to see what an operation does with one
+    /// that does. Whether the transaction had written the tree then goes
+    /// into [`READ_FAULT_WROTE`].
+    fn read_fault(&self, path: &[&[u8]]) -> Result<(), ReadError> {
+        READ_FAULT.with(|fault| {
+            let (reads, fails) = fault.get();
+            if fails == 0 {
+                return Ok(());
+            }
+            fault.set((reads + 1, fails));
+            if reads + 1 != fails {
+                return Ok(());
+            }
+            READ_FAULT_WROTE.with(|wrote| wrote.set(Some(self.has_written())));
+            Err(ReadError::Unreadable {
+                path: path.iter().map(|s| s.to_vec()).collect(),
+                why: "a test fails this read".into(),
+            })
         })
-    })
+    }
 }
 
 /// A file's lock table as an operation uses it ([`super::run`]). It takes
