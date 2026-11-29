@@ -234,6 +234,9 @@ pub enum Plant {
     /// An unreadable end fences the start that found it, and is never
     /// recorded.
     UnreadableUnrecorded,
+    /// A leader counts a fenced member's answer as hearing from it, so that
+    /// fenced members keep it in office though it cannot commit.
+    FencedKeepsLeader,
 }
 
 /// How a member's open keeps the fence, by the planted defect.
@@ -1375,16 +1378,20 @@ impl Core {
     }
 
     /// A follower answered as a member in repair (section 7.5): taken only
-    /// for an append this leader sent it ([`Core::answers`]). It is heard,
-    /// reported ([`Core::fenced`]) and sent only empty heartbeats; it counts
-    /// for no commit.
+    /// for an append this leader sent it ([`Core::answers`]). It is reported
+    /// ([`Core::fenced`]) and sent only empty heartbeats; it counts for no
+    /// commit, and not toward staying in office, since it could elect no
+    /// other leader (section 7.1, "Repair, as built").
     fn on_fenced(&mut self, from: ServerId, echo: Echo) {
         if self.role != Role::Leader || !self.answers(from, &echo) {
             return;
         }
         let now = self.ticks;
+        let heard = planted!(self, FencedKeepsLeader);
         if let Some(p) = self.progress.get_mut(&from) {
-            p.heard_at = now;
+            if heard {
+                p.heard_at = now;
+            }
             p.fenced = true;
         }
     }

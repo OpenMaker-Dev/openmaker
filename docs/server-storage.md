@@ -5339,13 +5339,28 @@ answer arrives before the next entry's append has gone out: the history
 in which round 2's rule left a follower behind. The phase must also have
 a leader: a leader of the highest term any member has must be in office
 within an election's bound of the phase's start and of any leader's fall
-(the election check). The bound is eight attempts, each a timeout running
-out (at most twice the election timeout less a tick) and two round trips,
-the pre-vote's and the vote's, each of at most twice the larger of the
-opening election's delay and the phase's later largest delay, two ticks:
-120, 280 and 472 ticks for timeouts of 4, 10 and 16. Randomized
-timeouts make split votes rare but not impossible, which the attempts allow for; the longest time without a
-leader the runs measure, in attempts, is given with them. At the phase's close the writes go on until every member has
+(the election check). The bound is a number of attempts, each a timeout
+running out (at most twice the election timeout less a tick) and two
+round trips, the pre-vote's and the vote's, each of at most twice the
+larger of the opening election's delay and the phase's later largest
+delay, two ticks: 15, 35 and 59 ticks an attempt for timeouts of 4, 10
+and 16. How many attempts depends on how many members may vote, those
+free of a repair: an attempt fails when a second member stands within a
+delay of the first and no voter is left over to break the tie, which
+with two voters of three, or three of five, is every such case. Bare
+cores with fresh timers, measured over 20,000 elections each at the
+opening election's delay (the worst; `election_attempts_by_voters`), fail
+0.425 of their attempts with three voters of three, 0.676 with two of
+three, 0.406 with five of five, 0.580 with four of five and 0.789 with
+three of five. Each case is allowed as many attempts as leave the chance
+that all fail that eight attempts leave three voters of three (0.425 to
+the eighth, about 1 in 1,000): 8, 18, 8, 13 and 29 attempts. Since an
+attempt rarely takes its longest, no measured election passed its bound
+in any case, at any timing; with eight attempts for every case, 0.7% of
+the elections of two voters of three passed it at a timeout of 16, and
+4.6% of three of five (a failing seed of the review by experiment,
+1001340, was one). The longest time without a leader the runs measure,
+in attempts, is given with them. At the phase's close the writes go on until every member has
 its verdict under a leader in office: a target reached, or the disks
 confirming it behind, blocked or fenced (a target dropped because the
 leader changed is armed again under the next one). A steady phase that

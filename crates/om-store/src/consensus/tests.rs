@@ -876,7 +876,7 @@ impl World {
             if let Some(since) = self.leaderless.take() {
                 let spell = self.now - since;
                 self.cov.leaderless_ticks = self.cov.leaderless_ticks.max(spell);
-                let tenths = spell * 10 / (self.election_deadline() / ATTEMPTS);
+                let tenths = spell * 10 / attempt_ticks(self.timing.0);
                 self.cov.leaderless_tenths = self.cov.leaderless_tenths.max(tenths);
             }
             if self.electing && !self.ruled.contains(&(self.ids[l], self.core_of(l).term())) {
@@ -911,15 +911,16 @@ impl World {
         Ok(())
     }
 
-    /// How long an election may take in the steady phase: [`ATTEMPTS`]
-    /// attempts, each a member's timeout running out (at most `2 *
-    /// election - 1` ticks) and two round trips, the pre-vote's and the
-    /// vote's, each at most twice the phase's largest delay. Randomized
-    /// timeouts make split votes rare but not impossible, which the
-    /// attempts allow for.
+    /// How long an election may take in the steady phase: as many attempts
+    /// as the members free of a repair need ([`election_attempts`]), each
+    /// at most [`attempt_ticks`]. Randomized timeouts make split votes rare
+    /// in a full cluster but not impossible, and frequent with no voter to
+    /// spare, which the attempts allow for.
     fn election_deadline(&self) -> u64 {
-        let delay = self.electing_delay().max(2);
-        ATTEMPTS * (2 * self.timing.0 - 1 + 2 * 2 * delay)
+        let voters = (0..self.nodes.len())
+            .filter(|i| !self.fenced_on_disk(*i))
+            .count();
+        election_bound(self.timing.0, self.nodes.len(), voters)
     }
 
     /// The delay of every message during the steady phase's opening
@@ -3457,8 +3458,50 @@ fn run_all(name: &str, seeds: Vec<u64>, steps: u64) {
 /// The largest entry of the member given a smaller one (`World::small`).
 const SMALL_ENTRY: u64 = 512;
 
-/// The election attempts the steady phase allows ([`World::election_deadline`]).
+/// The election attempts the steady phase allows a cluster whose members
+/// all may vote ([`World::election_deadline`]).
 const ATTEMPTS: u64 = 8;
+
+/// How many election attempts the steady phase allows `voters` of
+/// `members` free of a repair (section 12, the election check). Fewer
+/// voters leave fewer to break a tie: with none to spare (two of three,
+/// three of five), any second member that stands within a delay of the
+/// first splits the vote. So each case gets as many attempts as leave the
+/// chance that all fail that [`ATTEMPTS`] leave a full cluster of three,
+/// by the share of attempts that fail at the opening election's delay, the
+/// worst, measured by [`election_attempts_by_voters`] over 20,000
+/// elections each: 0.425 for three of three, 0.676 for two of three, 0.406
+/// for five of five, 0.580 for four of five, 0.789 for three of five.
+fn election_attempts(members: usize, voters: usize) -> u64 {
+    let failed = |members, voters| match (members, voters) {
+        (3, 3) => 0.425f64,
+        (3, 2) => 0.676,
+        (5, 5) => 0.406,
+        (5, 4) => 0.580,
+        (5, 3) => 0.789,
+        // Not drawn by the simulator: as for no voter to spare.
+        _ => 0.8,
+    };
+    let chance = failed(3, 3).powi(ATTEMPTS as i32);
+    (chance.ln() / failed(members, voters).ln()).ceil() as u64
+}
+
+/// The longest an election attempt of the steady phase takes, with an
+/// election timeout of `election` ticks: a timeout running out (at most
+/// `2 * election - 1` ticks) and two round trips, the pre-vote's and the
+/// vote's, each at most twice the larger of the opening election's delay
+/// and the phase's later largest delay, two ticks.
+fn attempt_ticks(election: u64) -> u64 {
+    let delay = ((election - 1) / 2).max(1).max(2);
+    2 * election - 1 + 2 * 2 * delay
+}
+
+/// How long an election may take in the steady phase, with an election
+/// timeout of `election` ticks and `voters` of `members` free of a repair
+/// ([`World::election_deadline`]).
+fn election_bound(election: u64, members: usize, voters: usize) -> u64 {
+    election_attempts(members, voters) * attempt_ticks(election)
+}
 
 #[test]
 fn clusters_keep_the_rules_of_consensus() {
@@ -3511,12 +3554,16 @@ const PLANTS: [Plant; 27] = [
 /// whether it would serve is reached only by another defect; and the fence
 /// taken away whole is found only through a double fault followed by the
 /// right election, which few seeds draw (its guard is the fixed schedule
-/// of a member that lost an acknowledged entry).
-const MEASURED: [Plant; 4] = [
+/// of a member that lost an acknowledged entry); and a leader kept in
+/// office by fenced members, which costs nothing on a network split in two
+/// sides, the only kind the simulator draws (its guard is the fixed test of
+/// one cut link).
+const MEASURED: [Plant; 5] = [
     Plant::CountPastSent,
     Plant::SizeRefusalAtMatched,
     Plant::FenceServes,
     Plant::Unfenced,
+    Plant::FencedKeepsLeader,
 ];
 
 /// The checks a planted defect must break, and for a refusal (when the
@@ -3588,6 +3635,11 @@ fn expected(plant: Plant) -> (&'static [Check], &'static [&'static str]) {
             (&[Check::FenceKept], &[])
         }
         Plant::MarkUnsettled => (&[Check::FenceFound], &[]),
+        // A leader kept in office by fenced members, which cannot elect
+        // another: the simulator's splits put every member on one side or
+        // the other, where staying costs nothing, so only the fixed test of
+        // a cut link holds it; were it found, by a missing election.
+        Plant::FencedKeepsLeader => (&[Check::Election, Check::Settle], &[]),
         // No fence: a member that lost an acknowledged entry helps elect a
         // leader without it, and what follows from that.
         Plant::Unfenced => (
@@ -6057,4 +6109,277 @@ fn a_leader_reports_a_fenced_follower_and_sends_it_nothing() {
     // It starts again: forgotten.
     a.receive(fenced(2, term, 1, prev.index));
     assert!(a.fenced().is_empty());
+}
+
+/// Bare cores on a network the test drives tick by tick, as the steady
+/// phase does: every message takes a delay drawn from `delay` (inclusive),
+/// links can be cut both ways, and flushes and publications are done at
+/// once, as [`Net`] does them. Members `fenced` are in repair from their
+/// start (section 7.5).
+struct Timed {
+    cores: Vec<Core>,
+    /// Messages in flight: when due, a number for order, the message.
+    flight: Vec<(u64, u64, Message)>,
+    now: u64,
+    seq: u64,
+    cut: BTreeSet<(usize, usize)>,
+    delay: (u64, u64),
+    rng: Rng,
+}
+
+impl Timed {
+    fn new(n: usize, fenced: &[usize], timing: (u64, u64), delay: (u64, u64), seed: u64) -> Timed {
+        Timed::planted(n, fenced, timing, delay, seed, None)
+    }
+
+    fn planted(
+        n: usize,
+        fenced: &[usize],
+        timing: (u64, u64),
+        delay: (u64, u64),
+        seed: u64,
+        plant: Option<Plant>,
+    ) -> Timed {
+        let members: Vec<ServerId> = (1..=n as u8).map(id).collect();
+        let cores = (0..n)
+            .map(|i| {
+                let cfg = Config {
+                    me: members[i],
+                    members: members.clone(),
+                    election: timing.0,
+                    heartbeat: timing.1,
+                    batch: 8,
+                    batch_bytes: 1 << 10,
+                    max_entry: 1 << 10,
+                    seed,
+                    plant,
+                };
+                let rec = Recovered {
+                    server: members[i],
+                    start_count: 1,
+                    term: 1,
+                    vote: None,
+                    base: Pos::default(),
+                    terms: vec![1],
+                    committed: 0,
+                    published: 0,
+                    largest: None,
+                    repair: fenced.contains(&i).then_some(Repair { required_end: None }),
+                };
+                Core::new(cfg, &rec).unwrap()
+            })
+            .collect();
+        Timed {
+            cores,
+            flight: Vec::new(),
+            now: 0,
+            seq: 0,
+            cut: BTreeSet::new(),
+            delay,
+            rng: Rng::stream(seed, 31),
+        }
+    }
+
+    fn post(&mut self, m: Message) {
+        let (from, to) = (usize::from(m.from[0]) - 1, usize::from(m.to[0]) - 1);
+        if self.cut.contains(&(from, to)) {
+            return;
+        }
+        let (lo, hi) = self.delay;
+        let delay = lo + self.rng.below(hi - lo + 1);
+        self.seq += 1;
+        self.flight.push((self.now + delay, self.seq, m));
+    }
+
+    /// Member `i` does `actions`, as [`Net::act`] does.
+    fn act(&mut self, i: usize, actions: Vec<Action>) {
+        let mut queue: VecDeque<Action> = actions.into();
+        while let Some(a) = queue.pop_front() {
+            let c = &mut self.cores[i];
+            match a {
+                Action::Flush { .. } => {
+                    let last = c.last();
+                    queue.extend(c.flushed(last));
+                }
+                Action::Publish(through) => {
+                    let to = through.min(c.durable().index);
+                    c.published_to(to);
+                }
+                Action::Send(m) => self.post(m),
+                Action::SendAppend {
+                    to,
+                    term,
+                    start,
+                    prev,
+                    first,
+                    last,
+                    committed,
+                } => {
+                    let entries: Vec<Wire> = (first..=last)
+                        .map(|index| Wire {
+                            index,
+                            term: c.term_at(index).unwrap(),
+                            kind: crate::entry::Kind::Empty.code(),
+                            file: 0,
+                            payload: Vec::new(),
+                            hash: [0; 32],
+                        })
+                        .collect();
+                    c.sent(to, prev.index, last.max(prev.index));
+                    let body = Body::Append {
+                        prev,
+                        entries,
+                        committed,
+                    };
+                    let m = Message {
+                        from: c.me(),
+                        to,
+                        term,
+                        start,
+                        body,
+                    };
+                    self.post(m);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// One tick: every message due delivered, in order, then every member
+    /// ticks (a message sent now is due a tick later at the earliest).
+    fn step(&mut self) {
+        while let Some(k) = (0..self.flight.len())
+            .filter(|k| self.flight[*k].0 <= self.now)
+            .min_by_key(|k| (self.flight[*k].0, self.flight[*k].1))
+        {
+            let (_, _, m) = self.flight.remove(k);
+            let to = usize::from(m.to[0]) - 1;
+            let actions = self.cores[to].receive(m);
+            self.act(to, actions);
+        }
+        self.now += 1;
+        for i in 0..self.cores.len() {
+            let actions = self.cores[i].tick();
+            self.act(i, actions);
+        }
+    }
+
+    /// The leader of the newest term any member leads.
+    fn leader(&self) -> Option<usize> {
+        (0..self.cores.len())
+            .filter(|i| self.cores[*i].role() == Role::Leader)
+            .max_by_key(|i| self.cores[*i].term())
+    }
+
+    /// Steps until a leader is in office, at most `ticks`.
+    fn elect(&mut self, ticks: u64) -> Option<usize> {
+        for _ in 0..ticks {
+            if let Some(l) = self.leader() {
+                return Some(l);
+            }
+            self.step();
+        }
+        self.leader()
+    }
+
+    /// A client's entry at leader `l`, when it serves.
+    fn write(&mut self, l: usize) -> bool {
+        match self.cores[l].propose(0, Payload::Empty) {
+            Some(actions) => {
+                self.act(l, actions);
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+/// The review by experiment's cut link (section 7.1, "Repair, as built"):
+/// five members, two fenced; a leader of the other three commits; then the
+/// link between it and one of its unfenced followers is cut both ways. The
+/// leader hears only one member that may vote, steps down after an election
+/// timeout, and the follower that still heard it is elected with the votes
+/// of the old leader and the cut-off follower, and commits. Planted, the
+/// fenced members' answers keep the old leader in office, where it can
+/// never commit, and no other leader is elected: no seed finds that (the
+/// simulator splits members into two sides, where staying costs nothing),
+/// so this test holds it.
+fn cut_link(plant: Option<Plant>) -> (u64, u64) {
+    let mut net = Timed::planted(5, &[1, 2], (10, 3), (1, 1), 4, plant);
+    let l = net.elect(1_000).expect("the three unfenced elect a leader");
+    assert!(![1, 2].contains(&l));
+    for _ in 0..20 {
+        net.step();
+    }
+    assert!(net.cores[l].serving());
+    let before = net.cores[l].committed();
+    // The link to one unfenced follower, cut both ways.
+    let e = [0, 3, 4].into_iter().find(|i| *i != l).unwrap();
+    net.cut.insert((l, e));
+    net.cut.insert((e, l));
+    let mut written = 0;
+    for _ in 0..1_000 {
+        net.step();
+        if let Some(k) = net.leader().filter(|k| net.cores[*k].serving()) {
+            if net.cores[k].last().index < net.cores[k].committed() + 4 && net.write(k) {
+                written += 1;
+            }
+        }
+    }
+    let after = (0..5).map(|i| net.cores[i].committed()).max().unwrap();
+    assert!(written > 0);
+    (before, after)
+}
+
+#[test]
+fn a_leader_whose_majority_is_fenced_or_cut_off_gives_way() {
+    let (before, after) = cut_link(None);
+    assert!(after > before + 100, "{before} -> {after}");
+    let (before, after) = cut_link(Some(Plant::FencedKeepsLeader));
+    assert_eq!(after, before, "planted, nothing more is committed");
+}
+
+/// How often an election attempt of the steady phase fails (section 12,
+/// the election check), by the members that may vote: bare cores of
+/// `members` with `fenced` of them in repair, all followers of term 1 with
+/// fresh timers, on a network where every message takes the opening
+/// election's delay, or one or two ticks after it. Prints, for each
+/// timing, the attempts (terms raised before a leader) per election, the
+/// share of attempts that failed, the most attempts and ticks seen, and how
+/// many elections took longer than the bound gives.
+#[test]
+#[ignore = "a measurement: run in release"]
+fn election_attempts_by_voters() {
+    let trials: u64 = std::env::var("OM_TRIALS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(20_000);
+    for (members, fenced) in [(3, 0), (3, 1), (5, 0), (5, 1), (5, 2)] {
+        let fenced: Vec<usize> = (1..=fenced).collect();
+        for timing in [(4, 1), (10, 3), (16, 4)] {
+            let opening = ((timing.0 - 1) / 2).max(1);
+            for delay in [(opening, opening), (1, 2)] {
+                let (mut attempts, mut most, mut longest, mut over) = (0u64, 0u64, 0u64, 0u64);
+                let bound = election_bound(timing.0, members, members - fenced.len());
+                for seed in 0..trials {
+                    let mut net = Timed::new(members, &fenced, timing, delay, seed);
+                    let l = net.elect(100_000).expect("a leader");
+                    let a = net.cores[l].term() - 1;
+                    attempts += a;
+                    most = most.max(a);
+                    longest = longest.max(net.now);
+                    over += u64::from(net.now > bound);
+                }
+                let failed = (attempts - trials) as f64 / attempts as f64;
+                eprintln!(
+                    "members {members}, fenced {}, timeout {}, delay {delay:?}: {:.3} attempts \
+                     per election, {failed:.3} of attempts failed, at most {most} attempts and \
+                     {longest} ticks; bound {bound} ticks, passed by {over} of {trials}",
+                    fenced.len(),
+                    timing.0,
+                    attempts as f64 / trials as f64,
+                );
+            }
+        }
+    }
 }
