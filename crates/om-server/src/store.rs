@@ -771,6 +771,20 @@ pub(crate) struct Written {
     pub from: usize,
 }
 
+/// How a write of an operation's transaction counts ([`Store::write_in`]).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Writing {
+    /// A commit's own upkeep of its records, record list and stored indexes
+    /// (`engine::Transaction::upkeep`), which answers for the verified-index
+    /// marks itself: the write forgets none of them.
+    pub upkeep: bool,
+    /// A record a commit writes: a change even when it is the node there,
+    /// kept in the journal and counting the tree as changed, as a commit
+    /// always counted the records it wrote (docs/server-storage.md 5, "The
+    /// operations' transaction").
+    pub counted: bool,
+}
+
 /// Write `line` about the file named `name` into `journal`'s log lines, or
 /// now without one.
 fn note(name: &str, journal: Option<&mut Journal>, line: String) {
@@ -2439,13 +2453,17 @@ impl Store {
     /// removed) is no change: nothing goes into `journal`, and the tree
     /// does not count as changed for it. Otherwise the tree then has
     /// changes the file on disk lacks, the verified-index marks the write
-    /// can affect are forgotten ([`Store::forget_verified`]), and the
-    /// result ([`Written`]) says what changed; `None` for no change.
+    /// can affect are forgotten ([`Store::forget_verified`]) unless it is a
+    /// commit's own upkeep ([`Writing::upkeep`]), and the result
+    /// ([`Written`]) says what changed; `None` for no change. A record a
+    /// commit writes is a change even when it is the node there
+    /// ([`Writing::counted`]).
     pub(crate) fn write_in(
         &mut self,
         journal: &mut Journal,
         path: &[Vec<u8>],
         node: Option<OwnedNode>,
+        how: Writing,
     ) -> Result<Option<Written>, String> {
         let Some(last) = path.last() else {
             return Err("a write at the root".into());
@@ -2467,7 +2485,7 @@ impl Store {
                 // writer writes its children only, and a file loaded from
                 // disk has it clear, as no slot names the root.
                 let ancestor = self.changed_ancestor(path);
-                if ancestor.is_none() && self.root.at(&segments) == Some(&placed) {
+                if ancestor.is_none() && self.root.at(&segments) == Some(&placed) && !how.counted {
                     return Ok(None);
                 }
                 // A put below what the derived state leaves out (a field's
@@ -2487,7 +2505,9 @@ impl Store {
             }
         }
         self.dirty = true;
-        self.forget_verified(Some(journal), path);
+        if !how.upkeep {
+            self.forget_verified(Some(journal), path);
+        }
         if feeds {
             // Who read what the schema derives from reads it again: the
             // accounts follow the count, and every verified-index mark is
@@ -2572,6 +2592,20 @@ impl Store {
         self.keep_marks(journal, marks);
     }
 
+    /// Keep the verified-index mark of index `id`, that it agrees with its
+    /// records or not, in the derived state of the version, the state from
+    /// before the change's first change of it kept in `journal`
+    /// (`engine::Transaction::mark_index`).
+    #[allow(dead_code)] // The commit's record writes call it (`engine::records`).
+    pub(crate) fn keep_mark(&mut self, journal: &mut Journal, id: IndexId, agrees: bool) {
+        if self.derived.marks().get(&id) == Some(&agrees) {
+            return;
+        }
+        let mut marks = self.derived.marks().clone();
+        marks.insert(id, agrees);
+        self.keep_marks(Some(journal), marks);
+    }
+
     /// Forget every verified-index mark: a change of what the derived state
     /// reads, op73's field work.
     fn forget_marks(&mut self, journal: Option<&mut Journal>) {
@@ -2634,7 +2668,9 @@ impl Store {
     #[cfg(test)]
     pub fn put_subtree(&mut self, path: &[Vec<u8>], node: OwnedNode) -> bool {
         let mut journal = self.begin_commit();
-        let stored = self.write_in(&mut journal, path, Some(node)).is_ok();
+        let stored = self
+            .write_in(&mut journal, path, Some(node), Writing::default())
+            .is_ok();
         if stored {
             // Read again, as after any upload, whatever the path.
             self.generation += 1;
@@ -4586,7 +4622,7 @@ pub(crate) mod tests {
             let path = vec![table.clone(), vec![keys::RECORDS], serial::encode(id)];
             let record = OwnedNode::list(Vec::new(), vec![OwnedNode::leaf(vec![1], b"b".to_vec())]);
             store
-                .write_in(journal, &path, Some(record))
+                .write_in(journal, &path, Some(record), Writing::default())
                 .unwrap()
                 .unwrap();
             SIBLINGS_MOVED.with(std::cell::Cell::get)

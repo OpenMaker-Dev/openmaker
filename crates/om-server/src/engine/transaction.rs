@@ -17,7 +17,7 @@ use crate::derived::Derived;
 use crate::library::BinaryData;
 use crate::locks::{LockTable, LockUser};
 use crate::recalc::TableBasis;
-use crate::store::{Journal, Store, Written};
+use crate::store::{IndexId, Journal, Store, Writing, Written};
 
 /// What the engine holds of a file for an operation: what the operation
 /// needs, and no more (`FileEngine::submit`).
@@ -103,6 +103,8 @@ pub struct Transaction<'a> {
     /// Whether a store helper changed the tree ([`Self::by_store`]), which
     /// says nothing of where.
     by_helpers: bool,
+    /// Whether the writes are a commit's own upkeep ([`Self::upkeep`]).
+    upkeep: bool,
     /// The check of its writes, in tests (`super::checking`).
     #[cfg(debug_assertions)]
     pub(super) check: Option<Box<super::checking::Check>>,
@@ -171,6 +173,7 @@ impl<'a> Transaction<'a> {
             schema_pending: false,
             written: Vec::new(),
             by_helpers: false,
+            upkeep: false,
             #[cfg(debug_assertions)]
             check: None,
         }
@@ -211,9 +214,41 @@ impl<'a> Transaction<'a> {
     /// (`om_hbam::writer::put_refusals`) is refused, for a log line, and
     /// changes nothing.
     pub fn replace(&mut self, path: Vec<Vec<u8>>, node: OwnedNode) -> Result<(), String> {
+        self.put_node(path, node, false)
+    }
+
+    /// [`Self::replace`] of a record a commit writes, a change even when it
+    /// is the record there: the commit is saved, and a save that fails
+    /// answers that it was not stored, as a commit always answered for the
+    /// records it wrote (`main`'s behaviour, kept: what FileMaker Server
+    /// does with a record uploaded as it is stored is unmeasured). The
+    /// store engine's entry carries it as any put of the record, the
+    /// record's node and then each node under it.
+    #[allow(dead_code)] // The commit's record writes call it (`engine::records`).
+    pub(super) fn replace_counted(
+        &mut self,
+        path: Vec<Vec<u8>>,
+        node: OwnedNode,
+    ) -> Result<(), String> {
+        self.put_node(path, node, true)
+    }
+
+    fn put_node(
+        &mut self,
+        path: Vec<Vec<u8>>,
+        node: OwnedNode,
+        counted: bool,
+    ) -> Result<(), String> {
         #[cfg(debug_assertions)]
         let recorded = self.check.as_ref().map(|_| node.clone());
-        let Some(written) = self.store.write_in(&mut self.journal, &path, Some(node))? else {
+        let how = Writing {
+            upkeep: self.upkeep,
+            counted,
+        };
+        let Some(written) = self
+            .store
+            .write_in(&mut self.journal, &path, Some(node), how)?
+        else {
             return Ok(());
         };
         #[cfg(debug_assertions)]
@@ -237,7 +272,11 @@ impl<'a> Transaction<'a> {
     /// Remove the node at `path` and everything under it
     /// (`om_store::tree::Edit::Delete`).
     pub fn remove(&mut self, path: Vec<Vec<u8>>) -> Result<(), String> {
-        let Some(written) = self.store.write_in(&mut self.journal, &path, None)? else {
+        let how = Writing {
+            upkeep: self.upkeep,
+            counted: false,
+        };
+        let Some(written) = self.store.write_in(&mut self.journal, &path, None, how)? else {
             return Ok(());
         };
         #[cfg(debug_assertions)]
@@ -247,6 +286,37 @@ impl<'a> Transaction<'a> {
         self.forget_table_basis(&path);
         self.wrote(path, written);
         Ok(())
+    }
+
+    /// Run `work`, a commit's own upkeep of its records, their table's
+    /// record list `[T, 0d]` and its stored indexes (`engine::records`),
+    /// whose writes forget no verified-index mark: inside it the upkeep
+    /// answers for the marks. It keeps the mark of an index it kept current
+    /// entry by entry, as the rules key each record
+    /// (`derived::record_keys`), and says the others itself
+    /// ([`Self::mark_index`]): an index a value the rules key to nothing
+    /// leaves without that record is marked as disagreeing, and one marked
+    /// so stays so, swept rather than kept; a record it refuses it writes
+    /// nothing of. Only a commit's record writes open it. Its guard is the
+    /// check, at the end of every checked operation, that every mark saying
+    /// an index agrees holds for the tree (`checking::marks_hold`).
+    #[allow(dead_code)] // The commit's record writes call it (`engine::records`).
+    pub(super) fn upkeep<T>(&mut self, work: impl FnOnce(&mut Self) -> T) -> T {
+        let outer = std::mem::replace(&mut self.upkeep, true);
+        let done = work(self);
+        self.upkeep = outer;
+        done
+    }
+
+    /// Keep the verified-index mark of index `id`, that it agrees with its
+    /// records or not: a write of the version's derived state, not of the
+    /// tree, which the journal keeps to take back (`Store::keep_mark`). The
+    /// store engine keeps the marks as each server's own cache, carried
+    /// with a version and never logged (docs/server-storage.md 5, "The
+    /// verified-index marks").
+    #[allow(dead_code)] // The commit's record writes call it (`engine::records`).
+    pub(super) fn mark_index(&mut self, id: IndexId, agrees: bool) {
+        self.store.keep_mark(&mut self.journal, id, agrees);
     }
 
     /// A write of a table's own node `[T]`, its delete or its subtree
