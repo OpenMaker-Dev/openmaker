@@ -1434,17 +1434,27 @@ and the check walked all of it (the index agrees, or is not there), or
 when it swept the index, which walks every entry; it adds to them only
 the moves of a record between entries it checked plain beforehand (each
 a record list in the form OpenMaker writes, `store::plain_entry`), so
-that every entry's records before and after are exact. Anything else
+that every entry's records before and after are exact. An entry that is
+there and holds no record (an upload can leave one) counts as an entry:
+a move or a sweep that removes or replaces it takes it out of the counts,
+whatever it held, and one that makes an entry where there was none adds
+one. Anything else
 that writes an index's postings forgets its counts, by the rules that
 forget its mark: an upload into the index or the records, a stored
 index (a find's), a write the derived state reads, op73's field work, a
 failed save that took the index out. A commit taken back takes its
 counts back with the derived state that holds them. The checking
 transaction counts each kept count again (`checking::counts_hold`) where
-it checks the marks. The counts leaf a commit writes is the one it wrote
-before the counts were kept: the oracle of
+it checks the marks. That the counts leaf a commit writes is still the
+one it wrote before the counts were kept was compared, not proved: the
+commit oracle of
 [#1239](https://github.com/OpenMaker-Dev/openmaker/issues/1239)
-(`engine::tests::commit_oracle`) leaves the same trees and files.
+(`engine::tests::commit_oracle`) ran 10,000 seeds (120,000 operations,
+among them entries an upload left empty, swept and moved into) on `main`
+and on the change, with the same replies, trees, marks and files on both.
+The review of #1241 found the one case its first 96 seeds had missed, a
+sweep that filled an entry left empty counting it twice, now counted once
+(`engine::tests::a_sweep_that_fills_an_empty_entry_counts_it_once`).
 
 **The basis of stored calculations.** The basis is a version's own state,
 not derived from its tree. It is what each table's stored values were
@@ -2096,7 +2106,11 @@ file cannot hold there (`om_hbam::writer::put_refusals`, checked on the
 node where it is: beneath a value, or a node the writer cannot write) is
 refused and changes nothing; an operation logs it as before, or, where its
 own checks leave no refusal to expect (op87, op88, op240), fails its
-commit with it (`Transaction::refuse`). Whether a write reaches the
+commit with it (`Transaction::refuse`). One write is not checked so: a
+server script's commit's change to a container library, which the commit
+always made in place beneath whatever the library holds, asking only the
+library's own rules (`Transaction::replace_unchecked`; "Moving the other
+readers", item 5). Whether a write reaches the
 derived state is decided by its path (`store::feeds_derived`): everything
 outside the tables and the file's container library `[1f]` does, and in a
 table its root and its field catalog `[T, 03]` do, but for a field's next
@@ -2208,8 +2222,10 @@ bases must be those the transaction's basis writes made; whatever of the
 bases, the verified-index marks and the kept counts changed, the journal
 must keep as it was, to put back; every mark that an index agrees must
 hold for the tree, and every kept count must be what its index holds, at
-the end, and again once the change is stored or kept with a save whose
-outcome is unknown (`Settled::after_stored`); no basis
+the end (but for a change with a refused write, which its save takes back
+part way as it may be: its roll-back is checked), and again once the
+change is stored or kept with a save whose outcome is unknown
+(`Settled::after_stored`); no basis
 may be of a table the tree does not hold; and after a save that failed,
 whether or not the operation had anything of its own to take back, the
 bases must be those the operation started with, and the marks and the
@@ -2286,17 +2302,30 @@ first, each with the test view's runs of its tests:
    the record list `[T, 0d]` from a listing of its heads, written whole;
    and every pass over a whole index (the check of an index without a
    mark, a sweep, a count it does not know, "The kept counts", above) in
-   one walk of the index (`View::walk`), not through the listing a find
-   reads an index through. On the file engine a walk of a value index of
+   one walk of the index (`View::walk`), reading each entry as the walk
+   lends it and copying none, not through the listing a find reads an
+   index through. On the file engine a walk of a value index of
    1,000,000 keys took 122 ms, listing its keys and reading each entry by
    its key (`om_query::upkeep::entries`) 624 ms, and the index read
    whole, as before, 59.5 ms; the store engine's own measurements give
    2.3 to 2.6 s for a walk of such an index against 3.7 to 4.2 s for the
    check through the listing ([store-engine-file.md](performance/store-engine-file.md),
    "Hosting on the store engine"). A server script's container data is
-   stored, counted and released through the library's rules
+   stored, counted and released as the library's rules decide it
    (`library::store_changes`, `adjust_changes`), as op87's and op88's
-   are, a refusal refusing the commit. What a commit's save did before
+   are, a refusal of `library::refusal` refusing the commit; and written as
+   the commit always wrote it, in place, beneath whatever the library
+   holds, without the transaction's check of what the file can hold
+   (`Transaction::replace_unchecked`): a release beneath a header held as
+   a value is made as before, and fails the save where the file cannot
+   hold what it leaves, as before, with the save's error, where the check
+   would have refused it with another text
+   ([#1242](https://github.com/OpenMaker-Dev/openmaker/issues/1242)). The
+   commit's other writes (its records, record lists, index entries and
+   counts) are refused by that check only where the commit refused them
+   before: a record by the same check, and the rest beneath the nodes
+   the record's own check reads (`engine::records::record_refusal`), with
+   index keys cut below the writer's longest key. What a commit's save did before
    it wrote the file (each table's record list, the sweeps, the counts)
    is the end of the operation now, so the checking transaction checks
    it and an entry would carry it, and the save writes only the file.
