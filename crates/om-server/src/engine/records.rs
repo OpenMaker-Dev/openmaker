@@ -163,22 +163,29 @@ fn each_walked_entry<'v>(
 }
 
 /// The records an entry with `value` and `runs` holds when it is plain, as
-/// `store::plain_entry` reads a whole entry: no value of its own, and runs
-/// that are exactly those `RidList::entries` writes for its records, with
-/// nothing below them.
+/// `store::plain_entry` reads a whole entry ([`is_plain`]).
 fn plain_runs(value: Option<&[u8]>, runs: &[Run<'_>]) -> Option<RidList> {
     if value.is_some() {
         return None;
     }
-    let list = decoded_runs(runs)?;
+    decoded_runs(runs).filter(|list| is_plain(value, runs, list))
+}
+
+/// Whether an entry with `value` and `runs`, which decode to `list`
+/// ([`decoded_runs`]), is plain, as `store::plain_entry` reads a whole
+/// entry: no value of its own, and runs that are exactly those
+/// `RidList::entries` writes for its records, with nothing below them.
+fn is_plain(value: Option<&[u8]>, runs: &[Run<'_>], list: &RidList) -> bool {
+    if value.is_some() {
+        return false;
+    }
     let ours = list.entries();
-    let same = ours.len() == runs.len()
+    ours.len() == runs.len()
         && ours.iter().zip(runs).all(|(ours, run)| {
             ours.segment == *run.segment
                 && ours.value.as_deref() == run.value.as_deref()
                 && !run.below
-        });
-    same.then_some(list)
+        })
 }
 
 /// The records `runs` hold, as `RidList::from_owned` decodes an entry's
@@ -762,8 +769,9 @@ pub(crate) fn check_index(
 /// Whether index `kind` of `field` of `table` holds exactly the keys the
 /// current rules give every stored record of the table: an index built
 /// from the records (`derived::index_entries`), compared with the stored
-/// one in one walk that stops at the first difference, the index node
-/// holding no value of its own. A text field in a language whose keys this
+/// one, the index node holding no value of its own: first by the number of
+/// entries, as the check on the store's tree began, then in one walk that
+/// stops at the first difference. A text field in a language whose keys this
 /// server does not build counts as agreeing: no write changes its text
 /// ([`reindex_plan`] refuses that). With the answer, the index's counts
 /// when the walk passed over all of it (it agrees, or it is not there).
@@ -795,7 +803,11 @@ fn checked_index(
     let Some(head) = view.node(&path)? else {
         return Ok((built.is_empty(), Some((0, 0))));
     };
-    if head.value.is_some() {
+    // As the check always began, on the number of entries: one more or
+    // fewer than the records give disagrees without a walk. The file
+    // engine's tree knows the number; a view that must list the entries
+    // to count them (`View::count_children`) costs a listing more.
+    if head.value.is_some() || view.count_children(&path)? != built.len() {
         return Ok((false, None));
     }
     let mut wanted = built.iter();
@@ -985,11 +997,10 @@ fn sweep_index(
     // against a key that had none).
     let mut changed: BTreeMap<Vec<u8>, (Option<OwnedNode>, usize, bool)> = BTreeMap::new();
     each_walked_entry(tx, &path, |segment, value, runs| {
-        let plain = plain_runs(value, runs);
-        held += match &plain {
-            Some(list) => list.len(),
-            None => decoded_runs(runs).map_or(0, |ids| ids.len()),
-        } as u64;
+        // Decoded once: counted whatever its shape, edited only if plain.
+        let decoded = decoded_runs(runs);
+        held += decoded.as_ref().map_or(0, RidList::len) as u64;
+        let plain = decoded.filter(|list| is_plain(value, runs, list));
         distinct += 1;
         let want = wanted.remove(segment);
         let Some(list) = plain else {
