@@ -3182,20 +3182,29 @@ impl World {
             .iter()
             .filter_map(|n| n.member.as_ref())
             .collect();
-        // The leader in office: of the newest term any member leads.
-        let top = members
-            .iter()
-            .filter(|m| m.core.role() == Role::Leader)
-            .map(|m| m.core.term())
-            .max()?;
-        let leaders: Vec<&&Member> = members
-            .iter()
-            .filter(|m| m.core.role() == Role::Leader && m.core.term() == top)
-            .collect();
-        let [leader] = leaders[..] else {
-            return None;
+        // The one leader that serves; with members fenced, which can keep
+        // a leader from committing its `empty`, the leader in office, of
+        // the newest term any member leads.
+        let serving: Vec<&&Member> = members.iter().filter(|m| m.core.serving()).collect();
+        let lead = match serving[..] {
+            [leader] => &leader.core,
+            _ if !fenced.is_empty() => {
+                let top = members
+                    .iter()
+                    .filter(|m| m.core.role() == Role::Leader)
+                    .map(|m| m.core.term())
+                    .max()?;
+                let leaders: Vec<&&Member> = members
+                    .iter()
+                    .filter(|m| m.core.role() == Role::Leader && m.core.term() == top)
+                    .collect();
+                let [leader] = leaders[..] else {
+                    return None;
+                };
+                &leader.core
+            }
+            _ => return None,
         };
-        let lead = &leader.core;
         let mut behind = 0;
         let mut able = Vec::new();
         for m in &members {
@@ -3216,9 +3225,10 @@ impl World {
             }
             able.push(m);
         }
-        // Too few to commit: the leader's last entries, its `empty` among
-        // them perhaps, wait, and it may not serve.
-        let stuck = able.len() < self.nodes.len() / 2 + 1;
+        // Too few to commit for the fences among them: the leader's last
+        // entries, its `empty` among them perhaps, wait, and it may not
+        // serve. With nothing fenced the rule is as before part 2.
+        let stuck = !fenced.is_empty() && able.len() < self.nodes.len() / 2 + 1;
         if !stuck && (!lead.serving() || lead.committed() != lead.last().index) {
             return None;
         }
