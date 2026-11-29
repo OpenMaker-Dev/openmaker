@@ -5370,7 +5370,9 @@ attempt rarely takes its longest, no measured election passed its bound
 in any case, at any timing; with eight attempts for every case, 0.7% of
 the elections of two voters of three passed it at a timeout of 16, and
 4.6% of three of five (a failing seed of the review by experiment,
-1001340, was one). The longest time without a leader the runs measure,
+1001340, was one). A tie-break between concurrent pre-candidates would
+remove most of these splits
+([#1238](https://github.com/OpenMaker-Dev/openmaker/issues/1238)). The longest time without a leader the runs measure,
 in attempts, is given with them. At the phase's close the writes go on until every member has
 its verdict under a leader in office: a target reached, or the disks
 confirming it behind, blocked or fenced (a target dropped because the

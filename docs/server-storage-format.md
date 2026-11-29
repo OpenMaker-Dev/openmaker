@@ -49,7 +49,10 @@ can hold the copy before the repair was recorded (1.1). Version 2 is
 version 3's body without its last two fields, the mark (`L` is 130); it
 is read with no mark. Version 1 is version 2's body without the cut count
 (`L` is 122); it is read with a cut count of 0 and no mark. The next
-copies an open writes are of version 4 (1.3, "A format change").
+copies an open writes are of version 4 (1.3, "A format change"), in
+repair or not, so code that reads only version 3 cannot open a store this
+code has opened once, fenced or not: it refuses it as newer. No store of
+this engine is in use yet.
 
 | Offset | Size | Field |
 |---:|---:|---|
