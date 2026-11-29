@@ -5197,8 +5197,10 @@ marker's batch that fails every read, alone or with a damaged copy. One
 start in ten draws one, one in two right after the member acknowledged
 an entry, and then half the time a lost advance with its batch, where a
 lost write matters. A place that fails reads stays for the next start
-half the time, where nothing writes over it (in `state`, or in a fenced
-member's log). Never drawn: a flushed batch lost with both copies whole
+half the time where nothing writes over it, in a fenced member's log; one
+in `state` lasts a start, since the open writes a new copy over the slot
+it passed over (kept longer, with the other slot torn by a crash, it left
+no valid copy: seed 1000202 of the review's). Never drawn: a flushed batch lost with both copies whole
 and agreeing (section 6.12, "What is not found"), both copies at once (no
 valid copy: the member would not start), and anything at or before the
 marker or the member's published entry, where the log, or its checkpoint,

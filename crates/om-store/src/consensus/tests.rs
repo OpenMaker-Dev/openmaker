@@ -1992,19 +1992,24 @@ impl World {
     /// batch lost with both copies whole and agreeing (section 6.12, "What
     /// is not found"), never both copies, and never a place at or before
     /// the marker. Drawn more often after the member acknowledged an entry,
-    /// where a lost advance matters. An unreadable place stays for the next
-    /// start half the time.
+    /// where a lost advance matters. An unreadable place in a fenced member's
+    /// log stays for the next start half the time; one in `state` lasts a
+    /// start, since the open writes over the slot it passed over.
     fn injure(&mut self, i: usize) {
         let Some(mut r) = self.repair.take() else {
             return;
         };
         let node = &mut self.nodes[i];
-        // A place stays only where nothing writes over it: in `state`, or in
-        // the log of a fenced member, which appends nothing.
+        // A place stays only where nothing writes over it: in the log of a
+        // fenced member, which appends nothing. One in `state` lasts a
+        // start: the open writes a new copy over the slot it passed over,
+        // and a sector that failed that copy's reads too would be a second
+        // fault, which with the other slot torn by a crash leaves no valid
+        // copy (seed 1000202), a case the simulator does not draw.
         let stays = node
             .bad
             .as_ref()
-            .is_some_and(|(path, _)| path == crate::state::FILE || node.fenced_at.is_some());
+            .is_some_and(|(path, _)| path != crate::state::FILE && node.fenced_at.is_some());
         if node.bad.is_some() && (!stays || r.one_in(2)) {
             node.bad = None;
         }
