@@ -900,12 +900,7 @@ impl World {
             return Ok(());
         }
         let up = self.up();
-        let top = up.iter().map(|i| self.core_of(*i).term()).max();
-        let in_office = up.iter().copied().find(|i| {
-            let c = self.core_of(*i);
-            c.role() == Role::Leader && Some(c.term()) == top
-        });
-        if let Some(l) = in_office {
+        if let Some(l) = in_office(up.iter().map(|i| (*i, self.core_of(*i)))) {
             if let Some(since) = self.leaderless.take() {
                 let spell = self.now - since;
                 self.cov.leaderless_ticks = self.cov.leaderless_ticks.max(spell);
@@ -3320,6 +3315,19 @@ impl World {
         }
         Some((behind, fenced.len() as u64, stuck))
     }
+}
+
+/// The member in office among `cores` (index and core): one that leads in
+/// the highest term any of them has. The steady phase's election check
+/// ([`World::watch_election`]) and the measurement its deadlines come from
+/// ([`election_ticks_by_voters`]) both stop at it.
+fn in_office<'a>(cores: impl IntoIterator<Item = (usize, &'a Core)>) -> Option<usize> {
+    let cores: Vec<(usize, &Core)> = cores.into_iter().collect();
+    let top = cores.iter().map(|(_, c)| c.term()).max()?;
+    cores
+        .iter()
+        .find(|(_, c)| c.role() == Role::Leader && c.term() == top)
+        .map(|(i, _)| *i)
 }
 
 /// What [`injure`] did: the copy of `state` it made unreadable (`true`) or
@@ -6499,15 +6507,16 @@ impl Timed {
             .max_by_key(|i| self.cores[*i].term())
     }
 
-    /// Steps until a leader is in office, at most `ticks`.
+    /// Steps until a leader is in office as the steady phase's election
+    /// check counts one ([`in_office`]), at most `ticks`.
     fn elect(&mut self, ticks: u64) -> Option<usize> {
         for _ in 0..ticks {
-            if let Some(l) = self.leader() {
+            if let Some(l) = in_office(self.cores.iter().enumerate()) {
                 return Some(l);
             }
             self.step();
         }
-        self.leader()
+        in_office(self.cores.iter().enumerate())
     }
 
     /// A client's entry at leader `l`, when it serves.
@@ -6701,8 +6710,9 @@ fn a_leader_whose_majority_is_fenced_or_cut_off_gives_way() {
 /// the leader starts again, with a
 /// fresh timer and its messages in flight still delivered, as the steady
 /// phase restarts a leader, and the ticks until a leader is in office are
-/// counted, the cores carrying their timers and messages from one attempt
-/// to the next. Prints, for each timing, the largest count seen, the
+/// counted, as the steady phase's election check counts them ([`in_office`]:
+/// a leader of the highest term any member has), the cores carrying their
+/// timers and messages from one attempt to the next. Prints, for each timing, the largest count seen, the
 /// counts that 1 in 10,000 and 1 in 100,000 elections exceed, and the
 /// deadline in force ([`election_bound`]), with how many passed it.
 #[test]
