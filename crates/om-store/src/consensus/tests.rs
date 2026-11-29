@@ -6633,8 +6633,10 @@ fn a_leader_whose_majority_is_fenced_or_cut_off_gives_way() {
 /// How long the steady phase's elections take (section 12, the election
 /// check), by the members free of a repair: bare cores of `members`,
 /// `fenced` of them in repair, a leader in office that its followers have
-/// heard for a while, every message taking the timing's longest delay in
-/// the phase ([`longest_delay`]); then the leader starts again, with a
+/// heard for a while, every message taking the phase's longest delay at
+/// that timing (the opening election's; at a timeout of 4, whose opening
+/// delay is one tick, the later network's one or two ticks, drawn); then
+/// the leader starts again, with a
 /// fresh timer and its messages in flight still delivered, as the steady
 /// phase restarts a leader, and the ticks until a leader is in office are
 /// counted, the cores carrying their timers and messages from one attempt
@@ -6651,18 +6653,26 @@ fn election_ticks_by_voters() {
     for (members, fenced) in [(3, 0), (3, 1), (5, 0), (5, 1), (5, 2)] {
         let fenced: Vec<usize> = (1..=fenced).collect();
         for timing in [(4, 1), (10, 3), (16, 4)] {
-            let delay = longest_delay(timing.0);
+            // The phase's longest messages: the opening election's delay;
+            // at a timeout of 4 (an opening delay of one tick), the later
+            // network's one or two ticks.
+            let opening = ((timing.0 - 1) / 2).max(1);
+            let delay = if opening >= 2 {
+                (opening, opening)
+            } else {
+                (1, 2)
+            };
             let bound = election_bound(timing.0, members, members - fenced.len());
             let mut ticks = Vec::with_capacity(trials);
             for seed in 0..trials as u64 {
-                let mut net = Timed::new(members, &fenced, timing, (delay, delay), seed);
+                let mut net = Timed::new(members, &fenced, timing, delay, seed);
                 net.elect(100_000).expect("a first leader");
                 // Heard a while, for a random part of a timeout more.
                 let heard = 2 * timing.0 + net.rng.below(2 * timing.0);
                 for _ in 0..heard {
                     net.step();
                 }
-                let l = net.leader().expect("a leader in office");
+                let l = net.elect(100_000).expect("a leader in office");
                 net.restart(l);
                 let from = net.now;
                 net.elect(1_000_000).expect("a leader");
@@ -6677,7 +6687,7 @@ fn election_ticks_by_voters() {
             );
             let over = ticks.iter().filter(|t| **t > bound).count();
             eprintln!(
-                "members {members}, fenced {}, timeout {}, delay {delay}: median {}, largest \
+                "members {members}, fenced {}, timeout {}, delay {delay:?}: median {}, largest \
                  {largest}, exceeded by 1 in 10,000: {one_in_10k}, by 1 in 100,000: \
                  {one_in_100k}; deadline {bound}, passed by {over} of {n}",
                 fenced.len(),
