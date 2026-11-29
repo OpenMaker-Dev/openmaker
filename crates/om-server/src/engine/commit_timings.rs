@@ -35,6 +35,12 @@
 //! key order with its depth, key, kind and value), the verified-index
 //! marks and whether the tree counts as changed, so that two builds can be
 //! shown to leave the same tree.
+//!
+//! With `OM_COMMIT_DISAGREE` set, Name's value index is made to disagree
+//! with the current rules before the commits (record 1 put under a key
+//! another rule wrote, as an upload can), so that every commit that
+//! changes or deletes a record sweeps it whole (`record-writes.md`, the
+//! index another rule wrote).
 
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -184,6 +190,22 @@ fn commit_timings() {
         .clone()
         .unwrap();
     let locks = Mutex::new(LockTable::default());
+    if std::env::var_os("OM_COMMIT_DISAGREE").is_some() {
+        let name = uint_segment(fixture::NAME);
+        let path = vec![
+            table.clone(),
+            vec![0x01],
+            name,
+            vec![0x00],
+            b"zzz another rule".to_vec(),
+        ];
+        let entry = OwnedNode::list(
+            Vec::new(),
+            vec![OwnedNode::leaf(serial::encode(1), Vec::new())],
+        );
+        assert!(store.put_subtree(&path, entry));
+        println!("Name's value index made to disagree: every edit and deletion sweeps it");
+    }
     let name = uint_segment(fixture::NAME);
     let stored = |store: &Store, id: u64| -> OwnedNode {
         store
