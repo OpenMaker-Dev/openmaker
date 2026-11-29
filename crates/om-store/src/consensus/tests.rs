@@ -1999,15 +1999,6 @@ impl World {
             let tail = r.below(3);
             node.sim.set_rates(Rates::default());
             let done = injure(&node.sim, shape, tail, node.seen_published);
-            if std::env::var("OM_TRACE").is_ok() {
-                eprintln!(
-                    "TRACE tick {} member {i}: shape {shape} tail {tail} published {} -> {done:?}",
-                    self.now, node.seen_published
-                );
-            }
-            if self.faults {
-                node.sim.set_rates(disk_rates());
-            }
             if let Some((state, tail, bad)) = done {
                 node.bad = bad;
                 let c = &mut self.cov;
@@ -3283,14 +3274,21 @@ fn place_after(segs: &[(String, Vec<u8>)], index: u64) -> Option<(String, u64)> 
 /// marker's own entry, and only when that entry is at or past `published`
 /// (a checkpoint can cover what is published, and a log cannot be read
 /// short of its checkpoint's entry); nothing is done unless both copies
-/// are valid. `None` when the disk does not allow the shape.
+/// are valid, and unless the device holds what the next open will read of
+/// `state` and of every listed segment (no write pending on them). `None`
+/// when the disk does not allow the shape.
 fn injure(sim: &Sim, shape: u64, tail: u64, published: u64) -> Option<Injured> {
     let image = sim.image();
+    // What the device holds of a file, when the next open reads the same:
+    // a process that stopped with a write pending leaves the system's cache
+    // showing other bytes, which the open reads and which damage to the
+    // device does not reach, so nothing is planned on such a file.
     let bytes = |path: &str| {
         image
             .iter()
             .find(|(p, _)| p == path)
             .and_then(|(_, b)| b.clone())
+            .filter(|b| sim.visible(path).as_ref() == Some(b))
     };
     let [Some(a), Some(b)] = crate::state::copies_in(&bytes(crate::state::FILE)?) else {
         return None;
@@ -3302,12 +3300,11 @@ fn injure(sim: &Sim, shape: u64, tail: u64, published: u64) -> Option<Injured> {
     let read = if hits_state { old } else { new };
     let marker = read.marker.index;
     let run = read.segments;
-    let segs: Vec<(String, Vec<u8>)> = (run.first..run.first.saturating_add(run.count))
-        .filter_map(|n| {
-            let path = format!("{}/{n:016x}", crate::log::FOLDER);
-            bytes(&path).map(|b| (path, b))
-        })
-        .collect();
+    let mut segs: Vec<(String, Vec<u8>)> = Vec::new();
+    for n in run.first..run.first.saturating_add(run.count) {
+        let path = format!("{}/{n:016x}", crate::log::FOLDER);
+        segs.push((path.clone(), bytes(&path)?));
+    }
     // The place right after the marker's entry, where the open reads next
     // (a cut can leave the marker inside a batch), and the batch that
     // begins there, if one does. Nothing at or before the published entry
