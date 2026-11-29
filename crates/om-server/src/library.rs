@@ -683,7 +683,7 @@ pub fn reference_count(member: &OwnedNode) -> u32 {
 }
 
 /// [`reference_count`] of `member` in the library `library` reads.
-fn reference_count_at(library: &dyn Reads, member: &[u8]) -> Result<u32, ReadError> {
+pub(crate) fn reference_count_at(library: &dyn Reads, member: &[u8]) -> Result<u32, ReadError> {
     let value = library
         .value(&[&[keys::MEMBERS], member, &[keys::REF_COUNT]])?
         .flatten();

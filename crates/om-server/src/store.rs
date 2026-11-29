@@ -940,7 +940,7 @@ pub(crate) fn describe(unwritable: &[Unwritable]) -> String {
 }
 
 /// A node that holds a value a write would have gone beneath, for a log line.
-fn describe_value(path: &[Vec<u8>]) -> String {
+pub(crate) fn describe_value(path: &[Vec<u8>]) -> String {
     describe(&[Unwritable {
         path: path.to_vec(),
         reason: "a value cannot become a list",
@@ -4419,7 +4419,7 @@ impl om_data::rules::ContainerReader for LibraryContainers {
 /// list of record-id runs written as [`RidList::entries`] writes them
 /// (FileMaker Server's form, write-path.md 5.3): no value of its own, each
 /// run a leaf. `None` if re-encoding would discard the stored shape.
-fn plain_entry(entry: &OwnedNode) -> Option<RidList> {
+pub(crate) fn plain_entry(entry: &OwnedNode) -> Option<RidList> {
     if entry.value.is_some() {
         return None;
     }
@@ -4436,7 +4436,7 @@ fn plain_entry(entry: &OwnedNode) -> Option<RidList> {
 
 /// The library member a container field's value names (containers.md
 /// 1.4, [`containers::reference`]).
-fn member_key(value: &OwnedNode) -> Option<Vec<u8>> {
+pub(crate) fn member_key(value: &OwnedNode) -> Option<Vec<u8>> {
     containers::reference(&cell_text(value)?)
 }
 

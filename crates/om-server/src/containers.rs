@@ -258,7 +258,7 @@ pub(crate) fn adjust_count(
 /// library at `path`. The rules' refusal checked what each put leaves; a
 /// write refused anyway fails the operation's save, so nothing of it is
 /// kept.
-fn write(tx: &mut Transaction<'_>, path: &[&[u8]], changes: Vec<library::Change>) {
+pub(crate) fn write(tx: &mut Transaction<'_>, path: &[&[u8]], changes: Vec<library::Change>) {
     for (rest, node) in changes {
         let at: Vec<Vec<u8>> = path.iter().map(|s| s.to_vec()).chain(rest).collect();
         let written = match node {
