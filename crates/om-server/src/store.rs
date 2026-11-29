@@ -585,10 +585,27 @@ impl Journal {
 
     /// Put `node` at `path` of `root`, replacing what is there, which is
     /// kept here (moved) with the parents the put creates.
-    fn replace(&mut self, root: &mut OwnedNode, path: Vec<Vec<u8>>, node: OwnedNode) {
+    ///
+    /// A node that is there, beneath parents that are all lists already, is
+    /// swapped where it stands ([`in_place`]): `OwnedNode::put` would
+    /// replace it there and change no parent, so the tree is the same, and
+    /// no sibling moves. Taking it out and putting it back would move every
+    /// sibling after it twice, which for a record of a table of N records
+    /// is a move of the N records' list on each record written.
+    fn replace(&mut self, root: &mut OwnedNode, path: Vec<Vec<u8>>, mut node: OwnedNode) {
         entry();
-        self.save_parents(root, &path);
         let segments: Vec<&[u8]> = path.iter().map(Vec::as_slice).collect();
+        if let Some(slot) = in_place(root, &segments) {
+            node.segment = std::mem::take(&mut slot.segment);
+            let old = std::mem::replace(slot, node);
+            if self.saved.insert(path.clone()) {
+                self.undo.push(Undo::Node(path, Some(old)));
+            }
+            return;
+        }
+        self.save_parents(root, &path);
+        #[cfg(test)]
+        count_siblings_moved(root, &segments);
         let old = root.remove(&segments);
         root.put(&segments, node);
         if self.saved.insert(path.clone()) {
@@ -657,6 +674,52 @@ impl Journal {
             || self.refused.is_some()
             || !self.ids.is_empty()
     }
+}
+
+/// The node at `path` of `root` when `OwnedNode::put` at `path` would
+/// replace it where it stands and change nothing else: it is there, and
+/// every node above it is a list already, so that `ensure` creates no
+/// parent and turns none into a list (dropping an empty value of its
+/// own), the root too when `path` is one of its children, as `set_child`
+/// turns its parent into a list.
+fn in_place<'r>(root: &'r mut OwnedNode, path: &[&[u8]]) -> Option<&'r mut OwnedNode> {
+    let (last, parents) = path.split_last()?;
+    let mut node = root;
+    if parents.is_empty() && !node.push {
+        return None;
+    }
+    for segment in parents {
+        node = node.child_mut(segment).filter(|child| child.push)?;
+    }
+    node.child_mut(last)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The siblings [`Journal::replace`] moved on this thread, taking a
+    /// node out and putting it back, for a test that counts them.
+    pub(crate) static SIBLINGS_MOVED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Count into [`SIBLINGS_MOVED`] the siblings that taking the node at
+/// `path` of `root` out and putting it back moves: those after it, once
+/// each way.
+#[cfg(test)]
+fn count_siblings_moved(root: &OwnedNode, path: &[&[u8]]) {
+    let Some((last, parents)) = path.split_last() else {
+        return;
+    };
+    let Some(parent) = root.at(parents) else {
+        return;
+    };
+    let after = match parent
+        .children
+        .binary_search_by(|c| c.segment.as_slice().cmp(last))
+    {
+        Ok(i) => 2 * (parent.children.len() - i - 1),
+        Err(i) => parent.children.len() - i,
+    };
+    SIBLINGS_MOVED.with(|moved| moved.set(moved.get() + after));
 }
 
 /// Whether the node at `path`, or anything under it, is part of what the
@@ -4500,6 +4563,52 @@ pub(crate) mod tests {
         assert_eq!(cause, ReadOnlyCause::Unchecked);
         assert!(why.contains("not the file it loaded"), "{why}");
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    /// A record replaced in a table of N records, as a transaction's write
+    /// replaces it (`Store::write_in`), is swapped where it stands: no other
+    /// record moves. A record put between two others moves those after it,
+    /// as the count shows.
+    #[test]
+    fn a_record_replaced_moves_no_other_record() {
+        let table = uint_segment(0x8001);
+        let mut root = OwnedNode::default();
+        for id in (2..=2_000u64).step_by(2) {
+            root.put(
+                &[&table, &[keys::RECORDS], &serial::encode(id)],
+                OwnedNode::list(Vec::new(), vec![OwnedNode::leaf(vec![1], b"a".to_vec())]),
+            );
+        }
+        let mut store = store_of(root);
+        let mut journal = store.begin_commit();
+        let moved = |store: &mut Store, journal: &mut Journal, id: u64| {
+            SIBLINGS_MOVED.with(|moved| moved.set(0));
+            let path = vec![table.clone(), vec![keys::RECORDS], serial::encode(id)];
+            let record = OwnedNode::list(Vec::new(), vec![OwnedNode::leaf(vec![1], b"b".to_vec())]);
+            store
+                .write_in(journal, &path, Some(record))
+                .unwrap()
+                .unwrap();
+            SIBLINGS_MOVED.with(std::cell::Cell::get)
+        };
+        assert_eq!(moved(&mut store, &mut journal, 1_000), 0);
+        assert_eq!(moved(&mut store, &mut journal, 1_001), 500);
+        let path: [&[u8]; 3] = [&table, &[keys::RECORDS], &serial::encode(1_000)];
+        assert_eq!(
+            store
+                .node(&path)
+                .and_then(|r| r.child(&[1]))
+                .and_then(|c| c.value.clone()),
+            Some(b"b".to_vec())
+        );
+        store.roll_back(journal);
+        assert_eq!(
+            store
+                .node(&path)
+                .and_then(|r| r.child(&[1]))
+                .and_then(|c| c.value.clone()),
+            Some(b"a".to_vec())
+        );
     }
 
     /// A store holding `root`, with nothing unsaved and no lock.
