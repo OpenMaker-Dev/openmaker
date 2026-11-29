@@ -272,7 +272,10 @@ impl Check {
         // A change with a refused write is taken back by its save, part
         // way as it may be (a read that failed between two of a record's
         // index moves): what it left is not compared, the roll-back is
-        // (`Settled::after_roll_back`).
+        // (`Settled::after_roll_back`). A commit is never withdrawn unsaved
+        // once a write of it was refused (`Transaction::past_first_write`);
+        // a change kept without a save is compared after it all the same
+        // (`Settled::after_stored`).
         if !journal.is_refused() {
             marks_hold(store, "by its end");
         }
@@ -337,9 +340,11 @@ impl Settled {
         bases_have_tables(store, "after a roll-back");
     }
 
-    /// The operation's change was stored, with what its save wrote last
-    /// (a commit's record ids, its sweeps, its counts): every mark that an
-    /// index agrees holds, and every basis is of a table the tree holds.
+    /// The operation's change was stored, or kept without a save (an
+    /// operation that saves nothing, a commit withdrawn before its first
+    /// write): every mark that an index agrees holds, and every basis is of
+    /// a table the tree holds. A commit's record ids, sweeps and counts are
+    /// the end of its operation (`engine::records`), compared by its end.
     pub(crate) fn after_stored(&self, store: &Store) {
         marks_hold(store, "after its save");
         bases_have_tables(store, "after its save");
