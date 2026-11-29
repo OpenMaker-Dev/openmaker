@@ -501,7 +501,7 @@ impl RecordWrites {
         };
         match decided {
             Ok((stored, changes)) => {
-                crate::containers::write(tx, &path, changes);
+                write_library(tx, &path, changes);
                 Ok(match stored {
                     Stored::New(member) | Stored::Existing(member) => member,
                 })
@@ -1143,12 +1143,33 @@ fn adjust_container_counts(
             }
         };
         match decided {
-            Ok(Some((_, changes))) => crate::containers::write(tx, &path, changes),
+            Ok(Some((_, changes))) => write_library(tx, &path, changes),
             Ok(None) => {}
             Err(reason) => tx.refuse(reason),
         }
     }
     Ok(())
+}
+
+/// A library's `changes`, below the library at `path`, written as the
+/// commit always made them, in place (`library::store_as`,
+/// `library::adjust`): the library's own rules decided them and refused
+/// what they refuse (`library::refusal`); nothing else is asked of them
+/// ([`Transaction::replace_unchecked`]), so that a change beneath a header
+/// held as a value is made as before, and fails the save where the file
+/// cannot hold what it leaves, as before.
+fn write_library(tx: &mut Transaction<'_>, path: &[&[u8]], changes: Vec<library::Change>) {
+    for (rest, node) in changes {
+        let at: Vec<Vec<u8>> = path.iter().map(|s| s.to_vec()).chain(rest).collect();
+        let written = match node {
+            Some(node) => tx.replace_unchecked(at, node),
+            None => tx.remove(at),
+        };
+        // Not reached: neither writes refuses but at the root.
+        if let Err(reason) = written {
+            tx.refuse(reason);
+        }
+    }
 }
 
 /// How many times each library member is named by a container value of

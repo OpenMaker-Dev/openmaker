@@ -231,18 +231,51 @@ impl<'a> Transaction<'a> {
         self.put_node(path, node, true)
     }
 
+    /// [`Self::replace`] of a server script's commit's change to a
+    /// container library, put without the check of what the file can hold
+    /// beneath the library (`om_hbam::writer::put_refusals`): the commit
+    /// always changed the library in place, beneath whatever it held (a
+    /// header held as a value among them), asking only the library's own
+    /// rules first (`library::refusal`), and a node the file cannot hold
+    /// then failed its save, which took the commit back. Kept so: what
+    /// FileMaker Server does with such a library is unmeasured. The store
+    /// engine, which has no save to fail, will have to refuse such a node
+    /// before it logs the entry.
+    pub(super) fn replace_unchecked(
+        &mut self,
+        path: Vec<Vec<u8>>,
+        node: OwnedNode,
+    ) -> Result<(), String> {
+        let how = Writing {
+            upkeep: self.upkeep,
+            counted: false,
+            unchecked: true,
+        };
+        self.write_node(path, node, how)
+    }
+
     fn put_node(
         &mut self,
         path: Vec<Vec<u8>>,
         node: OwnedNode,
         counted: bool,
     ) -> Result<(), String> {
-        #[cfg(debug_assertions)]
-        let recorded = self.check.as_ref().map(|_| node.clone());
         let how = Writing {
             upkeep: self.upkeep,
             counted,
+            unchecked: false,
         };
+        self.write_node(path, node, how)
+    }
+
+    fn write_node(
+        &mut self,
+        path: Vec<Vec<u8>>,
+        node: OwnedNode,
+        how: Writing,
+    ) -> Result<(), String> {
+        #[cfg(debug_assertions)]
+        let recorded = self.check.as_ref().map(|_| node.clone());
         let Some(written) = self
             .store
             .write_in(&mut self.journal, &path, Some(node), how)?
@@ -273,6 +306,7 @@ impl<'a> Transaction<'a> {
         let how = Writing {
             upkeep: self.upkeep,
             counted: false,
+            unchecked: false,
         };
         let Some(written) = self.store.write_in(&mut self.journal, &path, None, how)? else {
             return Ok(());

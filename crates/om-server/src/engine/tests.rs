@@ -4920,7 +4920,7 @@ fn shaped_tree(shaping: Shaping) -> (OwnedNode, Vec<(&'static str, Shape)>) {
 }
 
 /// The kinds of step [`seeded_step`] gives, in order.
-const SEEDED_STEPS: usize = 30;
+const SEEDED_STEPS: usize = 31;
 
 /// Step `kind` of [`each_change_is_taken_back_whole`] on `file` as it is
 /// now, with the passwords it is given: every kind of operation the
@@ -5021,7 +5021,14 @@ fn seeded_step(kind: usize, file: &Hosted, reserved: Option<&[u8]>) -> Option<(S
                 ),
                 OwnedNode::leaf(serial::encode(2), vec![COMMIT_DELETED]),
             ];
-            let mut staged = Staged::from([(record(1), named(&serial::encode(1), "Task one", 2))]);
+            // The record uploaded whole, its photo's cell kept, as a client
+            // uploads it: step 30's deletion releases that photo.
+            let mut one = named(&serial::encode(1), "Task one", 2);
+            let photo = uint_segment(fixture::PHOTO);
+            if let Some(cell) = node_at(file, &record(1)).and_then(|r| r.child(&photo).cloned()) {
+                one.set_child(cell);
+            }
+            let mut staged = Staged::from([(record(1), one)]);
             if let Some(id) = reserved {
                 entries.push(OwnedNode::leaf(id.to_vec(), vec![COMMIT_NEW]));
                 let path = vec![t.clone(), vec![0x05], id.to_vec()];
@@ -5210,8 +5217,25 @@ fn seeded_step(kind: usize, file: &Hosted, reserved: Option<&[u8]>) -> Option<(S
         }),
         26 => Operation::AdvanceSerial(AdvanceSerial { request: serial() }),
         27 => Operation::SaveFile,
+        // A server script's deletion of record 1, whose photo it releases
+        // in the library, under every shape the library's sites take (the
+        // review of #1241, round 1).
+        29 => {
+            node_at(file, &record(1))?;
+            Operation::CommitScriptRecords(CommitScriptRecords {
+                user: script,
+                records: vec![RecordWrite {
+                    table: fixture::TABLE,
+                    id: 1,
+                    record: None,
+                    new: false,
+                    uploads: Vec::new(),
+                }],
+                bulk_delete: false,
+            })
+        }
         // Last: deferred work whose save fails serves the file read-only.
-        29 => Operation::FinishDeferredWork,
+        30 => Operation::FinishDeferredWork,
         _ => return None,
     };
     Some((Step::Operation(operation), Given::Nothing))

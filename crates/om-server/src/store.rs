@@ -760,6 +760,12 @@ pub(crate) struct Writing {
     /// always counted the records it wrote (docs/server-storage.md 5, "The
     /// operations' transaction").
     pub counted: bool,
+    /// A server script's commit's change to a container library, put
+    /// beneath whatever the library holds, as the commit always changed it
+    /// in place: only the library's own rules refuse it beforehand
+    /// (`library::refusal`), and a node the file cannot hold fails the
+    /// commit's save, as before (`engine::records`).
+    pub unchecked: bool,
 }
 
 /// Write `line` about the file named `name` into `journal`'s log lines, or
@@ -2235,8 +2241,11 @@ impl Store {
                     segment: last.clone(),
                     ..node
                 };
-                if let Some(reason) = self.put_refusal(&segments[..segments.len() - 1], &placed) {
-                    return Err(reason);
+                if !how.unchecked {
+                    if let Some(reason) = self.put_refusal(&segments[..segments.len() - 1], &placed)
+                    {
+                        return Err(reason);
+                    }
                 }
                 // The same node where it is, with every parent a list
                 // already. The root's own list flag is not content: the
