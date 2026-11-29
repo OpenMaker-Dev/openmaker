@@ -32,7 +32,12 @@
 //! store container data (5); or with an index in another shape an upload
 //! can leave (a list holding an empty value, its counts of another shape,
 //! an entry with an empty value of its own, a run with a node below it),
-//! or a record list in another form (6). Then twelve operations drawn from
+//! or a record list in another form (6); and half of the seeds of shape 0
+//! (by the seed's remainder by 16, 8) with a length header `[00]`, as a
+//! value split into pieces begins, put beside the children of a node the
+//! commits write beneath, so that the node reads as a value once the
+//! commits took out its other children ([`length_header`]). Then twelve
+//! operations drawn from
 //! the seed: op70 edits of one to three records (a Name moved to another
 //! key, Count or Due changed, Due set to a date that does not parse, a field
 //! without an index changed, Name's case changed so that its keys stay, or
@@ -144,6 +149,13 @@ fn reshaped(seed: u64, tree: &mut OwnedNode, draws: &mut Draws64) -> Option<u64>
         }
         6 => {
             other_index_shape(tree, draws);
+            return None;
+        }
+        0 => {
+            length_header(tree, draws);
+            if draws.next() % 2 == 0 {
+                length_header(tree, draws);
+            }
             return None;
         }
         _ => {}
@@ -310,6 +322,87 @@ fn other_index_shape(tree: &mut OwnedNode, draws: &mut Draws64) {
                     ));
                 }
             }
+        }
+    }
+}
+
+/// A length header `[00]` (a value of 4, 8 or 12 bytes whose first four
+/// give a total, as a value split into pieces begins, file-format.md 4.3)
+/// put beside the children of a node the commits write beneath, drawn: in
+/// Due's value index with one entry left, the Due of the records of the
+/// others taken out, of total 0, or of total 3 with a piece `[01]` of 3
+/// bytes, so that taking the last record out of that entry leaves the
+/// index node reading as a value; in Name's word index or value index,
+/// which a Delete All Records empties; in the table's records node
+/// `[T, 05]`; beside the fields of `[T, 01]`; in Name's field node, its
+/// value index replaced by the header and its counts taken out, so that
+/// the node reads as a value once its word index goes; or Count's value
+/// index with a header of 8 bytes and the table's last issued id `[T, 00]`
+/// four bytes long, as a header is.
+fn length_header(tree: &mut OwnedNode, draws: &mut Draws64) {
+    let t = uint_segment(fixture::TABLE);
+    let name = uint_segment(fixture::NAME);
+    let count = uint_segment(fixture::COUNT);
+    let due = uint_segment(fixture::DUE);
+    let header = |total: u32, len: usize| {
+        let mut value = total.to_be_bytes().to_vec();
+        value.resize(len, 0);
+        OwnedNode::leaf(Vec::new(), value)
+    };
+    // Put beneath a list (or where nothing is) only, as a file holds it:
+    // an earlier draw may have made the parent a value.
+    let beside = |tree: &mut OwnedNode, at: &[&[u8]], node: OwnedNode| {
+        let parent = &at[..at.len() - 1];
+        if tree
+            .at(parent)
+            .is_none_or(|parent| parent.push && parent.value.is_none())
+        {
+            tree.put(at, node);
+        }
+    };
+    match draws.next() % 8 {
+        variant @ (0 | 1) => {
+            let index: [&[u8]; 4] = [&t, &[1], &due, &[0]];
+            let entries = tree
+                .at(&index)
+                .map(|n| n.children.clone())
+                .unwrap_or_default();
+            for entry in entries.iter().skip(1) {
+                for id in RidList::from_owned(entry)
+                    .map(|ids| ids.iter().collect::<Vec<_>>())
+                    .unwrap_or_default()
+                {
+                    tree.remove(&[&t, &[5], &serial::encode(id), &due]);
+                }
+                tree.remove(&[&t, &[1], &due, &[0], &entry.segment]);
+            }
+            let at: [&[u8]; 5] = [&t, &[1], &due, &[0], &[0]];
+            if variant == 0 {
+                beside(tree, &at, header(0, 4));
+            } else {
+                beside(tree, &at, header(3, 4));
+                beside(
+                    tree,
+                    &[&t, &[1], &due, &[0], &[1]],
+                    OwnedNode::leaf(Vec::new(), b"abc".to_vec()),
+                );
+            }
+        }
+        2 => beside(tree, &[&t, &[1], &name, &[1], &[0]], header(0, 4)),
+        3 => beside(tree, &[&t, &[1], &name, &[0], &[0]], header(0, 12)),
+        4 => beside(tree, &[&t, &[5], &[0]], header(0, 4)),
+        5 => beside(tree, &[&t, &[1], &[0]], header(0, 4)),
+        6 => {
+            beside(tree, &[&t, &[1], &name, &[0]], header(0, 4));
+            tree.remove(&[&t, &[1], &name, &[0x10]]);
+            tree.remove(&[&t, &[1], &name, &[0x11]]);
+        }
+        _ => {
+            beside(tree, &[&t, &[1], &count, &[0], &[0]], header(0, 8));
+            tree.put(
+                &[&t, &[0]],
+                OwnedNode::leaf(Vec::new(), key_string(0x0001_0000)),
+            );
         }
     }
 }
@@ -570,7 +663,7 @@ fn commit_oracle() {
         .to_vec();
         engine.submit(&file, Operation::StoreIndexes(StoreIndexes { indexes }));
         let mut aimed = None;
-        if matches!(seed % 8, 1 | 2 | 4 | 5 | 6) {
+        if matches!(seed % 8, 1 | 2 | 4 | 5 | 6) || seed % 16 == 8 {
             let mut stored = node_at(&file, &[]).unwrap();
             aimed = reshaped(seed, &mut stored, &mut draws);
             drop(file);
