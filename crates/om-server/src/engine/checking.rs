@@ -269,7 +269,13 @@ impl Check {
                  them as they were"
             );
         }
-        marks_hold(store, "by its end");
+        // A change with a refused write is taken back by its save, part
+        // way as it may be (a read that failed between two of a record's
+        // index moves): what it left is not compared, the roll-back is
+        // (`Settled::after_roll_back`).
+        if !journal.is_refused() {
+            marks_hold(store, "by its end");
+        }
         bases_have_tables(store, "by its end");
         if self.tree {
             derived_agrees(store);

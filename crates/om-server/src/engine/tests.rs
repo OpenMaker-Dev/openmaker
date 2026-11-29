@@ -4326,7 +4326,8 @@ fn a_sweep_that_fills_an_empty_entry_counts_it_once() {
 /// data and the deletion of the record holding the photo, whose reference
 /// it releases) fails in turn, on a file with stored indexes, and every
 /// node and flag stays as it was. The file engine's reads never fail; a
-/// test switch fails them (`transaction::READ_FAULT`).
+/// test switch fails them (`transaction::READ_FAULT`). The check of the
+/// commits' writes is on, as in every test of the server.
 #[test]
 fn a_read_that_fails_refuses_the_commit_and_changes_nothing() {
     use super::transaction::READ_FAULT;
@@ -4340,6 +4341,7 @@ fn a_read_that_fails_refuses_the_commit_and_changes_nothing() {
     tree.put(&[&t, &[0]], OwnedNode::leaf(Vec::new(), last));
     let (disk, file) = host("engine-read-fails-commit", &tree);
     let engine = engine();
+    engine.check_writes();
     let indexes = [(fixture::NAME, 0), (fixture::NAME, 1), (fixture::COUNT, 0)]
         .map(|(field, kind)| (t.clone(), uint_segment(field), kind))
         .to_vec();

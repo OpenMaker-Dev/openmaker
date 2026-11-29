@@ -645,6 +645,13 @@ impl Journal {
         self.bases.as_ref()
     }
 
+    /// Whether a write of the change was refused, so that its save fails
+    /// and takes it back ([`Self::refuse`]).
+    #[cfg(debug_assertions)]
+    pub(crate) fn is_refused(&self) -> bool {
+        self.refused.is_some()
+    }
+
     /// Whether the change has effects to store or take back: it changed
     /// the tree, a basis of stored calculations, or a write of it was
     /// refused.
