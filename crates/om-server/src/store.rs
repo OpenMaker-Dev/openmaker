@@ -647,7 +647,6 @@ impl Journal {
 
     /// Whether a write of the change was refused, so that its save fails
     /// and takes it back ([`Self::refuse`]).
-    #[cfg(debug_assertions)]
     pub(crate) fn is_refused(&self) -> bool {
         self.refused.is_some()
     }

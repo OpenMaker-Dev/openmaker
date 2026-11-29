@@ -2350,16 +2350,20 @@ first, each with the test view's runs of its tests:
    bookkeeping writes what it wrote, after every record, as before. A
    read that fails (the store engine's; the file engine's never fail)
    refuses the commit. Before its first write, as the transaction's
-   journal tells it (`Transaction::has_written`), wherever the read is
-   (in the checks before the commit begins or among its writes before
-   the first), it is refused as one that cannot be stored and not saved:
+   journal tells it (`Transaction::past_first_write`: a write made, or a
+   write refused, as a record its own questions refused), wherever the
+   read is (in the checks before the commit begins or among its writes
+   before the first), it is refused as one that cannot be stored and not
+   saved:
    nothing written, every upload of op70's left staged (the one a record
    write had taken out put back), op70 answering with its system
    exception and a server script's step with 802, as a read that fails
    ends a script run ("A read that fails ends the run", above). After
    it, the commit is taken back whole and answered as not stored, op70's
    system exception and the step's 800, and an upload it had taken out
-   is lost with those it wrote, as a save that fails loses them.
+   is lost with those it wrote, as a save that fails loses them; a write
+   refused before the read keeps its reason, which the failed save logs
+   and answers with, as it does without the read.
    That is OpenMaker's own rule: FileMaker has no such failure to compare
    (`engine::tests::a_read_that_fails_refuses_the_commit_and_changes_nothing`
    fails each read of a commit in turn). Still on the store, through the

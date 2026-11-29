@@ -4373,16 +4373,19 @@ fn a_move_out_of_the_last_entry_beside_a_length_header_is_written() {
 /// its record write had taken out put back), a server script's step
 /// answering 802. After it, the commit is taken back whole and answered as
 /// not stored: op70's system exception, with the uploads it had not taken
-/// still staged, and the script step's 800. Each read of an op70 (an edit
-/// that moves a record between keys, which writes first, a deletion, a new
-/// record) and of a server script's commit (a new record with container
-/// data and the deletion of the record holding the photo, whose reference
-/// it releases) fails in turn, on a file with stored indexes; for each, the
-/// test switch says whether the transaction had written the tree when the
-/// read failed (`transaction::READ_FAULT_WROTE`), and so which answer is
-/// right, and every node and flag stays as it was. The file engine's reads
-/// never fail; a test switch fails them (`transaction::READ_FAULT`). The
-/// check of the commits' writes is on, as in every test of the server.
+/// still staged, and the script step's 800. A record its own questions
+/// refused counts as a write: a read that fails after it leaves the commit
+/// taken back with the refusal's reason, as without the read. Each read of
+/// an op70 (an edit that moves a record between keys, which writes first, a
+/// deletion, a new record), of an op70 whose first record is refused, and
+/// of a server script's commit (a new record with container data and the
+/// deletion of the record holding the photo, whose reference it releases)
+/// fails in turn, on a file with stored indexes; for each, the test switch
+/// says whether the transaction was past its first write when the read
+/// failed (`transaction::READ_FAULT_WROTE`), and so which answer is right,
+/// and every node and flag stays as it was. The file engine's reads never
+/// fail; a test switch fails them (`transaction::READ_FAULT`). The check of
+/// the commits' writes is on, as in every test of the server.
 #[test]
 fn a_read_that_fails_refuses_the_commit_and_changes_nothing() {
     use super::transaction::{READ_FAULT, READ_FAULT_WROTE};
@@ -4427,7 +4430,28 @@ fn a_read_that_fails_refuses_the_commit_and_changes_nothing() {
             record(7, "new"),
         ),
     ]);
-    let client = || {
+    // The third round of the review of
+    // https://github.com/OpenMaker-Dev/openmaker/pull/1241: record 2's
+    // upload holds a cell with an empty key, which its own questions
+    // refuse (nothing of it is written), then new record 7. Run first,
+    // while record 7 is free: taken back, it leaves the file as it was.
+    let mut unwritable = record(2, "renamed");
+    unwritable
+        .children
+        .insert(0, OwnedNode::leaf(Vec::new(), b"no key".to_vec()));
+    let staged_refused = Staged::from([
+        (vec![t.clone(), vec![5], serial::encode(2)], unwritable),
+        (
+            vec![t.clone(), vec![5], serial::encode(7)],
+            record(7, "new"),
+        ),
+    ]);
+    let commit = |staged: &Staged, deletes: bool| {
+        let mut entries = vec![OwnedNode::list(serial::encode(2), Vec::new())];
+        if deletes {
+            entries.push(OwnedNode::leaf(serial::encode(3), vec![COMMIT_DELETED]));
+        }
+        entries.push(OwnedNode::leaf(serial::encode(7), vec![COMMIT_NEW]));
         Operation::CommitRecords(CommitRecords {
             user: LockUser {
                 connection: 1,
@@ -4439,14 +4463,7 @@ fn a_read_that_fails_refuses_the_commit_and_changes_nothing() {
                 Vec::new(),
                 vec![OwnedNode::list(
                     t.clone(),
-                    vec![OwnedNode::list(
-                        vec![5],
-                        vec![
-                            OwnedNode::list(serial::encode(2), Vec::new()),
-                            OwnedNode::leaf(serial::encode(3), vec![COMMIT_DELETED]),
-                            OwnedNode::leaf(serial::encode(7), vec![COMMIT_NEW]),
-                        ],
-                    )],
+                    vec![OwnedNode::list(vec![5], entries)],
                 )],
             ),
             staged: staged.clone(),
@@ -4454,6 +4471,8 @@ fn a_read_that_fails_refuses_the_commit_and_changes_nothing() {
             withheld: Withheld::default(),
         })
     };
+    let client = || commit(&staged, true);
+    let refused_client = || commit(&staged_refused, false);
     let script = || {
         Operation::CommitScriptRecords(CommitScriptRecords {
             user: LockUser {
@@ -4479,10 +4498,17 @@ fn a_read_that_fails_refuses_the_commit_and_changes_nothing() {
             bulk_delete: false,
         })
     };
-    for (kind, operation) in [
-        ("op70", &client as &dyn Fn() -> Operation),
-        ("script", &script),
+    let no_upload = Staged::new();
+    for (kind, operation, given) in [
+        (
+            "op70, record 2 refused",
+            &refused_client as &dyn Fn() -> Operation,
+            &staged_refused,
+        ),
+        ("op70", &client, &staged),
+        ("script", &script, &no_upload),
     ] {
+        let refused = kind == "op70, record 2 refused";
         let before = untouched(&file, &disk);
         let mut answers = BTreeMap::new();
         for fails in 1.. {
@@ -4492,16 +4518,33 @@ fn a_read_that_fails_refuses_the_commit_and_changes_nothing() {
             let (reads, _) = READ_FAULT.with(|fault| fault.replace((0, 0)));
             let wrote = READ_FAULT_WROTE.with(std::cell::Cell::take);
             if reads < fails {
-                // Every read of the commit made, none failed: it was stored.
-                assert!(
-                    matches!(
-                        &outcome.reply,
-                        Reply::CommitRecords(CommitReply { result: Ok(()), .. })
-                            | Reply::CommitScriptRecords(Ok(()))
-                    ),
-                    "{kind}: {:?}",
-                    outcome.reply
-                );
+                // Every read of the commit made, none failed: it was stored,
+                // or, with record 2 refused, taken back as `main` takes it
+                // back, both uploads taken.
+                if refused {
+                    assert!(
+                        matches!(
+                            &outcome.reply,
+                            Reply::CommitRecords(CommitReply {
+                                result: Err(CommitError::NotSaved(why)),
+                                unused,
+                            }) if why.contains("a write of the commit was refused")
+                                && unused.is_empty()
+                        ),
+                        "{kind}: {:?}",
+                        outcome.reply
+                    );
+                } else {
+                    assert!(
+                        matches!(
+                            &outcome.reply,
+                            Reply::CommitRecords(CommitReply { result: Ok(()), .. })
+                                | Reply::CommitScriptRecords(Ok(()))
+                        ),
+                        "{kind}: {:?}",
+                        outcome.reply
+                    );
+                }
                 assert!(fails > 3, "{kind}: the commit read the file");
                 break;
             }
@@ -4519,7 +4562,7 @@ fn a_read_that_fails_refuses_the_commit_and_changes_nothing() {
                 }) => {
                     assert!(!wrote, "{kind}: read {fails} came after a write: {why}");
                     assert!(why.contains("a read of the file failed"), "{why}");
-                    assert_eq!(unused, &staged, "every upload stays staged");
+                    assert_eq!(unused, given, "every upload stays staged");
                     "refused before a write, every upload staged"
                 }
                 Reply::CommitRecords(CommitReply {
@@ -4527,15 +4570,25 @@ fn a_read_that_fails_refuses_the_commit_and_changes_nothing() {
                     unused,
                 }) => {
                     assert!(wrote, "{kind}: read {fails} came before any write: {why}");
-                    assert!(why.contains("a read of the file failed"), "{why}");
-                    // Record 2's edit writes first, so its upload was taken;
-                    // record 7's stays staged until its entry takes it.
+                    // With record 2 refused first, the refusal's reason is
+                    // what the save fails with, as without the read.
+                    match refused {
+                        true => assert!(
+                            why.contains("a write of the commit was refused")
+                                && why.contains("out of range"),
+                            "{why}"
+                        ),
+                        false => assert!(why.contains("a read of the file failed"), "{why}"),
+                    }
+                    // Record 2's edit writes (or is refused) first, so its
+                    // upload was taken; record 7's stays staged until its
+                    // entry takes it.
                     let seven = vec![t.clone(), vec![5], serial::encode(7)];
                     match unused.len() {
-                        0 => "not stored after a write, nothing staged",
+                        0 => "not stored past the first write, nothing staged",
                         1 => {
-                            assert_eq!(unused.get(&seven), staged.get(&seven));
-                            "not stored after a write, record 7 staged"
+                            assert_eq!(unused.get(&seven), given.get(&seven));
+                            "not stored past the first write, record 7 staged"
                         }
                         _ => panic!("{kind}: read {fails}: {unused:?} staged"),
                     }
@@ -4559,12 +4612,12 @@ fn a_read_that_fails_refuses_the_commit_and_changes_nothing() {
         // write, others after, before and after op70's last upload was
         // taken.
         let expected: &[&str] = match kind {
-            "op70" => &[
-                "not stored after a write, nothing staged",
-                "not stored after a write, record 7 staged",
+            "script" => &["800 after a write", "802 before a write"],
+            _ => &[
+                "not stored past the first write, nothing staged",
+                "not stored past the first write, record 7 staged",
                 "refused before a write, every upload staged",
             ],
-            _ => &["800 after a write", "802 before a write"],
         };
         assert!(answers.keys().eq(expected), "{kind}: {answers:?}");
     }

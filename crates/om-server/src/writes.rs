@@ -1085,9 +1085,10 @@ pub(crate) fn commit(
         );
         match failed.and_then(|()| writes.finish(tx)) {
             Ok(()) => Ok(changes),
-            // Nothing written yet, as the journal says: refused as
-            // `unstorable` refuses a commit, every upload still staged.
-            Err(error) if !tx.has_written() => {
+            // Nothing written or refused yet, as the journal says:
+            // refused as `unstorable` refuses a commit, every upload still
+            // staged.
+            Err(error) if !tx.past_first_write() => {
                 tx.withdraw_commit();
                 Err(read_failed(&error))
             }
@@ -1126,8 +1127,10 @@ pub(crate) fn commit(
 /// failed (the file engine's reads never fail): refused as [`unstorable`]
 /// refuses one, nothing written and the staged records left staged. Before
 /// the first write is decided by what the transaction's journal holds
-/// ([`Transaction::has_written`]), wherever the read is: in the checks
-/// before the commit begins, or among its writes before the first.
+/// ([`Transaction::past_first_write`]), wherever the read is: in the checks
+/// before the commit begins, or among its writes before the first. A
+/// record whose write was refused counts as a write: the commit is then
+/// taken back with the refusal's reason, as a refused write's is.
 /// OpenMaker's own rule: FileMaker has no such failure to compare.
 fn read_failed(error: &om_hbam::Error) -> CommitError {
     CommitError::Refused(format!(
@@ -1475,7 +1478,7 @@ fn commit_entry(
     }
     // The upload as it came, to go back to `staged` if a read fails before
     // the commit's first write (`commit`): copied only until then.
-    let upload = (!tx.has_written()).then(|| record.clone());
+    let upload = (!tx.past_first_write()).then(|| record.clone());
     let written = (|| {
         if let Some(fields) = hidden.get(t) {
             let segments: Vec<&[u8]> = path.iter().map(Vec::as_slice).collect();
@@ -1487,7 +1490,7 @@ fn commit_entry(
         writes.write(tx, t, id, Some(record))
     })();
     if let Err(error) = written {
-        if let Some(upload) = upload.filter(|_| !tx.has_written()) {
+        if let Some(upload) = upload.filter(|_| !tx.past_first_write()) {
             staged.insert(path.to_vec(), upload);
         }
         return Err(error);
@@ -1633,9 +1636,10 @@ pub(crate) fn commit_records(
         });
         match done {
             Ok(()) => Ok(changes),
-            // Nothing written yet, as the journal says: refused with 802,
-            // as a read that fails before the commit begins refuses it.
-            Err(error) if !tx.has_written() => {
+            // Nothing written or refused yet, as the journal says:
+            // refused with 802, as a read that fails before the commit
+            // begins refuses it.
+            Err(error) if !tx.past_first_write() => {
                 tx.withdraw_commit();
                 Err((802, format!("a read of the file failed: {error}")))
             }

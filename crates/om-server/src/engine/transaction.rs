@@ -452,17 +452,23 @@ impl<'a> Transaction<'a> {
         self.committing = true;
     }
 
-    /// Whether the operation wrote the tree, as its journal knows: a commit
-    /// that has not is refused, not taken back, when a read fails
-    /// (`writes::commit`, `writes::commit_records`).
-    pub fn has_written(&self) -> bool {
-        self.journal.wrote_tree()
+    /// Whether the operation is past its first write, as its journal knows:
+    /// it wrote the tree, or a write of it was refused ([`Self::refuse`]),
+    /// whose save must fail with the refusal's reason, logged, as a refused
+    /// write's does. A commit not past it is refused, not taken back, when a
+    /// read fails, every upload given back (`writes::commit`,
+    /// `writes::commit_records`).
+    pub fn past_first_write(&self) -> bool {
+        self.journal.wrote_tree() || self.journal.is_refused()
     }
 
     /// The commit begun ([`Self::begin_commit`]) is refused before its
     /// first write: like one refused before it began, it is not saved.
     pub fn withdraw_commit(&mut self) {
-        debug_assert!(!self.has_written(), "a commit withdrawn after it wrote");
+        debug_assert!(
+            !self.past_first_write(),
+            "a commit withdrawn after it wrote or had a write refused"
+        );
         self.committing = false;
     }
 
@@ -778,8 +784,9 @@ thread_local! {
     /// counted), as storage that cannot be read fails it (`engine::tests`).
     pub(super) static READ_FAULT: std::cell::Cell<(u64, u64)> =
         const { std::cell::Cell::new((0, 0)) };
-    /// Whether the transaction whose read [`READ_FAULT`] failed had written
-    /// the tree before it ([`Transaction::has_written`]).
+    /// Whether the transaction whose read [`READ_FAULT`] failed was past its
+    /// first write then: it had written the tree, or had a write refused
+    /// ([`Transaction::past_first_write`]).
     pub(super) static READ_FAULT_WROTE: std::cell::Cell<Option<bool>> =
         const { std::cell::Cell::new(None) };
 }
@@ -789,8 +796,8 @@ impl Transaction<'_> {
     /// A read at `path` of the file through the transaction, failed when it
     /// is the one [`READ_FAULT`] names: the file engine's reads never fail,
     /// so a test fails them here to see what an operation does with one
-    /// that does. Whether the transaction had written the tree then goes
-    /// into [`READ_FAULT_WROTE`].
+    /// that does. Whether the transaction was past its first write then
+    /// goes into [`READ_FAULT_WROTE`].
     fn read_fault(&self, path: &[&[u8]]) -> Result<(), ReadError> {
         READ_FAULT.with(|fault| {
             let (reads, fails) = fault.get();
@@ -801,7 +808,7 @@ impl Transaction<'_> {
             if reads + 1 != fails {
                 return Ok(());
             }
-            READ_FAULT_WROTE.with(|wrote| wrote.set(Some(self.has_written())));
+            READ_FAULT_WROTE.with(|wrote| wrote.set(Some(self.past_first_write())));
             Err(ReadError::Unreadable {
                 path: path.iter().map(|s| s.to_vec()).collect(),
                 why: "a test fails this read".into(),
