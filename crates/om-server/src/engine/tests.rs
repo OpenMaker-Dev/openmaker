@@ -4315,6 +4315,53 @@ fn a_sweep_that_fills_an_empty_entry_counts_it_once() {
     assert_eq!((counts(0), counts(1)), ((6, 6), (12, 7)));
 }
 
+/// The second review of #1241 (P0): no write of a commit's own upkeep is
+/// refused by a shape the commit's writes left a moment before. Name's
+/// value index holds a length header `[00]` of zero beside the one entry,
+/// its only record's, and the record is moved to another key: taken out of
+/// its entry, it leaves the index node reading as a value of length zero
+/// (`OwnedNode::assembled`), and the entry it joins is put beneath that
+/// node all the same, as the commit edited the index node in place before
+/// it went through the transaction. The header stays as it was.
+#[test]
+fn a_move_out_of_the_last_entry_beside_a_length_header_is_written() {
+    let t = uint_segment(fixture::TABLE);
+    let name = uint_segment(fixture::NAME);
+    let mut tree = fixture::tree(&[], true);
+    fixture::add_tasks(&mut tree, 1..=1);
+    tree.remove(&[&t, &[5], &serial::encode(2)]);
+    let ids: RidList = [1u64].into_iter().collect();
+    tree.put(&[&t, &[0x0d]], ids.to_node(Vec::new()));
+    let (_stored, file) = host("engine-move-beside-header", &tree);
+    let indexes = vec![(t.clone(), name.clone(), 0)];
+    engine().submit(&file, Operation::StoreIndexes(StoreIndexes { indexes }));
+    let mut shaped = node_at(&file, &[]).unwrap();
+    let header: [&[u8]; 5] = [&t, &[1], &name, &[0], &[0]];
+    shaped.put(&header, OwnedNode::leaf(Vec::new(), vec![0; 4]));
+    drop(file);
+    let (disk, _file) = host("engine-move-beside-header-shaped", &shaped);
+    let read = om_hbam::HbamFile::open(&disk.0).unwrap();
+    let mut store = crate::store::Store::load(&read, fixture::FILE).unwrap();
+    let index: [&[u8]; 4] = [&t, &[1], &name, &[0]];
+    let entries = |store: &crate::store::Store| store.node(&index).unwrap().children.clone();
+    let before = entries(&store);
+    assert_eq!(before.len(), 2, "the header and record 1's entry");
+    let id = serial::encode(1);
+    let mut record = store.node(&[&t, &[5], &id]).unwrap().clone();
+    record.set_child(text_node(&name, "Moved"));
+    record.set_child(serial_leaf(MOD_COUNT, 2));
+    super::transaction::written(&mut store, |tx| {
+        let mut writes = super::records::RecordWrites::default();
+        writes.write(tx, &t, 1, Some(record)).unwrap();
+        writes.finish(tx).unwrap();
+    });
+    let after = entries(&store);
+    assert_eq!(after.len(), 2, "{after:02x?}");
+    assert_eq!(after[0], before[0], "the header stays");
+    assert_ne!(after[1].segment, before[1].segment);
+    assert!(RidList::from_owned(&after[1]).unwrap().iter().eq([1]));
+}
+
 /// docs/server-storage.md 5 (a commit's reads, OpenMaker's own rule): a
 /// read of the file that fails refuses the commit. Before the commit's
 /// first write it is refused as one that cannot be stored: nothing written,

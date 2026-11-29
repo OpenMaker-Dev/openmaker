@@ -211,7 +211,8 @@ impl<'a> Transaction<'a> {
     /// parent that holds an empty value becomes an empty list, as
     /// `OwnedNode::put` puts it. A put the file cannot hold there
     /// (`om_hbam::writer::put_refusals`) is refused, for a log line, and
-    /// changes nothing.
+    /// changes nothing; within a commit's upkeep ([`Self::upkeep`]) it is
+    /// not asked.
     pub fn replace(&mut self, path: Vec<Vec<u8>>, node: OwnedNode) -> Result<(), String> {
         self.put_node(path, node, false)
     }
@@ -232,8 +233,9 @@ impl<'a> Transaction<'a> {
     }
 
     /// [`Self::replace`] of a server script's commit's change to a
-    /// container library, put without the check of what the file can hold
-    /// beneath the library (`om_hbam::writer::put_refusals`): the commit
+    /// container library, outside the upkeep ([`Self::upkeep`]), put
+    /// without the check of what the file can hold beneath the library
+    /// (`om_hbam::writer::put_refusals`): the commit
     /// always changed the library in place, beneath whatever it held (a
     /// header held as a value among them), asking only the library's own
     /// rules first (`library::refusal`), and a node the file cannot hold
@@ -263,7 +265,7 @@ impl<'a> Transaction<'a> {
         let how = Writing {
             upkeep: self.upkeep,
             counted,
-            unchecked: false,
+            unchecked: self.upkeep,
         };
         self.write_node(path, node, how)
     }
@@ -332,6 +334,18 @@ impl<'a> Transaction<'a> {
     /// nothing of. Only a commit's record writes open it. Its guard is the
     /// check, at the end of every checked operation, that every mark saying
     /// an index agrees holds for the tree (`checking::marks_hold`).
+    ///
+    /// Its puts are made as the commit always made them, in place, without
+    /// the check of what the file can hold there
+    /// (`om_hbam::writer::put_refusals`): the commit asks its questions of
+    /// the tree as it stands before it writes a record (the record's, each
+    /// index's, `records::record_refusal`), and none of its own writes after
+    /// them may be refused part way by a shape its writes left a moment
+    /// before (an index node that reads as a value once a move took out its
+    /// last entry beside a length header: #1241's second review), as none
+    /// could be when the commit edited the store's tree in place. A node
+    /// the file cannot hold fails the commit's save, which takes it back,
+    /// as before. A removal is refused only at the root.
     pub(super) fn upkeep<T>(&mut self, work: impl FnOnce(&mut Self) -> T) -> T {
         let outer = std::mem::replace(&mut self.upkeep, true);
         let done = work(self);

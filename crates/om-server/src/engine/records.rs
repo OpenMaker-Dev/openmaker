@@ -11,7 +11,11 @@
 //! is read through the transaction and changed with its writes, the
 //! record list, records and indexes in its upkeep
 //! ([`Transaction::upkeep`]), which keeps the verified-index marks and
-//! says them ([`Transaction::mark_index`]).
+//! says them ([`Transaction::mark_index`]), and makes its puts in place, as
+//! the commit always made them: the commit asks its questions of the tree
+//! before it writes a record ([`record_refusal`]), and nothing it writes
+//! after them is asked again, so that none of its writes is refused part
+//! way by a shape its own writes left.
 //!
 //! A read that fails is returned, for the commit to answer (a read of the
 //! file engine's tree never fails).
@@ -311,7 +315,8 @@ impl RecordWrites {
             ),
             None => tx.remove(path),
         };
-        // Not reached: `record_refusal` checked what the put checks.
+        // Not reached: in the upkeep a write is refused only at the root
+        // (`Store::write_in`), and this path is three keys long.
         if let Err(reason) = written {
             tx.refuse(reason);
         }
@@ -676,7 +681,9 @@ fn reindex_plan(
 /// index the write changes, an index entry it adds the record to or takes
 /// it from), or a record the file cannot hold there
 /// (`om_hbam::writer::put_refusals`, read through the view). `None` when
-/// the write is safe.
+/// the write is safe. These are the questions the commit always asked of
+/// the tree as it stood before it wrote a record; the writes of its upkeep
+/// after them are not asked again ([`Transaction::upkeep`]).
 fn record_refusal(
     view: &dyn View,
     table: &[u8],
@@ -885,7 +892,8 @@ fn move_record(
             Some(entry) => tx.replace(at, entry),
             None => tx.remove(at),
         };
-        // Not reached: `record_refusal` checked every entry written.
+        // Not reached: in the upkeep a write is refused only at the root
+        // (`Store::write_in`), and an entry's path is five keys long.
         if let Err(reason) = written {
             tx.refuse(reason);
         }
@@ -933,6 +941,8 @@ fn update_record_ids(
     if !removed.is_empty() {
         ids = ids.and_not(&removed.into_iter().collect());
     }
+    // Not reached: in the upkeep a write is refused only at the root
+    // (`Store::write_in`).
     if let Err(reason) = tx.replace(path.map(<[u8]>::to_vec).to_vec(), ids.to_node(Vec::new())) {
         tx.refuse(reason);
     }
@@ -1041,6 +1051,8 @@ fn sweep_index(
             true => tx.remove(index),
             false => tx.replace(index, OwnedNode::list(vec![kind], entries)),
         };
+        // Not reached: in the upkeep a write is refused only at the root
+        // (`Store::write_in`).
         if let Err(reason) = written {
             tx.refuse(reason);
         }
@@ -1052,6 +1064,8 @@ fn sweep_index(
                 Some(entry) => tx.replace(at, entry),
                 None => tx.remove(at),
             };
+            // Not reached: in the upkeep a write is refused only at the
+            // root (`Store::write_in`).
             if let Err(reason) = written {
                 tx.refuse(reason);
             }
@@ -1097,6 +1111,8 @@ fn recount_index(
     let mut value = counts.0.to_be_bytes().to_vec();
     value.extend(counts.1.to_be_bytes());
     let path = counts_path.map(<[u8]>::to_vec).to_vec();
+    // Not reached: in the upkeep a write is refused only at the root
+    // (`Store::write_in`).
     if let Err(reason) = tx.put(path, OwnedNode::leaf(Vec::new(), value)) {
         tx.refuse(reason);
     }

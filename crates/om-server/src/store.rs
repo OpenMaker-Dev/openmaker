@@ -767,11 +767,14 @@ pub(crate) struct Writing {
     /// always counted the records it wrote (docs/server-storage.md 5, "The
     /// operations' transaction").
     pub counted: bool,
-    /// A server script's commit's change to a container library, put
-    /// beneath whatever the library holds, as the commit always changed it
-    /// in place: only the library's own rules refuse it beforehand
-    /// (`library::refusal`), and a node the file cannot hold fails the
-    /// commit's save, as before (`engine::records`).
+    /// A put made as a commit always made it, in place, beneath whatever
+    /// the tree holds, not asked what the file can hold there
+    /// ([`put_refusals`]): a commit's upkeep, its questions asked before it
+    /// writes a record (`engine::Transaction::upkeep`), and a server
+    /// script's commit's change to a container library, which only the
+    /// library's own rules refuse beforehand (`library::refusal`). A node
+    /// the file cannot hold fails the commit's save, as before
+    /// (`engine::records`).
     pub unchecked: bool,
 }
 
@@ -2219,7 +2222,8 @@ impl Store {
     /// `path` and everything under it removed. What it replaces, and the
     /// parents a put creates, go into `journal`. A put the file cannot hold
     /// there (`put_refusals`) is refused, for a log line, and changes
-    /// nothing; so is a write at the empty path. A write that would leave
+    /// nothing, unless it is made unchecked ([`Writing::unchecked`]); so is
+    /// a write at the empty path, always. A write that would leave
     /// the tree as it is (the same node put where it is, a missing node
     /// removed) is no change: nothing goes into `journal`, and the tree
     /// does not count as changed for it. Otherwise the tree then has
