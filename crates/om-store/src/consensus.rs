@@ -223,7 +223,8 @@ pub enum Plant {
     /// fails the open.
     Unfenced,
     /// A sign fences the start that found it, but its record is written only
-    /// once the member has answered another member, not before.
+    /// after the start's first answer to another member has gone out, not
+    /// before it.
     RepairAfterAnswer,
     /// A start that finds no sign clears the repair record.
     RepairClearedByRestart,
@@ -1720,6 +1721,10 @@ pub struct Member {
     /// Why it stopped: after any error it takes nothing more, and is
     /// opened again.
     stopped: Option<String>,
+    /// Planted (`Plant::RepairAfterAnswer`): its next step records the
+    /// repair, its first answer having gone out without it.
+    #[cfg(test)]
+    late_record: bool,
 }
 
 impl Member {
@@ -1756,6 +1761,8 @@ impl Member {
                 core,
                 queue: VecDeque::new(),
                 stopped: None,
+                #[cfg(test)]
+                late_record: false,
             },
             opened,
         ))
@@ -1789,6 +1796,10 @@ impl Member {
 
     /// Whether every action is done, so that it takes the next input.
     pub fn idle(&self) -> bool {
+        #[cfg(test)]
+        if self.late_record {
+            return false;
+        }
         self.queue.is_empty()
     }
 
@@ -1798,7 +1809,7 @@ impl Member {
     }
 
     fn ready(&self) -> bool {
-        self.stopped.is_none() && self.queue.is_empty()
+        self.stopped.is_none() && self.idle()
     }
 
     /// A tick of the clock, taken when idle and not stopped.
@@ -1876,6 +1887,16 @@ impl Member {
         if let Some(why) = &self.stopped {
             return Err(WriteError::Stopped(why.clone()));
         }
+        // Planted: the repair recorded only after the start's first answer
+        // went out, as the member's next step.
+        #[cfg(test)]
+        if self.late_record {
+            self.late_record = false;
+            return match self.store.record_late_repair() {
+                Ok(()) => Ok(Some(Performed::default())),
+                Err(e) => Err(self.stop(e)),
+            };
+        }
         let Some(action) = self.queue.pop_front() else {
             return Ok(None);
         };
@@ -1932,10 +1953,11 @@ impl Member {
                 done.published = Some(published);
             }
             Action::Send(m) => {
-                // Planted: the repair recorded only once the member has
-                // answered another member.
+                // Planted: the repair recorded only once this answer is out.
                 #[cfg(test)]
-                self.store.record_late_repair()?;
+                {
+                    self.late_record = self.store.repair_unrecorded();
+                }
                 done.sent = Some(m);
             }
             Action::SendAppend {

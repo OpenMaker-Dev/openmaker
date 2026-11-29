@@ -173,8 +173,12 @@ enum Check {
     /// The cluster did not settle once the faults stopped.
     Settle,
     /// A fenced member (section 7.5) sent a vote grant, a pre-vote grant or
-    /// an acknowledgement.
+    /// an acknowledgement, answered an append of its own term otherwise
+    /// than with `Fenced`, or took an entry.
     FenceAnswer,
+    /// A member released its first message after a start that found a sign
+    /// or came up fenced before both copies of its `state` held the repair.
+    FenceRecorded,
     /// A fenced member stood for election, led or served.
     FenceStand,
     /// A member that was fenced at an earlier start came up unfenced: its
@@ -404,6 +408,13 @@ struct Node {
     fenced_at: Option<u64>,
     /// A place of its disk that fails every read, for its next start.
     bad: Option<(String, u64)>,
+    /// This start found a sign or came up fenced, and the member has not
+    /// yet released a message since: its first must find the repair in
+    /// both copies of `state`.
+    first_fenced_message: bool,
+    /// The last entry of its log when it opened: a fenced member takes no
+    /// entry.
+    last_at_open: u64,
     /// The last message it sent was an acknowledgement: a fault at its next
     /// start is drawn more often, where a lost write matters.
     acked: bool,
@@ -720,6 +731,8 @@ impl World {
                 unruled: BTreeSet::new(),
                 fenced_at: None,
                 bad: None,
+                first_fenced_message: false,
+                last_at_open: 0,
                 acked: false,
             });
         }
@@ -1066,6 +1079,7 @@ impl World {
                             .map(|e| e.kind == empty)
                             .reduce(|a, b| a || b);
                     }
+                    self.check_first_fenced_message(i)?;
                     self.check_answer(i, &m)?;
                     let carries =
                         matches!(&m.body, Body::Append { entries, .. } if !entries.is_empty());
@@ -1460,6 +1474,14 @@ impl World {
             Body::AppendReply {
                 matched: Some(_), ..
             } => "acknowledged an entry",
+            // An append of its own term is answered with `Fenced`: an
+            // ordinary refusal is only for an append of an earlier term.
+            Body::AppendReply { echo, .. } if echo.term == m.term => {
+                "refused an append of its own term instead of answering `Fenced`"
+            }
+            Body::AppendTooLarge { .. } => {
+                "refused an entry for its size instead of answering `Fenced`"
+            }
             Body::PreVote { .. } | Body::Vote { .. } => {
                 return Err(self.fail(
                     Check::FenceStand,
@@ -1472,6 +1494,37 @@ impl World {
             _ => return Ok(()),
         };
         Err(self.fail(Check::FenceAnswer, format!("member {i}, fenced, {what}")))
+    }
+
+    /// The first message member `i` releases after a start that found a
+    /// sign, or came up fenced, finds its repair in both copies of `state`
+    /// on its disk (section 7.5: recorded before the server answers anyone).
+    fn check_first_fenced_message(&mut self, i: usize) -> Outcome {
+        if !self.judge_fence || !self.nodes[i].first_fenced_message {
+            return Ok(());
+        }
+        self.nodes[i].first_fenced_message = false;
+        let image = self.nodes[i].sim.image();
+        let state = image
+            .iter()
+            .find(|(p, _)| p == crate::state::FILE)
+            .and_then(|(_, b)| b.as_ref())
+            .map(|b| crate::state::copies_in(b))
+            .unwrap_or([None, None]);
+        let held = state
+            .iter()
+            .filter(|c| c.is_some_and(|(_, v)| v.repair.is_some()))
+            .count();
+        if held < 2 {
+            return Err(self.fail(
+                Check::FenceRecorded,
+                format!(
+                    "member {i} released its first message after a start that found a sign \
+                     with its repair in {held} of the two copies of its state"
+                ),
+            ));
+        }
+        Ok(())
     }
 
     /// Member `i`'s store returned an error in a call made when its disk
@@ -1948,10 +2001,13 @@ impl World {
                     }
                 }
                 let now = self.now;
+                let last = member.core().last().index;
                 let node = &mut self.nodes[i];
                 if fenced || lost_batch || unreadable {
                     node.fenced_at.get_or_insert(now);
                 }
+                node.first_fenced_message = fenced || lost_batch || unreadable;
+                node.last_at_open = last;
                 node.member = Some(member);
                 node.seen_committed = 0;
                 node.seen_published = 0;
@@ -2725,6 +2781,18 @@ impl World {
         let member = self.nodes[i].member.as_ref().unwrap();
         let core = &member.core;
         let (role, term, id) = (core.role(), core.term(), core.me());
+        // A fenced member takes no entry from a leader (section 7.5).
+        let last = core.last().index;
+        if self.judge_fence && self.fenced(i) && last != self.nodes[i].last_at_open {
+            return Err(self.fail(
+                Check::FenceAnswer,
+                format!(
+                    "member {i}, fenced, took entries: its log ends at {last}, at {} when it \
+                     opened",
+                    self.nodes[i].last_at_open
+                ),
+            ));
+        }
         // A fenced member stands for nothing, leads nothing and serves
         // nothing (section 7.5).
         if self.judge_fence && self.fenced(i) && (role != Role::Follower || core.serving()) {
@@ -3719,26 +3787,18 @@ fn expected(plant: Plant) -> (&'static [Check], &'static [&'static str]) {
         // fenced member that takes entries past an unreadable end has them
         // refused by its log.
         Plant::FenceGrantsVote | Plant::FenceGrantsPreVote => (&[Check::FenceAnswer], &[]),
-        // Or, now and then, what follows from a fenced member that acts as a
-        // follower: it never answers `Fenced`, so the leader never reports
-        // it, and it writes over a place of its log that fails reads, which
-        // the simulator keeps only where a fenced member writes nothing.
-        Plant::FenceAcknowledges => (
-            &[
-                Check::FenceAnswer,
-                Check::Refused,
-                Check::LogMatching,
-                Check::Settle,
-            ],
-            &["the log refuses appends: it ends at a place the device failed to read"],
-        ),
+        // A fenced member that takes entries, refuses or acknowledges as a
+        // follower does: seen as it takes them, or as it answers.
+        Plant::FenceAcknowledges => (&[Check::FenceAnswer], &[]),
         Plant::FenceStands | Plant::FenceServes => (&[Check::FenceStand], &[]),
+        // A first answer out before the record.
+        Plant::RepairAfterAnswer => (&[Check::FenceRecorded], &[]),
         // A repair that does not outlast the start that found it.
-        Plant::RepairAfterAnswer | Plant::RepairClearedByRestart => (&[Check::FenceKept], &[]),
-        // Or, before a later start, a member fenced with no record held to
-        // what its disk says, a member free of a repair: to catch up, and
-        // to count as a voter for the election's bound.
-        Plant::UnreadableUnrecorded => (&[Check::FenceKept, Check::Progress, Check::Election], &[]),
+        Plant::RepairClearedByRestart => (&[Check::FenceKept], &[]),
+        // A fence never recorded: seen at the member's first answer, or,
+        // when it starts again before answering anyone and the place then
+        // reads, at that start.
+        Plant::UnreadableUnrecorded => (&[Check::FenceRecorded, Check::FenceKept], &[]),
         Plant::MarkUnsettled => (&[Check::FenceFound], &[]),
         // A leader kept in office by fenced members, which cannot elect
         // another: the simulator's splits put every member on one side or

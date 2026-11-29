@@ -93,7 +93,7 @@ pub(crate) enum Fencing {
     /// goes on; an unreadable end fails the open (before part 2).
     Unfenced,
     /// A sign is in force for the start that found it, and recorded only
-    /// once the member has answered another member.
+    /// after its first answer to another member has gone out.
     AfterAnswer,
     /// A start that finds no sign clears the record of an earlier one.
     ClearedByRestart,
@@ -171,6 +171,13 @@ impl Store {
     /// this member will find in force, whatever it finds besides.
     pub fn repair_record(&self) -> Option<Repair> {
         self.log.state().values().repair
+    }
+
+    /// Whether the repair in force is not recorded yet: a planted defect
+    /// ([`Fencing::AfterAnswer`]).
+    #[cfg(test)]
+    pub(crate) fn repair_unrecorded(&self) -> bool {
+        self.fence_unrecorded
     }
 
     /// Records the repair in force, if it is not recorded yet: a planted
