@@ -260,6 +260,15 @@ impl Check {
                  them as they were"
             );
         }
+        if store.derived().counts() != self.start.counts() {
+            assert!(
+                journal
+                    .kept_schema()
+                    .is_some_and(|kept| kept.counts() == self.start.counts()),
+                "an operation changed the indexes' kept counts, and its journal does not keep \
+                 them as they were"
+            );
+        }
         marks_hold(store, "by its end");
         bases_have_tables(store, "by its end");
         if self.tree {
@@ -303,6 +312,21 @@ impl Settled {
                 id.0, id.1, id.2
             );
         }
+        // The counts likewise.
+        let mut expected = self.start.counts().clone();
+        expected
+            .retain(|(table, field, _), _| !dropped.iter().any(|(t, f)| t == table && f == field));
+        if let Some(id) = expected
+            .keys()
+            .chain(store.derived().counts().keys())
+            .find(|id| expected.get(*id) != store.derived().counts().get(*id))
+        {
+            panic!(
+                "a roll-back left the kept counts of table {:02x?} field {:02x?} index {} other \
+                 than the operation found them",
+                id.0, id.1, id.2
+            );
+        }
         marks_hold(store, "after a roll-back");
         bases_have_tables(store, "after a roll-back");
     }
@@ -313,6 +337,23 @@ impl Settled {
     pub(crate) fn after_stored(&self, store: &Store) {
         marks_hold(store, "after its save");
         bases_have_tables(store, "after its save");
+    }
+}
+
+/// Every index's counts `store` keeps are what its tree holds: the records
+/// of the index's entries together and its entries, counted again
+/// (`records::walked_counts`), as a commit writes them into the counts leaf.
+fn counts_hold(store: &Store, when: &str) {
+    let view = store.tree_view();
+    for ((table, field, kind), counts) in store.derived().counts() {
+        let path: [&[u8]; 4] = [table, &[0x01], field, &[*kind]];
+        let counted = super::records::walked_counts(&view, &path)
+            .expect("the file engine's tree never fails a read");
+        assert_eq!(
+            counted, *counts,
+            "the kept counts of index {kind} of table {table:02x?} field {field:02x?} are not \
+             what it holds {when}"
+        );
     }
 }
 
@@ -338,8 +379,10 @@ fn first_different_basis(a: &Bases, b: &Bases) -> Option<Vec<u8>> {
 }
 
 /// Every verified-index mark of `store` that an index agrees with its
-/// records holds for its tree: a mark may be missing, never wrong.
+/// records holds for its tree, and so does every index's kept counts
+/// ([`counts_hold`]): a mark or a count may be missing, never wrong.
 fn marks_hold(store: &Store, when: &str) {
+    counts_hold(store, when);
     for (id, agrees) in store.derived().marks() {
         if *agrees {
             assert!(

@@ -315,6 +315,16 @@ impl<'a> Transaction<'a> {
         self.store.keep_mark(&mut self.journal, id, agrees);
     }
 
+    /// Keep `counts` as index `id`'s counts (its entries' records together
+    /// and its entries): a write of the version's derived state, as
+    /// [`Self::mark_index`] keeps a mark, which the journal keeps to take
+    /// back (`Store::keep_counts`). Only a commit's upkeep keeps counts, of
+    /// an index it counted whole or whose entries it changed itself from
+    /// counts it knew (`engine::records`).
+    pub(super) fn keep_counts(&mut self, id: IndexId, counts: (u64, u64)) {
+        self.store.keep_counts(&mut self.journal, id, counts);
+    }
+
     /// A write of a table's own node `[T]`, its delete or its subtree
     /// replaced whole, takes the table's stored values with it, and what
     /// they were computed with: the table is as one an upload makes,

@@ -116,6 +116,9 @@ pub struct Derived {
     /// The verified-index marks ([`Marks`]) of the version this state
     /// belongs to.
     marks: Arc<Marks>,
+    /// The entries and keys the version's indexes hold, where they are
+    /// kept ([`Counts`]).
+    counts: Arc<Counts>,
 }
 
 /// Whether each index a write checked holds the keys the current rules
@@ -127,6 +130,17 @@ pub struct Derived {
 /// version with the rest of the state, and forgotten by the writes that
 /// can make it wrong.
 pub(crate) type Marks = BTreeMap<IndexId, bool>;
+
+/// How many records an index's entries hold together and how many entries
+/// it has, by index, as its counts leaf `[T, 01, F, 10 | 11]` says them
+/// once a commit writes it (write-path.md 5.5): a cache of the version's
+/// tree, as the marks are ([`Marks`]), so that a commit adds what it
+/// changed to an index's counts rather than counting the whole index again
+/// (`engine::records`). A count is never wrong for the version it is kept
+/// with; any may be missing, and is then counted again. It is carried to
+/// the next version with the rest of the state, and forgotten by the same
+/// writes as the marks.
+pub(crate) type Counts = BTreeMap<IndexId, (u64, u64)>;
 
 impl Derived {
     /// The state of the file named `name` at `view`'s version, its schema
@@ -176,6 +190,7 @@ impl Derived {
             desktop: false,
             page_zero: Arc::from(&[][..]),
             marks: Arc::default(),
+            counts: Arc::default(),
         };
         derived.calc = CalcCatalogs::read(view, &derived)?;
         Ok(derived)
@@ -205,6 +220,19 @@ impl Derived {
     pub(crate) fn with_marks(&self, marks: Marks) -> Self {
         Derived {
             marks: Arc::new(marks),
+            ..self.clone()
+        }
+    }
+
+    /// The counts of the indexes kept with this state ([`Counts`]).
+    pub(crate) fn counts(&self) -> &Counts {
+        &self.counts
+    }
+
+    /// This state with the counts `counts`.
+    pub(crate) fn with_counts(&self, counts: Counts) -> Self {
+        Derived {
+            counts: Arc::new(counts),
             ..self.clone()
         }
     }

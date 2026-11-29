@@ -38,7 +38,7 @@ use om_hbam::{serial, Catalog, DataType, HbamFile, KeyTree, OwnedNode, RidList};
 use om_query::keys::TextKeys;
 
 use crate::anchored::{FileAt, FileId, Folder};
-use crate::derived::{self, cell_text, counts_key, Derived, Marks};
+use crate::derived::{self, cell_text, counts_key, Counts, Derived, Marks};
 use crate::engine::{OnDisk, Source, TreeView, Version, Waiting};
 use crate::filelock::FileLock;
 use crate::library::{self, BinaryData, Stored, LIBRARY};
@@ -2324,8 +2324,10 @@ impl Store {
             // generation forgets all for that) and the rest of a table.
             _ => return,
         };
-        // Only a table has marks.
-        if self.derived.marks().is_empty() || !be_uint(table).is_some_and(|t| t >= 0x8000) {
+        // Only a table has marks and counts.
+        if (self.derived.marks().is_empty() && self.derived.counts().is_empty())
+            || !be_uint(table).is_some_and(|t| t >= 0x8000)
+        {
             return;
         }
         let affected = |(t, f, kind): &IndexId| {
@@ -2336,12 +2338,18 @@ impl Store {
                     Scope::Index(field, index) => f.as_slice() == field && *kind == index,
                 }
         };
-        if !self.derived.marks().keys().any(affected) {
+        let counted = self.derived.counts().keys().any(affected);
+        if !self.derived.marks().keys().any(affected) && !counted {
             return;
         }
         let mut marks = self.derived.marks().clone();
         marks.retain(|id, _| !affected(id));
-        self.keep_marks(journal, marks);
+        let mut counts = self.derived.counts().clone();
+        counts.retain(|id, _| !affected(id));
+        if let Some(journal) = journal {
+            journal.schema_from(&self.derived);
+        }
+        self.derived = Arc::new(self.derived.with_marks(marks).with_counts(counts));
     }
 
     /// Keep the verified-index mark of index `id`, that it agrees with its
@@ -2357,12 +2365,34 @@ impl Store {
         self.keep_marks(Some(journal), marks);
     }
 
-    /// Forget every verified-index mark: a change of what the derived state
-    /// reads, op73's field work.
-    fn forget_marks(&mut self, journal: Option<&mut Journal>) {
-        if !self.derived.marks().is_empty() {
-            self.keep_marks(journal, Marks::new());
+    /// Keep the counts of index `id` (its entries' records together and its
+    /// entries, [`Counts`]) in the derived state of the version, the state
+    /// from before the change's first change of it kept in `journal`
+    /// (`engine::Transaction::keep_counts`).
+    pub(crate) fn keep_counts(&mut self, journal: &mut Journal, id: IndexId, counts: (u64, u64)) {
+        if self.derived.counts().get(&id) == Some(&counts) {
+            return;
         }
+        let mut kept = self.derived.counts().clone();
+        kept.insert(id, counts);
+        journal.schema_from(&self.derived);
+        self.derived = Arc::new(self.derived.with_counts(kept));
+    }
+
+    /// Forget every verified-index mark and every index's counts: a change
+    /// of what the derived state reads, op73's field work.
+    fn forget_marks(&mut self, journal: Option<&mut Journal>) {
+        if self.derived.marks().is_empty() && self.derived.counts().is_empty() {
+            return;
+        }
+        if let Some(journal) = journal {
+            journal.schema_from(&self.derived);
+        }
+        self.derived = Arc::new(
+            self.derived
+                .with_marks(Marks::new())
+                .with_counts(Counts::new()),
+        );
     }
 
     /// Keep `marks` as the verified-index marks of the version, in its

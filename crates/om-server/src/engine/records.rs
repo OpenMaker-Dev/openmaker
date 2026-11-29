@@ -60,7 +60,21 @@ pub(crate) struct RecordWrites {
     /// Container names of deleted script records, by table. Their releases
     /// are checked once all the commit's record changes are in the tree.
     deleted_container_refs: BTreeMap<Vec<u8>, BTreeMap<Vec<u8>, i32>>,
+    /// Per index the commit changed or counted, its counts as they stand
+    /// now (its entries' records together, its entries), where they are
+    /// known ([`Counted`]).
+    counts: BTreeMap<IndexId, Counted>,
 }
+
+/// What a commit knows of an index's counts as its writes go: the counts
+/// the version keeps (`Derived::counts`), or those of a pass over the whole
+/// index (the check of an index without a mark, [`checked_index`]; a sweep,
+/// [`sweep_index`]), each changed by the commit's own moves of a record
+/// ([`move_record`]), which touch only entries the commit checked plain
+/// ([`record_refusal`]), so that each move's change of the counts is exact;
+/// or nothing, and the index is counted whole, in one walk, when the
+/// commit writes its counts ([`recount_index`]).
+type Counted = Option<(u64, u64)>;
 
 /// The entries of the index at `path` under `keys` (`None` where it has
 /// none), each read by its key (`om_query::upkeep::entries_at`).
@@ -237,10 +251,14 @@ impl RecordWrites {
         }
         let mut sweeps = Vec::new();
         for (field, index, before, after) in plan {
-            if old.is_some() && !index_agrees(tx, table, &field, index)? {
+            let counted: IndexId = (table.to_vec(), field.clone(), index);
+            if old.is_some() && !self.index_agrees(tx, &counted)? {
                 sweeps.push((field.clone(), index, after.clone()));
             }
-            if move_record(tx, table, &field, index, id, &before, &after)? {
+            if before != after {
+                let counts = self.counted(tx, &counted);
+                let counts = move_record(tx, table, &field, index, id, &before, &after, counts)?;
+                self.counts.insert(counted, counts);
                 self.recount
                     .insert((table.to_vec(), field, index, counts_key(index)));
             }
@@ -283,6 +301,57 @@ impl RecordWrites {
         Ok(Ok(()))
     }
 
+    /// What the commit knows of index `id`'s counts ([`Counted`]): from its
+    /// own writes, or, the first time it touches the index, the counts the
+    /// version keeps.
+    fn counted(&mut self, tx: &mut Transaction<'_>, id: &IndexId) -> Counted {
+        if let Some(counts) = self.counts.get(id) {
+            return *counts;
+        }
+        let kept = tx.derived().counts().get(id).copied();
+        self.counts.insert(id.clone(), kept);
+        kept
+    }
+
+    /// Whether index `id` holds the keys the current rules give every
+    /// stored record of its table (#448): the version's verified-index
+    /// mark, or, without one, the index checked against one built from the
+    /// records ([`checked_index`]) and the answer kept as its mark. An index
+    /// another rule wrote (an earlier OpenMaker build's, or FileMaker's
+    /// where OpenMaker's rules differ or do not key a value) disagrees; so
+    /// does one with an entry that is not a plain record list
+    /// ([`plain_entry`]). A disagreeing index is never rebuilt, so the
+    /// memberships of records no write touches stay as FileMaker wrote
+    /// them; instead a record changed in it leaves its other entries
+    /// ([`sweep_index`]). A check that passes over the whole index counts
+    /// it on the way, and the commit knows its counts from then on.
+    fn index_agrees(&mut self, tx: &mut Transaction<'_>, id: &IndexId) -> Read<bool> {
+        let derived = tx.derived();
+        if let Some(agrees) = derived.marks().get(id) {
+            return Ok(*agrees);
+        }
+        let (table, field, kind) = (id.0.as_slice(), id.1.as_slice(), id.2);
+        let started = Instant::now();
+        let (agrees, counts) = checked_index(tx, &derived, table, field, kind)?;
+        debug!(
+            "{}: index {kind} of table {table:02x?} field {field:02x?} checked against its \
+             records in {:?}: {}",
+            derived.name(),
+            started.elapsed(),
+            if agrees { "agrees" } else { "disagrees" }
+        );
+        tx.mark_index(id.clone(), agrees);
+        if let Some(counts) = counts {
+            let known = self.counted(tx, id);
+            debug_assert!(
+                known.is_none_or(|known| known == counts),
+                "index {id:02x?} counted {counts:?} where the commit knew {known:?}"
+            );
+            self.counts.insert(id.clone(), Some(counts));
+        }
+        Ok(agrees)
+    }
+
     /// The bookkeeping a commit does once, at its end, after every record:
     /// each table's record list with the ids it added and removed
     /// ([`update_record_ids`]), the sweeps of the indexes that disagree
@@ -294,10 +363,25 @@ impl RecordWrites {
                 update_record_ids(tx, &table, added, removed)?;
             }
             for ((table, field, kind), records) in std::mem::take(&mut self.sweep) {
-                sweep_index(tx, &mut self.recount, (&table, &field, kind), &records)?;
+                let (changed, counts) = sweep_index(tx, (&table, &field, kind), &records)?;
+                self.counts
+                    .insert((table.clone(), field.clone(), kind), Some(counts));
+                if changed {
+                    self.recount.insert((table, field, kind, counts_key(kind)));
+                }
             }
-            for (table, field, index, counts) in std::mem::take(&mut self.recount) {
-                recount_index(tx, &table, &field, index, counts)?;
+            for (table, field, index, counts_key) in std::mem::take(&mut self.recount) {
+                let id: IndexId = (table, field, index);
+                let counts = self.counts.get(&id).copied().flatten();
+                let counts = recount_index(tx, &id, counts_key, counts)?;
+                self.counts.insert(id, Some(counts));
+            }
+            // Every index whose counts the commit knows now keeps them, for
+            // the next commit to add to.
+            for (id, counts) in std::mem::take(&mut self.counts) {
+                if let Some(counts) = counts {
+                    tx.keep_counts(id, counts);
+                }
             }
             Ok(())
         })
@@ -636,44 +720,11 @@ fn record_refusal(
     Ok(None)
 }
 
-/// Whether index `kind` of `field` holds the keys the current rules give
-/// every stored record of `table` (#448): the version's verified-index
-/// mark, or, without one, the index checked against one built from the
-/// records ([`check_index`]) and the answer kept as its mark. An index
-/// another rule wrote (an earlier OpenMaker build's, or FileMaker's where
-/// OpenMaker's rules differ or do not key a value) disagrees; so does one
-/// with an entry that is not a plain record list ([`plain_entry`]). A
-/// disagreeing index is never rebuilt, so the memberships of records no
-/// write touches stay as FileMaker wrote them; instead a record changed in
-/// it leaves its other entries ([`sweep_index`]).
-fn index_agrees(tx: &mut Transaction<'_>, table: &[u8], field: &[u8], kind: u8) -> Read<bool> {
-    let id: IndexId = (table.to_vec(), field.to_vec(), kind);
-    let derived = tx.derived();
-    if let Some(agrees) = derived.marks().get(&id) {
-        return Ok(*agrees);
-    }
-    let started = Instant::now();
-    let agrees = check_index(tx, &derived, table, field, kind)?;
-    debug!(
-        "{}: index {kind} of table {table:02x?} field {field:02x?} checked against its \
-         records in {:?}: {}",
-        derived.name(),
-        started.elapsed(),
-        if agrees { "agrees" } else { "disagrees" }
-    );
-    tx.mark_index(id, agrees);
-    Ok(agrees)
-}
-
 /// Whether index `kind` of `field` of `table` holds exactly the keys the
 /// current rules give every stored record of the table, read through
-/// `view`: an index built from the records (`derived::index_entries`),
-/// compared with the stored one in one walk that stops at the first
-/// difference, the index node holding no value of its own. A text field in
-/// a language whose keys this server does not build counts as agreeing:
-/// no write changes its text ([`reindex_plan`] refuses that). What a
-/// verified-index mark that an index agrees must say
-/// (`engine::checking`).
+/// `view` ([`checked_index`]): what a verified-index mark that an index
+/// agrees must say (`engine::checking`, debug builds).
+#[cfg(debug_assertions)]
 pub(crate) fn check_index(
     view: &dyn View,
     derived: &Derived,
@@ -681,47 +732,74 @@ pub(crate) fn check_index(
     field: &[u8],
     kind: u8,
 ) -> Read<bool> {
+    Ok(checked_index(view, derived, table, field, kind)?.0)
+}
+
+/// Whether index `kind` of `field` of `table` holds exactly the keys the
+/// current rules give every stored record of the table: an index built
+/// from the records (`derived::index_entries`), compared with the stored
+/// one in one walk that stops at the first difference, the index node
+/// holding no value of its own. A text field in a language whose keys this
+/// server does not build counts as agreeing: no write changes its text
+/// ([`reindex_plan`] refuses that). With the answer, the index's counts
+/// when the walk passed over all of it (it agrees, or it is not there).
+fn checked_index(
+    view: &dyn View,
+    derived: &Derived,
+    table: &[u8],
+    field: &[u8],
+    kind: u8,
+) -> Read<(bool, Counted)> {
     let Some(data_type) = be_uint(table)
         .and_then(|t| derived.catalog().table(t))
         .and_then(|t| be_uint(field).and_then(|f| t.field(f)))
         .map(|f| f.data_type)
     else {
-        return Ok(true);
+        return Ok((true, None));
     };
     let form = match derived.text_keys(table, field) {
         Some(form) => form,
         None if data_type != DataType::Text => ENGLISH,
-        None => return Ok(true),
+        None => return Ok((true, None)),
     };
     let Some(built) =
         derived::index_entries(view, derived, table, field, data_type, kind, form, true)?
     else {
-        return Ok(false);
+        return Ok((false, None));
     };
     let path: [&[u8]; 4] = [table, &[keys::INDEXES], field, &[kind]];
     let Some(head) = view.node(&path)? else {
-        return Ok(built.is_empty());
+        return Ok((built.is_empty(), Some((0, 0))));
     };
     if head.value.is_some() {
-        return Ok(false);
+        return Ok((false, None));
     }
     let mut wanted = built.iter();
+    let (mut entries, mut distinct) = (0u64, 0u64);
     for entry in walked_entries(view, &path) {
         let entry = entry?;
         let Some((key, ids)) = wanted.next() else {
-            return Ok(false);
+            return Ok((false, None));
         };
         if entry.segment != *key || plain_entry(&entry).as_ref() != Some(ids) {
-            return Ok(false);
+            return Ok((false, None));
         }
+        entries += ids.len() as u64;
+        distinct += 1;
     }
-    Ok(wanted.next().is_none())
+    match wanted.next() {
+        None => Ok((true, Some((entries, distinct)))),
+        Some(_) => Ok((false, None)),
+    }
 }
 
 /// Remove `id` from the index keys only in `before` and add it to those
-/// only in `after`, each entry read and written by its key; an index left
-/// without entries goes, whatever it was. Returns whether the index changed
-/// (its counts are then due, [`recount_index`]).
+/// only in `after` (they differ), each entry read and written by its key;
+/// an index left without entries goes, whatever it was. `counts`, the
+/// index's counts where known, changed by the move: each entry the move
+/// touches is one [`record_refusal`] checked plain, so its records before
+/// and after are exact. Returns them.
+#[allow(clippy::too_many_arguments)]
 fn move_record(
     tx: &mut Transaction<'_>,
     table: &[u8],
@@ -730,10 +808,8 @@ fn move_record(
     id: u64,
     before: &BTreeSet<Vec<u8>>,
     after: &BTreeSet<Vec<u8>>,
-) -> Read<bool> {
-    if before == after {
-        return Ok(false);
-    }
+    mut counts: Counted,
+) -> Read<Counted> {
     let path: [&[u8]; 4] = [table, &[keys::INDEXES], field, &[index]];
     let leaving: Vec<Vec<u8>> = before.difference(after).cloned().collect();
     let joining: Vec<Vec<u8>> = after.difference(before).cloned().collect();
@@ -743,14 +819,19 @@ fn move_record(
         at.push(key.to_vec());
         at
     };
+    // What the move changes of the counts: records, and entries.
+    let (mut records_moved, mut entries_moved) = (0i64, 0i64);
     let mut writes = Vec::new();
     for key in &leaving {
         let Some(Some(entry)) = entries.get(key) else {
             continue;
         };
-        let records = RidList::from_owned(entry)
-            .unwrap_or_default()
-            .and_not(&[id].into_iter().collect());
+        let held = RidList::from_owned(entry).unwrap_or_default();
+        let records = held.and_not(&[id].into_iter().collect());
+        records_moved += records.len() as i64 - held.len() as i64;
+        if records.is_empty() {
+            entries_moved -= 1;
+        }
         writes.push((
             at(key),
             (!records.is_empty()).then(|| OwnedNode {
@@ -764,14 +845,19 @@ fn move_record(
         // there a list from now on, an empty value of its own dropped.
         let mut entry = match entries.get(key) {
             Some(Some(entry)) => entry.clone(),
-            _ => OwnedNode::list(key.clone(), Vec::new()),
+            _ => {
+                entries_moved += 1;
+                OwnedNode::list(key.clone(), Vec::new())
+            }
         };
         if !entry.push && entry.value.as_deref().is_some_and(<[u8]>::is_empty) {
             entry.value = None;
         }
         entry.push = true;
         let mut records = RidList::from_owned(&entry).unwrap_or_default();
+        let held = records.len();
         records.insert(id);
+        records_moved += records.len() as i64 - held as i64;
         entry.children = records.entries();
         writes.push((at(key), Some(entry)));
     }
@@ -788,7 +874,17 @@ fn move_record(
     if !has_children(tx, &path)? {
         let _ = tx.remove(path.iter().map(|s| s.to_vec()).collect());
     }
-    Ok(true)
+    if let Some((records, entries)) = &mut counts {
+        match (
+            records.checked_add_signed(records_moved),
+            entries.checked_add_signed(entries_moved),
+        ) {
+            (Some(r), Some(e)) => (*records, *entries) = (r, e),
+            // Not reached for counts that were right: count it again.
+            _ => counts = None,
+        }
+    }
+    Ok(counts)
 }
 
 /// Write `table`'s record list `[T, 0d]` with the ids the commit `added`
@@ -833,16 +929,16 @@ fn update_record_ids(
 /// it is missing from, as its move added none when the computed keys
 /// did not change (`a_b` to `a b` in Unicode raw). Other records'
 /// memberships are not touched. The entries are read in one walk of the
-/// index, and each changed one written by its key. The index's counts go
-/// into `recount`. Entries outside the computed keys that are not plain
-/// ([`plain_entry`]) stay as stored. [`record_refusal`] checked every
-/// computed key before any move.
+/// index, and each changed one written by its key. Entries outside the
+/// computed keys that are not plain ([`plain_entry`]) stay as stored.
+/// [`record_refusal`] checked every computed key before any move. Returns
+/// whether it changed the index (its counts are then due), and its counts
+/// after the sweep: those the walk counted, changed by what it wrote.
 fn sweep_index(
     tx: &mut Transaction<'_>,
-    recount: &mut BTreeSet<Recount>,
     (table, field, kind): (&[u8], &[u8], u8),
     records: &BTreeMap<u64, BTreeSet<Vec<u8>>>,
-) -> Read<()> {
+) -> Read<(bool, (u64, u64))> {
     let path: [&[u8]; 4] = [table, &[keys::INDEXES], field, &[kind]];
     let swept: RidList = records.keys().copied().collect();
     // Per key, the records its entry must hold.
@@ -852,10 +948,16 @@ fn sweep_index(
             wanted.entry(key).or_default().insert(*id);
         }
     }
-    // The entries to write (`None`: removed), by key.
-    let mut changed: BTreeMap<Vec<u8>, Option<OwnedNode>> = BTreeMap::new();
+    // The counts as the walk finds them, every entry's records as
+    // `RidList::from_owned` reads them.
+    let (mut held, mut distinct) = (0u64, 0u64);
+    // The entries to write (`None`: removed), by key, with the records each
+    // held before.
+    let mut changed: BTreeMap<Vec<u8>, (Option<OwnedNode>, usize)> = BTreeMap::new();
     for entry in walked_entries(tx, &path) {
         let entry = entry?;
+        held += RidList::from_owned(&entry).map_or(0, |ids| ids.len()) as u64;
+        distinct += 1;
         let want = wanted.remove(entry.segment.as_slice());
         let Some(list) = plain_entry(&entry) else {
             continue;
@@ -869,15 +971,29 @@ fn sweep_index(
         }
         let kept = list.and_not(&leaving).or(&joining);
         let replacement = (!kept.is_empty()).then(|| kept.to_node(entry.segment.clone()));
-        changed.insert(entry.segment, replacement);
+        changed.insert(entry.segment, (replacement, list.len()));
     }
     // Only missing keys remain in `wanted`.
     for (key, ids) in wanted {
-        changed.insert(key.to_vec(), Some(ids.to_node(key.to_vec())));
+        changed.insert(key.to_vec(), (Some(ids.to_node(key.to_vec())), 0));
     }
     if changed.is_empty() {
-        return Ok(());
+        return Ok((false, (held, distinct)));
     }
+    for (replacement, before) in changed.values() {
+        held -= *before as u64;
+        if *before > 0 {
+            distinct -= 1;
+        }
+        if let Some(entry) = replacement {
+            held += RidList::from_owned(entry).map_or(0, |ids| ids.len()) as u64;
+            distinct += 1;
+        }
+    }
+    let changed: BTreeMap<Vec<u8>, Option<OwnedNode>> = changed
+        .into_iter()
+        .map(|(key, (replacement, _))| (key, replacement))
+        .collect();
     let index: Vec<Vec<u8>> = path.iter().map(|s| s.to_vec()).collect();
     if tx.node(&path)?.is_some_and(|head| head.value.is_some()) {
         // A list holding an empty value of its own (#754): the sweep writes
@@ -919,23 +1035,28 @@ fn sweep_index(
             let _ = tx.remove(index);
         }
     }
-    recount.insert((table.to_vec(), field.to_vec(), kind, counts_key(kind)));
-    Ok(())
+    Ok((true, (held, distinct)))
 }
 
-/// Count an index's entries and distinct keys into its counts leaf
-/// (write-path.md 5.5; FileMaker Server's own counts drift, so these
-/// are recomputed, once per commit), the index read in one walk. A
-/// counts node of another shape than the 16-byte leaf this writes is
-/// FileMaker's or unknown: it is left as it is, not replaced.
+/// Write index `id`'s counts leaf `[T, 01, F, counts_key]` (write-path.md
+/// 5.5: FileMaker Server's own counts drift, so each commit that changes an
+/// index writes them anew): its entries' records together and its
+/// entries, as `counts` knows them, or counted in one walk of the index
+/// where it does not ([`walked_counts`]). A counts node of another shape
+/// than the 16-byte leaf this writes is FileMaker's or unknown: it is left
+/// as it is, not replaced. Returns the counts.
 fn recount_index(
     tx: &mut Transaction<'_>,
-    table: &[u8],
-    field: &[u8],
-    index: u8,
-    counts: u8,
-) -> Read<()> {
-    let counts_path: [&[u8]; 4] = [table, &[keys::INDEXES], field, &[counts]];
+    id: &IndexId,
+    counts_key: u8,
+    counts: Counted,
+) -> Read<(u64, u64)> {
+    let (table, field, index) = (id.0.as_slice(), id.1.as_slice(), id.2);
+    let counts = match counts {
+        Some(counts) => counts,
+        None => walked_counts(tx, &[table, &[keys::INDEXES], field, &[index]])?,
+    };
+    let counts_path: [&[u8]; 4] = [table, &[keys::INDEXES], field, &[counts_key]];
     if let Some(head) = tx.node(&counts_path)? {
         let unknown = head.value.as_ref().is_none_or(|v| v.len() != 16)
             || (head.list && has_children(tx, &counts_path)?);
@@ -945,31 +1066,30 @@ fn recount_index(
                  have an unknown shape and are left as they are",
                 tx.derived().name()
             );
-            return Ok(());
+            return Ok(counts);
         }
     }
-    let (entries, distinct) = walked_counts(tx, &[table, &[keys::INDEXES], field, &[index]])?;
-    let mut value = (entries as u64).to_be_bytes().to_vec();
-    value.extend((distinct as u64).to_be_bytes());
+    let mut value = counts.0.to_be_bytes().to_vec();
+    value.extend(counts.1.to_be_bytes());
     let path = counts_path.map(<[u8]>::to_vec).to_vec();
     if let Err(reason) = tx.put(path, OwnedNode::leaf(Vec::new(), value)) {
         tx.refuse(reason);
     }
-    Ok(())
+    Ok(counts)
 }
 
-/// The records the entries of the index at `path` hold, each entry's as
-/// `RidList::from_owned` decodes it (0 for one that does not decode), and
-/// the number of entries, read in one walk of the index.
-fn walked_counts(view: &dyn View, path: &[&[u8]]) -> Read<(usize, usize)> {
-    let (mut entries, mut distinct) = (0usize, 0usize);
+/// The records the entries of the index at `path` hold together, each
+/// entry's as `RidList::from_owned` decodes it (none for one that does not
+/// decode), and the number of entries, read in one walk of the index.
+pub(crate) fn walked_counts(view: &dyn View, path: &[&[u8]]) -> Read<(u64, u64)> {
+    let (mut entries, mut distinct) = (0u64, 0u64);
     let mut current: Option<Option<RidList>> = None;
     for step in view.walk(path) {
         let step = step?;
         match step.depth {
             1 => {
                 if let Some(Some(list)) = current.take() {
-                    entries += list.len();
+                    entries += list.len() as u64;
                 }
                 distinct += 1;
                 current = Some(Some(RidList::new()));
@@ -988,7 +1108,7 @@ fn walked_counts(view: &dyn View, path: &[&[u8]]) -> Read<(usize, usize)> {
         }
     }
     if let Some(Some(list)) = current {
-        entries += list.len();
+        entries += list.len() as u64;
     }
     Ok((entries, distinct))
 }
