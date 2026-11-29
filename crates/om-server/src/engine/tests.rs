@@ -19,6 +19,9 @@ use crate::modcount::{serial_leaf, MOD_COUNT};
 use crate::scripts::fixture;
 use crate::store::{ReadOnlyCause, SaveFault};
 
+#[path = "commit_oracle.rs"]
+mod commit_oracle;
+
 /// A fixed clock, a counter for a random source and a virtual stopwatch,
 /// the same for every engine made with it.
 struct Seeded(AtomicU64);
