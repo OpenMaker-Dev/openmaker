@@ -949,17 +949,22 @@ fn sweep_index(
         }
     }
     // The counts as the walk finds them, every entry's records as
-    // `RidList::from_owned` reads them.
+    // `RidList::from_owned` reads them, an entry that holds none included.
     let (mut held, mut distinct) = (0u64, 0u64);
     // The entries to write (`None`: removed), by key, with the records each
-    // held before.
-    let mut changed: BTreeMap<Vec<u8>, (Option<OwnedNode>, usize)> = BTreeMap::new();
+    // held before and whether the walk passed it (an entry, empty or not,
+    // against a key that had none).
+    let mut changed: BTreeMap<Vec<u8>, (Option<OwnedNode>, usize, bool)> = BTreeMap::new();
     for entry in walked_entries(tx, &path) {
         let entry = entry?;
-        held += RidList::from_owned(&entry).map_or(0, |ids| ids.len()) as u64;
+        let plain = plain_entry(&entry);
+        held += match &plain {
+            Some(list) => list.len(),
+            None => RidList::from_owned(&entry).map_or(0, |ids| ids.len()),
+        } as u64;
         distinct += 1;
         let want = wanted.remove(entry.segment.as_slice());
-        let Some(list) = plain_entry(&entry) else {
+        let Some(list) = plain else {
             continue;
         };
         let leaving = list
@@ -971,18 +976,20 @@ fn sweep_index(
         }
         let kept = list.and_not(&leaving).or(&joining);
         let replacement = (!kept.is_empty()).then(|| kept.to_node(entry.segment.clone()));
-        changed.insert(entry.segment, (replacement, list.len()));
+        changed.insert(entry.segment, (replacement, list.len(), true));
     }
     // Only missing keys remain in `wanted`.
     for (key, ids) in wanted {
-        changed.insert(key.to_vec(), (Some(ids.to_node(key.to_vec())), 0));
+        changed.insert(key.to_vec(), (Some(ids.to_node(key.to_vec())), 0, false));
     }
     if changed.is_empty() {
         return Ok((false, (held, distinct)));
     }
-    for (replacement, before) in changed.values() {
+    // Each entry the walk counted and the sweep replaces or removes goes
+    // out of the counts, whatever it held; each replacement comes in.
+    for (replacement, before, walked) in changed.values() {
         held -= *before as u64;
-        if *before > 0 {
+        if *walked {
             distinct -= 1;
         }
         if let Some(entry) = replacement {
@@ -992,7 +999,7 @@ fn sweep_index(
     }
     let changed: BTreeMap<Vec<u8>, Option<OwnedNode>> = changed
         .into_iter()
-        .map(|(key, (replacement, _))| (key, replacement))
+        .map(|(key, (replacement, ..))| (key, replacement))
         .collect();
     let index: Vec<Vec<u8>> = path.iter().map(|s| s.to_vec()).collect();
     if tx.node(&path)?.is_some_and(|head| head.value.is_some()) {

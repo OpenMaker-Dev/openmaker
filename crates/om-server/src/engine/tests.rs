@@ -4241,6 +4241,80 @@ fn a_value_without_a_key_marks_its_index_disagreeing() {
     }
 }
 
+/// The review of #1241, round 1: a sweep that fills an entry an upload left
+/// empty counts it once. Name's value and word indexes stored, the entries
+/// that hold record 1 alone made empty lists (as an op13 upload of each
+/// with its last record taken out leaves them), then record 1's Name
+/// changed in case only: the same keys, another text, so the commit sweeps
+/// the indexes, which disagree, and fills the empty entries again. The
+/// counts leaves are what the indexes hold, as before the counts were kept:
+/// (6, 6) and (12, 7); and the check of the commit's writes, on, counts
+/// each kept count again (`checking::counts_hold`).
+#[test]
+fn a_sweep_that_fills_an_empty_entry_counts_it_once() {
+    let t = uint_segment(fixture::TABLE);
+    let name = uint_segment(fixture::NAME);
+    let mut tree = fixture::tree(&[], true);
+    fixture::add_tasks(&mut tree, 1..=6);
+    let (_stored, file) = host("engine-empty-entry-swept", &tree);
+    let engine = engine();
+    let indexes = [0, 1].map(|kind| (t.clone(), name.clone(), kind)).to_vec();
+    engine.submit(&file, Operation::StoreIndexes(StoreIndexes { indexes }));
+    let mut emptied = node_at(&file, &[]).unwrap();
+    for kind in [0u8, 1] {
+        let path: [&[u8]; 4] = [&t, &[1], &name, &[kind]];
+        for entry in emptied.at(&path).cloned().unwrap().children {
+            if RidList::from_owned(&entry).unwrap().iter().eq([1]) {
+                let at: [&[u8]; 5] = [&t, &[1], &name, &[kind], &entry.segment];
+                emptied.put(&at, OwnedNode::list(Vec::new(), Vec::new()));
+            }
+        }
+    }
+    drop(file);
+    let (_disk, file) = host("engine-empty-entry-swept-emptied", &emptied);
+    engine.check_writes();
+    let id = serial::encode(1);
+    let mut record = node_at(&file, &[t.clone(), vec![5], id.clone()]).unwrap();
+    record.set_child(text_node(&name, "TASK 1"));
+    record.set_child(serial_leaf(MOD_COUNT, 2));
+    let commit = Operation::CommitRecords(CommitRecords {
+        user: LockUser {
+            connection: 1,
+            txn: 7,
+        },
+        account: fixture::ACCOUNT.into(),
+        access: file
+            .account(fixture::ACCOUNT)
+            .unwrap()
+            .access
+            .clone()
+            .unwrap(),
+        list: OwnedNode::list(
+            Vec::new(),
+            vec![OwnedNode::list(
+                t.clone(),
+                vec![OwnedNode::list(
+                    vec![5],
+                    vec![OwnedNode::list(id.clone(), Vec::new())],
+                )],
+            )],
+        ),
+        staged: Staged::from([(vec![t.clone(), vec![5], id], record)]),
+        lost: Default::default(),
+        withheld: Withheld::default(),
+    });
+    let reply = engine.submit(&file, commit).reply;
+    assert!(
+        matches!(
+            &reply,
+            Reply::CommitRecords(CommitReply { result: Ok(()), .. })
+        ),
+        "{reply:?}"
+    );
+    let counts = |kind: u8| postings(&file, &[t.clone(), vec![1], name.clone(), vec![kind]]).1;
+    assert_eq!((counts(0), counts(1)), ((6, 6), (12, 7)));
+}
+
 /// docs/server-storage.md 5 (a commit's reads, OpenMaker's own rule): a
 /// read of the file that fails refuses the commit. Before the commit's
 /// first write it is refused as one that cannot be stored: nothing written,
