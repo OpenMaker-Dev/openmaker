@@ -944,11 +944,10 @@ impl World {
         Ok(())
     }
 
-    /// How long an election may take in the steady phase: as many attempts
-    /// as the members free of a repair need ([`election_attempts`]), each
-    /// at most [`attempt_ticks`]. Randomized timeouts make split votes rare
-    /// in a full cluster but not impossible, and frequent with no voter to
-    /// spare, which the attempts allow for.
+    /// How long an election may take in the steady phase, by the members
+    /// free of a repair ([`election_bound`], measured). Randomized timeouts
+    /// make split votes rare in a full cluster but not impossible, and
+    /// frequent with no voter to spare.
     fn election_deadline(&self) -> u64 {
         let voters = (0..self.nodes.len())
             .filter(|i| !self.fenced_on_disk(*i))
@@ -3620,39 +3619,12 @@ fn run_all(name: &str, seeds: Vec<u64>, steps: u64) {
 /// The largest entry of the member given a smaller one (`World::small`).
 const SMALL_ENTRY: u64 = 512;
 
-/// The election attempts the steady phase allows a cluster whose members
-/// all may vote ([`World::election_deadline`]).
-const ATTEMPTS: u64 = 8;
-
-/// How many election attempts the steady phase allows `voters` of
-/// `members` free of a repair (section 12, the election check). Fewer
-/// voters leave fewer to break a tie: with none to spare (two of three,
-/// three of five), any second member that stands within a delay of the
-/// first splits the vote. So each case gets as many attempts as leave the
-/// chance that all fail that [`ATTEMPTS`] leave a full cluster of three,
-/// by the share of attempts that fail at the opening election's delay, the
-/// worst, measured over 20,000
-/// elections each: 0.425 for three of three, 0.676 for two of three, 0.406
-/// for five of five, 0.580 for four of five, 0.789 for three of five.
-fn election_attempts(members: usize, voters: usize) -> u64 {
-    let failed = |members, voters| match (members, voters) {
-        (3, 3) => 0.425f64,
-        (3, 2) => 0.676,
-        (5, 5) => 0.406,
-        (5, 4) => 0.580,
-        (5, 3) => 0.789,
-        // Not drawn by the simulator: as for no voter to spare.
-        _ => 0.8,
-    };
-    let chance = failed(3, 3).powi(ATTEMPTS as i32);
-    (chance.ln() / failed(members, voters).ln()).ceil() as u64
-}
-
 /// The longest an election attempt of the steady phase takes, with an
-/// election timeout of `election` ticks: a timeout running out (at most
-/// `2 * election - 1` ticks) and two round trips, the pre-vote's and the
-/// vote's, each at most twice the larger of the opening election's delay
-/// and the phase's later largest delay, two ticks.
+/// election timeout of `election` ticks, the unit the runs give the longest
+/// spell without a leader in: a timeout running out (at most `2 * election
+/// - 1` ticks) and two round trips, the pre-vote's and the vote's, each at
+/// most twice the larger of the opening election's delay and the phase's
+/// later largest delay, two ticks.
 fn attempt_ticks(election: u64) -> u64 {
     2 * election - 1 + 2 * 2 * longest_delay(election)
 }
@@ -3666,9 +3638,32 @@ fn longest_delay(election: u64) -> u64 {
 
 /// How long an election may take in the steady phase, with an election
 /// timeout of `election` ticks and `voters` of `members` free of a repair
-/// ([`World::election_deadline`]).
+/// ([`World::election_deadline`]), from what [`election_ticks_by_voters`]
+/// measured: the ticks from a leader's restart to a leader in office, over
+/// 200,000 elections of each case, at the phase's longest delays. The
+/// deadline is half again the largest count seen, rounded up to ten ticks:
+/// from the count 1 in 10,000 elections exceed to the one 1 in 100,000
+/// exceed the tail grows by at most a quarter of the largest in every case,
+/// so the margin is at least two more tenfold drops in chance beyond the
+/// largest seen, were the tail to go on so. Fewer voters leave fewer to
+/// break a tie, and their elections take longer.
 fn election_bound(election: u64, members: usize, voters: usize) -> u64 {
-    election_attempts(members, voters) * attempt_ticks(election)
+    // The largest of 200,000 at timeouts of 4, 10 and 16.
+    let largest: [u64; 3] = match (members, voters) {
+        (3, 3) => [79, 329, 600],
+        (3, 2) => [231, 651, 1189],
+        (5, 5) => [92, 292, 595],
+        (5, 4) => [140, 382, 776],
+        // Three of five, and what the simulator does not draw.
+        _ => [315, 1063, 2308],
+    };
+    let at = match election {
+        4 => 0,
+        10 => 1,
+        // 16, and timings the simulator does not draw.
+        _ => 2,
+    };
+    (largest[at] * 3 / 2).div_ceil(10) * 10
 }
 
 #[test]

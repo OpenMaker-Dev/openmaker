@@ -5384,28 +5384,39 @@ answer arrives before the next entry's append has gone out: the history
 in which round 2's rule left a follower behind. The phase must also have
 a leader: a leader of the highest term any member has must be in office
 within an election's bound of the phase's start and of any leader's fall
-(the election check). The bound is a number of attempts, each a timeout
-running out (at most twice the election timeout less a tick) and two
-round trips, the pre-vote's and the vote's, each of at most twice the
-larger of the opening election's delay and the phase's later largest
-delay, two ticks: 15, 35 and 59 ticks an attempt for timeouts of 4, 10
-and 16. How many attempts depends on how many members may vote, those
-free of a repair: an attempt fails when a second member stands within a
-delay of the first and no voter is left over to break the tie, which
-with two voters of three, or three of five, is every such case. Bare
-cores with fresh timers, measured over 20,000 elections each at the
-opening election's delay (the worst; `election_attempts_by_voters`), fail
-0.425 of their attempts with three voters of three, 0.676 with two of
-three, 0.406 with five of five, 0.580 with four of five and 0.789 with
-three of five. Each case is allowed as many attempts as leave the chance
-that all fail that eight attempts leave three voters of three (0.425 to
-the eighth, about 1 in 1,000): 8, 18, 8, 13 and 29 attempts. Since an
-attempt rarely takes its longest, no measured election passed its bound
-in any case, at any timing; with eight attempts for every case, 0.7% of
-the elections of two voters of three passed it at a timeout of 16, and
-4.6% of three of five (a failing seed of the review by experiment,
-1001340, was one). A tie-break between concurrent pre-candidates would
-remove most of these splits
+(the election check). The bound is measured, and depends on how many
+members may vote, those free of a repair, since fewer voters leave fewer
+to break a tie: with two voters of three, or three of five, any second
+member that stands within a delay of the first splits the vote. Bare
+cores (`election_ticks_by_voters`), a leader in office that its
+followers have heard for a while, then restarted as the phase restarts a
+leader, its messages in flight still delivered, every message taking the
+phase's longest delay at the timing (the opening election's, 4 and 7
+ticks at timeouts of 10 and 16; at 4, whose opening delay is one tick,
+the later network's one or two), and the cores carrying their timers and
+messages from one attempt to the next: over 200,000 elections of each
+case, the ticks from the restart to a leader in office, largest seen,
+exceeded by 1 in 10,000 and by 1 in 100,000 elections, at timeouts of 4,
+10 and 16, are 79/62/71, 329/215/284 and 600/391/497 with three voters of
+three; 231/141/169, 651/465/569 and 1189/827/1019 with two of three;
+92/66/88, 292/202/252 and 595/354/470 with five of five; 140/105/124,
+382/319/376 and 776/569/699 with four of five; 315/221/273,
+1063/760/878 and 2308/1361/1682 with three of five. Each case's deadline
+is half again the largest seen, rounded up to ten ticks: 120, 500 and 900
+ticks with three of three; 350, 980 and 1790 with two of three; 140, 440
+and 900 with five of five; 210, 580 and 1170 with four of five; 480, 1600
+and 3470 with three of five. From the count 1 in 10,000 exceed to the one
+1 in 100,000 exceed the tail grows by at most a quarter of the largest,
+so the margin is at least two more tenfold drops in chance beyond the
+largest seen, were the tail to go on so. The bound it replaces (eight
+attempts of a timeout and two round trips each, more for fewer voters, by
+the share of failed attempts raised to the number of attempts) was a rule
+of thumb: a failed pre-vote uses time without raising a term, and a split
+vote leaves the next attempt the timers and messages of the one before.
+With all members voting it was passed by 3 and 4 of the 200,000 elections
+of three at timeouts of 10 and 16 (a seed of the review by experiment,
+1001340, failed it with two voters of three). A tie-break between
+concurrent pre-candidates would remove most of the splits
 ([#1238](https://github.com/OpenMaker-Dev/openmaker/issues/1238)). The longest time without a leader the runs measure,
 in attempts, is given with them. At the phase's close the writes go on until every member has
 its verdict under a leader in office: a target reached, or the disks
@@ -5577,14 +5588,17 @@ when the crashed open had made its record durable, judging the log as it
 reads it otherwise. A fenced core refuses a vote and a pre-vote, records
 a higher term, answers an append with `Fenced` taking nothing, does not
 stand and does not serve; a leader takes `Fenced` only for an append it
-sent, reports the member and sends it only empty heartbeats until it
-starts again. Of five bare cores, two fenced, a leader cut off from one
+sent, reports the member and sends it only empty heartbeats, across its
+restarts, until it acknowledges an entry; a member reported in repair
+counts not toward staying in office, however recently it answered (the
+leader steps down at its next tick; with round 0's rule planted it
+stays). Of five bare cores, two fenced, a leader cut off from one
 unfenced follower, on a link cut both ways, steps down, and the follower
 that still heard it is elected and commits (the review by experiment's
 cut link; with the fenced members' answers counted as hearing, the old
 leader stays and nothing more is committed). And a measurement, not a
 test that fails: elections of bare cores by the members free of a repair,
-the attempts they take against the bound above. Checks 1, 2, 5 to 9, 12 and 13 are not run on a cluster
+the ticks they take to elect, from which the bound above is set. Checks 1, 2, 5 to 9, 12 and 13 are not run on a cluster
 yet, and of check 10 only the fence is: leaving repair is not built.
 
 **Both engines behind one server.** Every server test runs against both
