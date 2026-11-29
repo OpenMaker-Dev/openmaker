@@ -36,8 +36,9 @@
 //! (by the seed's remainder by 16, 8) with a length header `[00]`, as a
 //! value split into pieces begins, put beside the children of a node the
 //! commits write beneath, so that the node reads as a value once the
-//! commits took out its other children ([`length_header`]), then commits
-//! aimed at them ([`header_commit`]). Then twelve operations drawn from
+//! commits took out its other children ([`length_header`]), and the Notes
+//! table without a node of its own, then commits aimed at them
+//! ([`header_commit`]). Then twelve operations drawn from
 //! the seed: op70 edits of one to three records (a Name moved to another
 //! key, Count or Due changed, Due set to a date that does not parse, a field
 //! without an index changed, Name's case changed so that its keys stay, or
@@ -156,6 +157,9 @@ fn reshaped(seed: u64, tree: &mut OwnedNode, draws: &mut Draws64) -> Option<u64>
             let second = (draws.next() % 2 == 0)
                 .then(|| length_header(tree, draws))
                 .flatten();
+            // The Notes table named by the catalog without a node of its
+            // own, which a commit of its record 0 makes ([`header_commit`]).
+            tree.remove(&[&uint_segment(fixture::NOTES)]);
             return first.or(second);
         }
         _ => {}
@@ -419,8 +423,10 @@ fn length_header(tree: &mut OwnedNode, draws: &mut Draws64) -> Option<u64> {
 /// record), given another Due and Name, which takes it out of that entry
 /// and puts it under another; every record but that one deleted, with its
 /// Due and Name changed in the same commit or not, which leaves each index
-/// holding a header with one entry or with none; or a new record with a
-/// Due, which joins an entry beside the header.
+/// holding a header with one entry or with none; a new record with a
+/// Due, which joins an entry beside the header; or, in the Notes table,
+/// which has no node `[T]`, a new record 0 (the only id one passes with no
+/// last issued id), which makes the table's node.
 fn header_commit(
     file: &Hosted,
     record: Option<u64>,
@@ -431,6 +437,21 @@ fn header_commit(
     let t = uint_segment(fixture::TABLE);
     let name = uint_segment(fixture::NAME);
     let due = uint_segment(fixture::DUE);
+    let kind = draws.next() % 5;
+    if kind == 4 {
+        let note = OwnedNode::list(
+            serial::encode(0),
+            vec![
+                text_node(&uint_segment(fixture::BODY), "a note"),
+                serial_leaf(MOD_COUNT, 1),
+            ],
+        );
+        return Some(client_commit_in(
+            file,
+            fixture::NOTES,
+            vec![(0, Some((note, true)))],
+        ));
+    }
     let kept = record
         .filter(|id| held.contains(id))
         .or_else(|| held.first().copied())?;
@@ -445,7 +466,7 @@ fn header_commit(
         edit.set_child(serial_leaf(MOD_COUNT, count + 1));
         Some(edit)
     };
-    let entries = match draws.next() % 4 {
+    let entries = match kind {
         0 => vec![(kept, Some((moved(draws)?, false)))],
         kind @ (1 | 2) => {
             let mut entries: Vec<_> = held
@@ -486,7 +507,16 @@ fn records(file: &Hosted) -> Vec<u64> {
 /// One op70 of `entries`, each a record id and the change: `None` deletes
 /// it, `Some((record, new))` uploads `record`.
 fn client_commit(file: &Hosted, entries: Vec<(u64, Option<(OwnedNode, bool)>)>) -> Operation {
-    let t = uint_segment(fixture::TABLE);
+    client_commit_in(file, fixture::TABLE, entries)
+}
+
+/// [`client_commit`] of records of `table`.
+fn client_commit_in(
+    file: &Hosted,
+    table: u64,
+    entries: Vec<(u64, Option<(OwnedNode, bool)>)>,
+) -> Operation {
+    let t = uint_segment(table);
     let access = file
         .account(fixture::ACCOUNT)
         .and_then(|account| account.access.clone())
