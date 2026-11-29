@@ -2273,9 +2273,17 @@ impl Store {
                 }
                 // A put below what the derived state leaves out (a field's
                 // deferred work) still changes what it reads when it
-                // creates a parent, or turns one into a list.
+                // creates a parent, or turns one into a list. A commit's
+                // upkeep writes beneath a table's records, record list and
+                // indexes: a parent it makes or turns into a list there
+                // (the table's node, when the tree has none) holds no field
+                // catalog `[T, 03]` and nothing else the derived state reads
+                // (`derived::read_catalog`), and the commit never read the
+                // schema again for it, nor forgot the marks.
                 if let Some(depth) = ancestor {
-                    feeds |= feeds_derived(&path[..depth]);
+                    if !how.upkeep {
+                        feeds |= feeds_derived(&path[..depth]);
+                    }
                     from = depth;
                 }
                 journal.replace(&mut self.root, path.to_vec(), placed);

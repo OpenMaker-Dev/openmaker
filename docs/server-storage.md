@@ -2121,10 +2121,13 @@ table its root and its field catalog `[T, 03]` do, but for a field's next
 serial value `[T, 03, 05, F, 0c]` and the deferred field work `[T, 03, 01,
 fd]`, which the derived state leaves out; a put that creates a parent or
 turns one that is not a list yet into one counts by that parent's path
-too. Such a write advances the store's generation, which the accounts
-follow, forgets every verified-index mark, and has the schema and the
-accounts read again before the derived state is next used, or when the
-operation ends (`Transaction::settle`). A write forgets the
+too, but in a commit's upkeep, whose parents (a table's node the tree
+lacked among them) hold no catalog the derived state reads, and for which
+the commit never read the schema again. Such a write advances the
+store's generation, which the accounts follow, forgets every
+verified-index mark, and has the schema and the accounts read again
+before the derived state is next used, or when the operation ends
+(`Transaction::settle`). A write forgets the
 verified-index marks it can make wrong (`Store::forget_verified`): at,
 above or below a table's records `[T, 05]` or its record list `[T, 0d]`,
 or at or above its indexes `[T, 01]` and a field's `[T, 01, F]`, those
