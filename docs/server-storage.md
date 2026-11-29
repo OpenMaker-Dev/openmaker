@@ -4035,7 +4035,12 @@ no fence built so far has a known required end. The member's core
   acknowledgement.
 
 The leader takes `Fenced` only as it takes any reply (its own term and
-start repeated, an entry no later than `sent` named). It then reports the
+start repeated, an entry no later than `sent` named), but for the answer
+that brings a higher start count of the member, which is tested against
+what the leader had sent the member before (the record of what it held
+is forgotten all the same): a member that restarts into repair is
+reported by its first answer, though it repeats an append sent before
+the restart. It then reports the
 member (`Core::fenced`, beside `Core::behind` and `Core::blocked`) and
 sends it only empty heartbeats, which read nothing from the log, across
 the member's restarts (a restart ends no repair), until it acknowledges

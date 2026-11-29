@@ -1122,6 +1122,10 @@ impl Core {
         if m.start < *seen {
             return out;
         }
+        // What this leader had sent the member before its start rose: the
+        // bound the member's answer to an append sent before its restart
+        // is tested against, when that answer says it is in repair.
+        let mut sent_before_rise = None;
         if m.start > *seen {
             let rose = *seen > 0;
             *seen = m.start;
@@ -1130,6 +1134,7 @@ impl Core {
             let keep_blocked = planted!(self, BlockedKeptAcrossRestart);
             if let Some(p) = self.progress.get_mut(&m.from).filter(|_| rose) {
                 let (heard_at, blocked, fenced) = (p.heard_at, p.blocked, p.fenced);
+                sent_before_rise = Some(p.sent);
                 *p = Progress::new(next, now);
                 p.heard_at = heard_at;
                 if keep_blocked {
@@ -1238,7 +1243,7 @@ impl Core {
                 let oversize = Oversize { index, size, limit };
                 self.on_too_large(&mut out, m.from, echo, oversize);
             }
-            Body::Fenced { echo } => self.on_fenced(m.from, echo),
+            Body::Fenced { echo } => self.on_fenced(m.from, echo, sent_before_rise),
         }
         out
     }
@@ -1393,8 +1398,20 @@ impl Core {
     /// ([`Core::fenced`]) and sent only empty heartbeats; it counts for no
     /// commit, and not toward staying in office, since it could elect no
     /// other leader (section 7.1, "Repair, as built").
-    fn on_fenced(&mut self, from: ServerId, echo: Echo) {
-        if self.role != Role::Leader || !self.answers(from, &echo) {
+    ///
+    /// The answer that brings a higher start count of the member (it
+    /// restarted into repair) is tested against what the leader had sent it
+    /// before (`sent_before_rise`), the old match and probe being forgotten
+    /// all the same: so the leader learns of the repair from the first
+    /// answer that says so.
+    fn on_fenced(&mut self, from: ServerId, echo: Echo, sent_before_rise: Option<u64>) {
+        let answers_before_rise = sent_before_rise.is_some_and(|sent| {
+            echo.term == self.term
+                && echo.start == self.start
+                && echo.prev >= self.floor
+                && echo.prev <= sent
+        });
+        if self.role != Role::Leader || !(self.answers(from, &echo) || answers_before_rise) {
             return;
         }
         let now = self.ticks;

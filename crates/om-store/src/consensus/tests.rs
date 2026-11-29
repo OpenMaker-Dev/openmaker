@@ -6562,11 +6562,12 @@ fn cut_link(plant: Option<Plant>) -> (u64, u64) {
 /// A member the leader reports in repair does not count toward staying in
 /// office, however recently it answered before (section 7.1): of three,
 /// the leader hears C's acknowledgements while B is silent, past its first
-/// election timeout; C then starts again in repair and answers `Fenced`,
-/// and the leader steps down at its next tick, not an election timeout
-/// after C's last acknowledgement. Planted (a fenced answer counted as
-/// hearing, round 0's rule), it stays.
-fn reported_member_counts(plant: Option<Plant>) -> Role {
+/// election timeout; C then answers `Fenced`, with the same start count or
+/// (`restarted`) a higher one, answering an append sent before its restart;
+/// the leader reports it at once and steps down at its next tick, not an
+/// election timeout after C's last acknowledgement. Planted (a fenced
+/// answer counted as hearing, round 0's rule), it stays.
+fn reported_member_counts(plant: Option<Plant>, restarted: bool) -> Role {
     let mut a = core_of(1, &[1, 1, 1], 1);
     a.cfg.plant = plant;
     let sent = elect(&mut a, id(2));
@@ -6593,7 +6594,7 @@ fn reported_member_counts(plant: Option<Plant>) -> Role {
         from: id(3),
         to: id(1),
         term,
-        start: 1,
+        start: if restarted { 2 } else { 1 },
         body: Body::Fenced {
             echo: Echo {
                 term,
@@ -6610,11 +6611,77 @@ fn reported_member_counts(plant: Option<Plant>) -> Role {
 
 #[test]
 fn a_member_reported_in_repair_counts_not_toward_staying_in_office() {
-    assert_eq!(reported_member_counts(None), Role::Follower);
-    assert_eq!(
-        reported_member_counts(Some(Plant::FencedKeepsLeader)),
-        Role::Leader
-    );
+    for restarted in [false, true] {
+        assert_eq!(reported_member_counts(None, restarted), Role::Follower);
+        assert_eq!(
+            reported_member_counts(Some(Plant::FencedKeepsLeader), restarted),
+            Role::Leader
+        );
+    }
+}
+
+/// A member not yet reported in repair that restarts into repair is
+/// reported by its first answer, though that answer repeats an append sent
+/// before its restart, which the leader's new record of it no longer
+/// reaches (section 7.1): from then on the leader sends it only empty
+/// heartbeats while the other follower gets the entries. An answer of the
+/// same restart that repeats an append of another term or start of the
+/// leader, or names an entry it never sent, changes nothing.
+#[test]
+fn a_member_restarting_into_repair_is_reported_by_its_first_answer() {
+    let setup = || {
+        let mut a = core_of(1, &[1, 1, 1], 1);
+        let sent = elect(&mut a, id(2));
+        let term = a.term();
+        for (to, prev, _, _) in sent {
+            recv(&mut a, reply(to[0], term, prev.index, Some(4), 4));
+        }
+        a.published_to(4);
+        assert!(a.serving());
+        let beat = a.tick();
+        let beats = sends(&mut a, &beat);
+        let prev = beats.iter().find(|s| s.0 == id(3)).unwrap().1;
+        (a, term, prev.index)
+    };
+    let restarted = |term, echo_term, echo_start, prev| Message {
+        from: id(3),
+        to: id(1),
+        term,
+        start: 2,
+        body: Body::Fenced {
+            echo: Echo {
+                term: echo_term,
+                start: echo_start,
+                prev,
+            },
+        },
+    };
+    for (echo_term, echo_start, past) in [(0, 1, 0), (1, 9, 0), (1, 1, 5)] {
+        let (mut a, term, prev) = setup();
+        let echo_term = if echo_term == 0 { term - 1 } else { term };
+        assert!(a
+            .receive(restarted(term, echo_term, echo_start, prev + past))
+            .is_empty());
+        assert!(a.fenced().is_empty());
+    }
+    let (mut a, term, prev) = setup();
+    assert!(a.receive(restarted(term, term, 1, prev)).is_empty());
+    assert_eq!(a.fenced(), vec![id(3)]);
+    let out = a.propose(4, put(b"k")).unwrap();
+    assert!(matches!(
+        out[..],
+        [Action::Propose { .. }, Action::Flush { .. }]
+    ));
+    let flushed = a.flushed(Pos { index: 5, term });
+    let out = sends(&mut a, &flushed);
+    assert_eq!(out.iter().map(|s| s.0).collect::<Vec<_>>(), vec![id(2)]);
+    let beat = a.tick();
+    let to_c: Vec<_> = sends(&mut a, &beat)
+        .into_iter()
+        .filter(|s| s.0 == id(3))
+        .collect();
+    assert!(!to_c.is_empty());
+    assert!(to_c.iter().all(|(_, _, first, last)| *last < *first));
 }
 
 #[test]
