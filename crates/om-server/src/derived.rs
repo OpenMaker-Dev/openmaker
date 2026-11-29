@@ -843,9 +843,8 @@ pub(crate) fn index_on_demand(
 
 /// The path of the first node along `path`, the node at `path` included,
 /// that holds a value (`om_hbam::writer::value_on_path`, read through a
-/// view): a value of its own, or one split into pieces below it (a list
-/// with no value of its own whose first child is the header `0` of a
-/// chunked value, `OwnedNode::assembled`), which only then is read whole.
+/// view): a value of its own, or one split into pieces below it
+/// ([`in_pieces`]).
 pub(crate) fn value_on_path(
     view: &dyn View,
     path: &[&[u8]],
@@ -857,25 +856,7 @@ pub(crate) fn value_on_path(
         };
         let holds = match &head.value {
             Some(value) => !value.is_empty(),
-            None if head.list => {
-                let first = view
-                    .children(at, Bound::Unbounded, Direction::Forward)
-                    .next();
-                match first.transpose()? {
-                    Some(child)
-                        if child.segment.as_ref() == [0]
-                            && child
-                                .head
-                                .value
-                                .as_ref()
-                                .is_some_and(|v| matches!(v.len(), 4 | 8 | 12)) =>
-                    {
-                        view.subtree(at, NO_LIMIT)?
-                            .is_some_and(|node| om_hbam::writer::holds_value(&node))
-                    }
-                    _ => false,
-                }
-            }
+            None if head.list => in_pieces(view, at)?,
             None => false,
         };
         if holds {
@@ -883,6 +864,57 @@ pub(crate) fn value_on_path(
         }
     }
     Ok(None)
+}
+
+/// Whether the node at `path`, a list without a value of its own, holds a
+/// value split into pieces, as `om_hbam::writer::holds_value` finds it
+/// (`OwnedNode::assembled`): its first child the header `0`, a value of 4, 8
+/// or 12 bytes with nothing below it, then the pieces `1` to `n` in order,
+/// each a value with nothing below it, adding up to the total the header's
+/// first four bytes give. Read from the children's heads, stopping at the
+/// first child that is not a piece, so that a node whose first child only
+/// looks like a header (a table's last issued record id `[T, 00]`) costs a
+/// few heads, not its subtree.
+fn in_pieces(view: &dyn View, path: &[&[u8]]) -> Result<bool, ReadError> {
+    let below = |segment: &[u8]| -> Result<bool, ReadError> {
+        let mut at = path.to_vec();
+        at.push(segment);
+        let mut page = Vec::new();
+        view.children_page(&at, Bound::Unbounded, Direction::Forward, 1, &mut page)?;
+        Ok(!page.is_empty())
+    };
+    let mut children = view.children(path, Bound::Unbounded, Direction::Forward);
+    let Some(header) = children.next().transpose()? else {
+        return Ok(false);
+    };
+    let total = match header.head.value.as_deref() {
+        Some(value) if header.segment.as_ref() == [0] && matches!(value.len(), 4 | 8 | 12) => {
+            u32::from_be_bytes([value[0], value[1], value[2], value[3]]) as usize
+        }
+        _ => return Ok(false),
+    };
+    if header.head.list && below(&header.segment)? {
+        return Ok(false);
+    }
+    let mut len = 0usize;
+    for (n, piece) in children.enumerate() {
+        let piece = piece?;
+        if serial::decode(&piece.segment) != Some(n as u64 + 1) {
+            return Ok(false);
+        }
+        if piece.head.list && below(&piece.segment)? {
+            return Ok(false);
+        }
+        let Some(value) = piece.head.value.as_deref() else {
+            return Ok(false);
+        };
+        len = match len.checked_add(value.len()) {
+            // The pieces only add: past the total they cannot come back.
+            Some(len) if len <= total => len,
+            _ => return Ok(false),
+        };
+    }
+    Ok(len == total)
 }
 
 /// Why `[catalog, 01, 00]` and `[catalog, 01, fc]` (a catalog's last
