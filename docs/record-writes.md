@@ -1793,7 +1793,8 @@ can hold stale memberships for a record OpenMaker Server changes
 ([#448](https://github.com/OpenMaker-Dev/openmaker/issues/448)):
 - The first write that changes a field's value, after the server starts or
   the schema changes, compares each of the field's indexes with one built
-  from every stored record (`engine::records::check_index`), and keeps the
+  from every stored record, first by the number of entries
+  (`engine::records::checked_index`), and keeps the
   answer as the index's mark (docs/server-storage.md 5, "The
   verified-index marks").
 - In an index that disagrees, every record the commit changes or deletes

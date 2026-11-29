@@ -127,9 +127,14 @@ medians of five, three runs (load average 1.3 to 2.2):
 The sweep was 1.25 to 1.34 times `main`'s when the review measured it (`main`
 80 and 418 ms, the branch 103 to 109 and 520 to 539 ms): it built every entry
 as an owned tree from the walk and decoded each entry twice. It reads them as
-the walk lends them now, decoding each once, and costs 1.0 to 1.1 times
-`main`'s; what is left is the walk itself against reading the index in place.
-Its count of the index comes from that same walk: a sweep never walks twice.
+the walk lends them now and costs 1.02 to 1.08 times `main`'s at 200,000
+records and 1.09 to 1.14 at 1,000,000 (the review's re-check: `main` 406 to
+420 ms, the branch 451 to 463 ms); what is left is the walk itself against
+reading the index in place. Until the second round an entry without a value
+of its own whose runs are not in OpenMaker's form, or do not decode, was
+decoded a second time for the count; each entry is decoded once now, which
+the table below does not measure (the file's entries are all plain). Its
+count of the index comes from that same walk: a sweep never walks twice.
 
 ## The first commit after the counts are not known
 
@@ -148,8 +153,9 @@ interleaved, three rounds, load average 0.2 to 1.1):
 | | 1,000,000 | 69.6, 79.0, 68.0 ms | 130.7, 137.8, 132.8 ms |
 | New records after it (median of 5) | 1,000,000 | 65.7, 64.3, 77.8 ms | 6.4, 6.6, 6.5 ms |
 
-So the first commit is 1.6 to 2.0 times `main`'s, once per index and load or
-forgetting, and each commit after it about a tenth.
+So the first commit is about twice `main`'s (1.6 to 2.0 times here, 1.50
+to 2.06 in the review's re-check of the first round), once per index and
+load or forgetting, and each commit after it about a tenth.
 
 ## The reads behind it
 
