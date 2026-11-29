@@ -4241,6 +4241,177 @@ fn a_value_without_a_key_marks_its_index_disagreeing() {
     }
 }
 
+/// docs/server-storage.md 5 (a commit's reads, OpenMaker's own rule): a
+/// read of the file that fails refuses the commit. Before the commit's
+/// first write it is refused as one that cannot be stored: nothing written,
+/// op70's staged records left staged, a server script's step answering
+/// 802. After it, the commit is taken back whole and answered as not
+/// stored: op70's system exception, the script step's 800. Each read of an
+/// op70 (an edit that moves a record between keys, a new record, a
+/// deletion) and of a server script's commit (a new record with container
+/// data and the deletion of the record holding the photo, whose reference
+/// it releases) fails in turn, on a file with stored indexes, and every
+/// node and flag stays as it was. The file engine's reads never fail; a
+/// test switch fails them (`transaction::READ_FAULT`).
+#[test]
+fn a_read_that_fails_refuses_the_commit_and_changes_nothing() {
+    use super::transaction::READ_FAULT;
+    use crate::writes::RecordWrite;
+    let t = uint_segment(fixture::TABLE);
+    let mut tree = fixture::tree(&[], true);
+    fixture::add_tasks(&mut tree, 1..=6);
+    fixture::add_photo(&mut tree);
+    let mut last = serial::encode(20);
+    last.insert(0, last.len() as u8);
+    tree.put(&[&t, &[0]], OwnedNode::leaf(Vec::new(), last));
+    let (disk, file) = host("engine-read-fails-commit", &tree);
+    let engine = engine();
+    let indexes = [(fixture::NAME, 0), (fixture::NAME, 1), (fixture::COUNT, 0)]
+        .map(|(field, kind)| (t.clone(), uint_segment(field), kind))
+        .to_vec();
+    engine.submit(&file, Operation::StoreIndexes(StoreIndexes { indexes }));
+    let access = file
+        .account(fixture::ACCOUNT)
+        .unwrap()
+        .access
+        .clone()
+        .unwrap();
+    let record = |id: u64, name: &str| {
+        OwnedNode::list(
+            serial::encode(id),
+            vec![
+                text_node(&uint_segment(fixture::NAME), name),
+                text_node(&uint_segment(fixture::COUNT), "4"),
+                serial_leaf(MOD_COUNT, 2),
+            ],
+        )
+    };
+    let staged = Staged::from([
+        (
+            vec![t.clone(), vec![5], serial::encode(2)],
+            record(2, "renamed"),
+        ),
+        (
+            vec![t.clone(), vec![5], serial::encode(7)],
+            record(7, "new"),
+        ),
+    ]);
+    let client = || {
+        Operation::CommitRecords(CommitRecords {
+            user: LockUser {
+                connection: 1,
+                txn: 7,
+            },
+            account: fixture::ACCOUNT.into(),
+            access: access.clone(),
+            list: OwnedNode::list(
+                Vec::new(),
+                vec![OwnedNode::list(
+                    t.clone(),
+                    vec![OwnedNode::list(
+                        vec![5],
+                        vec![
+                            OwnedNode::list(serial::encode(2), Vec::new()),
+                            OwnedNode::leaf(serial::encode(3), vec![COMMIT_DELETED]),
+                            OwnedNode::leaf(serial::encode(7), vec![COMMIT_NEW]),
+                        ],
+                    )],
+                )],
+            ),
+            staged: staged.clone(),
+            lost: Default::default(),
+            withheld: Withheld::default(),
+        })
+    };
+    let script = || {
+        Operation::CommitScriptRecords(CommitScriptRecords {
+            user: LockUser {
+                connection: 0x4000_0001,
+                txn: 1,
+            },
+            records: vec![
+                RecordWrite {
+                    table: fixture::TABLE,
+                    id: 8,
+                    record: Some(record(8, "with a photo")),
+                    new: true,
+                    uploads: vec![(fixture::PHOTO, file_data(b"a new photo"))],
+                },
+                RecordWrite {
+                    table: fixture::TABLE,
+                    id: 1,
+                    record: None,
+                    new: false,
+                    uploads: Vec::new(),
+                },
+            ],
+            bulk_delete: false,
+        })
+    };
+    for (kind, operation) in [
+        ("op70", &client as &dyn Fn() -> Operation),
+        ("script", &script),
+    ] {
+        let before = untouched(&file, &disk);
+        let mut answers = BTreeMap::new();
+        for fails in 1.. {
+            READ_FAULT.with(|fault| fault.set((0, fails)));
+            let outcome = engine.submit(&file, operation());
+            let (reads, _) = READ_FAULT.with(|fault| fault.replace((0, 0)));
+            if reads < fails {
+                // Every read of the commit made, none failed: it was stored.
+                assert!(
+                    matches!(
+                        &outcome.reply,
+                        Reply::CommitRecords(CommitReply { result: Ok(()), .. })
+                            | Reply::CommitScriptRecords(Ok(()))
+                    ),
+                    "{kind}: {:?}",
+                    outcome.reply
+                );
+                assert!(fails > 3, "{kind}: the commit read the file");
+                break;
+            }
+            assert_eq!(
+                untouched(&file, &disk),
+                before,
+                "{kind}: read {fails} failed"
+            );
+            assert!(outcome.notices.changes.is_empty(), "{kind}: read {fails}");
+            let answer = match &outcome.reply {
+                Reply::CommitRecords(CommitReply {
+                    result: Err(CommitError::Refused(why)),
+                    unused,
+                }) => {
+                    assert!(why.contains("a read of the file failed"), "{why}");
+                    assert_eq!(unused, &staged, "the staged records stay staged");
+                    "refused, staged records kept"
+                }
+                Reply::CommitRecords(CommitReply {
+                    result: Err(CommitError::NotSaved(why)),
+                    ..
+                }) => {
+                    assert!(why.contains("a read of the file failed"), "{why}");
+                    "not stored"
+                }
+                Reply::CommitScriptRecords(Err((802, why))) => {
+                    assert!(why.contains("a read of the file failed"), "{why}");
+                    "802"
+                }
+                Reply::CommitScriptRecords(Err((800, why))) => {
+                    assert!(why.contains("a read of the file failed"), "{why}");
+                    "800"
+                }
+                other => panic!("{kind}: read {fails}: {other:?}"),
+            };
+            *answers.entry(answer).or_insert(0) += 1;
+        }
+        // Both kinds of answer happened: some reads came before the first
+        // write, others after.
+        assert_eq!(answers.len(), 2, "{kind}: {answers:?}");
+    }
+}
+
 /// An export of the version `file` holds now is a copy of its file on disk
 /// (`disk`), byte for byte, and holds exactly the tree in memory.
 fn exported_from_disk_as_memory(engine: &FileEngine, file: &Hosted, disk: &fixture::TempFile) {

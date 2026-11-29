@@ -548,16 +548,24 @@ mod tests {
     /// of #785, round 2).
     #[test]
     fn a_change_after_a_store_helper_returned_is_caught() {
-        let table: &[u8] = &[0x80, 0x01];
         for second_helper in [false, true] {
             let mut store = crate::store::tests::store_of(OwnedNode::default());
             let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 crate::engine::written(&mut store, |tx| {
-                    tx.drop_emptied_library(table);
+                    // A store helper (`Store::recover`, the deferred work a
+                    // file is opened with), which finds none here.
+                    let helper = |tx: &mut crate::engine::Transaction<'_>| {
+                        let recovered = tx.recover(
+                            &mut || unreachable!("no stored value to recompute"),
+                            &mut || [0; 16],
+                        );
+                        assert!(matches!(recovered, Ok(false)));
+                    };
+                    helper(tx);
                     // Not through the transaction: unrecorded.
                     assert!(tx.store.put_subtree(&path(&[&[0x0e]]), leaf(b"unrecorded")));
                     if second_helper {
-                        tx.drop_emptied_library(table);
+                        helper(tx);
                     }
                     tx.put(path(&[&[0x0f]]), leaf(b"recorded")).unwrap();
                 })

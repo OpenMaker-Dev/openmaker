@@ -17,11 +17,14 @@
 //!
 //! The file is loaded as the file engine loads it (`Store::load`), and op70
 //! commits run on it as `FileEngine::submit` runs them, each timed from the
-//! transaction's start through what a commit's save does before it writes
-//! the file: the operation (`run`), the derived state settled, the
-//! accounts followed, and the commit's record list, sweeps and index counts
-//! (`Store::finish_commit`, which the save runs first). Nothing is saved;
-//! each commit is kept in memory, as a saved one is. The commits: one
+//! transaction's start until the save would write the file: the operation
+//! (`run`, which ends with the commit's record list, sweeps and index
+//! counts), the derived state settled and the accounts followed. Before the
+//! commit's records went through the transaction, the record list, sweeps
+//! and counts were written by the save before it wrote the file, and were
+//! timed through a test hook (`Store::finish_commit`, at 267e5b7c5).
+//! Nothing is saved; each commit is kept in memory, as a saved one is. The
+//! commits: one
 //! warm-up and `OM_COMMIT_RUNS` (5) timed of each kind, each on a record of
 //! its own: one record's Name changed, one new record (its id reserved
 //! first, untimed), one record deleted. The warm-up of the first kind is
@@ -128,7 +131,6 @@ fn commit(
     tx.settle();
     let Transaction { mut journal, .. } = tx;
     store.follow_accounts(Some(&mut journal));
-    store.finish_commit_for_timings(&mut journal);
     let elapsed = started.elapsed();
     assert!(
         matches!(

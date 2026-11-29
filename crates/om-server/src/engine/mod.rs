@@ -193,7 +193,6 @@ mod file;
 mod overlay;
 pub(crate) mod paged;
 mod reading;
-#[allow(dead_code)] // The commits call it from the next change on.
 pub(crate) mod records;
 mod running;
 mod schema;

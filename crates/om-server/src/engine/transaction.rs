@@ -14,7 +14,6 @@ use om_protocol::write::{Conflict, KeyPath};
 
 use super::view::{Child, Direction, Head, ReadError, Step, Version, View};
 use crate::derived::Derived;
-use crate::library::BinaryData;
 use crate::locks::{LockTable, LockUser};
 use crate::recalc::TableBasis;
 use crate::store::{IndexId, Journal, Store, Writing, Written};
@@ -224,7 +223,6 @@ impl<'a> Transaction<'a> {
     /// does with a record uploaded as it is stored is unmeasured). The
     /// store engine's entry carries it as any put of the record, the
     /// record's node and then each node under it.
-    #[allow(dead_code)] // The commit's record writes call it (`engine::records`).
     pub(super) fn replace_counted(
         &mut self,
         path: Vec<Vec<u8>>,
@@ -300,7 +298,6 @@ impl<'a> Transaction<'a> {
     /// nothing of. Only a commit's record writes open it. Its guard is the
     /// check, at the end of every checked operation, that every mark saying
     /// an index agrees holds for the tree (`checking::marks_hold`).
-    #[allow(dead_code)] // The commit's record writes call it (`engine::records`).
     pub(super) fn upkeep<T>(&mut self, work: impl FnOnce(&mut Self) -> T) -> T {
         let outer = std::mem::replace(&mut self.upkeep, true);
         let done = work(self);
@@ -314,7 +311,6 @@ impl<'a> Transaction<'a> {
     /// store engine keeps the marks as each server's own cache, carried
     /// with a version and never logged (docs/server-storage.md 5, "The
     /// verified-index marks").
-    #[allow(dead_code)] // The commit's record writes call it (`engine::records`).
     pub(super) fn mark_index(&mut self, id: IndexId, agrees: bool) {
         self.store.keep_mark(&mut self.journal, id, agrees);
     }
@@ -360,32 +356,9 @@ impl<'a> Transaction<'a> {
         }
     }
 
-    /// The tree as the transaction has it, for state derived from it.
-    pub fn view(&self) -> &Store {
-        self.store
-    }
-
     /// Whether the file may not be written.
     pub fn is_read_only(&self) -> bool {
         self.store.is_read_only()
-    }
-
-    pub fn has_table(&self, table: &[u8]) -> bool {
-        self.store.has_table(table)
-    }
-
-    pub fn has_record(&self, table: &[u8], record: u64) -> bool {
-        self.store.has_record(table, record)
-    }
-
-    pub fn last_record_id(&self, table: &[u8]) -> u64 {
-        self.store.last_record_id(table)
-    }
-
-    /// The node at `path` with everything under it, from the store: for
-    /// the operations not moved onto the transaction's reads ([`View`]).
-    pub fn store_node(&self, path: &[&[u8]]) -> Option<&OwnedNode> {
-        self.store.node(path)
     }
 
     /// A write the operation needed was refused ([`Self::replace`]): the
@@ -418,68 +391,6 @@ impl<'a> Transaction<'a> {
     /// nothing.
     pub fn begin_commit(&mut self) {
         self.committing = true;
-    }
-
-    /// Write record `id` of `table` (`None` deletes it) within the commit
-    /// (`Store::write_record_in`).
-    pub fn write_record(&mut self, table: &[u8], id: u64, record: Option<OwnedNode>) {
-        self.committing = true;
-        self.by_store(|store, journal| store.write_record_in(journal, table, id, record));
-        #[cfg(test)]
-        if PANIC_WRITING_RECORDS.with(std::cell::Cell::get) {
-            panic!("a test's panic after writing a record");
-        }
-    }
-
-    /// Store container data a server script set into a cell of a record of
-    /// `table` in the table's library, within the commit
-    /// (`Store::store_container_in`), a new member's unique id from
-    /// `unique_id`. Returns the member, its reference counted.
-    pub fn store_container(
-        &mut self,
-        table: &[u8],
-        data: BinaryData,
-        unique_id: &mut dyn FnMut() -> [u8; 16],
-    ) -> Vec<u8> {
-        self.committing = true;
-        self.by_store(|store, journal| store.store_container_in(journal, table, data, unique_id))
-    }
-
-    /// Count the container references of a server script's record of
-    /// `table`, `old` as stored and `new` as it will be, within the commit
-    /// (`Store::count_containers_in`).
-    pub fn count_containers(
-        &mut self,
-        table: &[u8],
-        old: Option<&OwnedNode>,
-        new: Option<&OwnedNode>,
-        counted: &[Vec<u8>],
-    ) {
-        self.committing = true;
-        self.by_store(|store, journal| {
-            store.count_containers_in(journal, table, old, new, counted);
-        });
-    }
-
-    /// Release the container references of the records the commit deleted
-    /// (`Store::release_deleted_record_containers`).
-    pub fn release_deleted_record_containers(&mut self) {
-        self.committing = true;
-        self.by_store(|store, journal| store.release_deleted_record_containers(journal));
-    }
-
-    /// Delete All Records or Truncate Table: drop the library of `table`
-    /// when the commit left it without records
-    /// (`Store::drop_emptied_library_in`), its thumbnails forgotten once
-    /// the commit is stored. Whether it did.
-    pub fn drop_emptied_library(&mut self, table: &[u8]) -> bool {
-        self.committing = true;
-        let dropped = self.by_store(|store, journal| store.drop_emptied_library_in(journal, table));
-        if dropped {
-            self.emptied_libraries
-                .push(vec![table.to_vec(), vec![crate::library::LIBRARY]]);
-        }
-        dropped
     }
 
     /// Run `work`: when it panics, the operation's changes are put back
@@ -598,6 +509,8 @@ impl View for Transaction<'_> {
     }
 
     fn node(&self, path: &[&[u8]]) -> Result<Option<Head<'_>>, ReadError> {
+        #[cfg(test)]
+        read_fault(path)?;
         let ours = self.store.tree_view().head(path);
         #[cfg(debug_assertions)]
         if let Some(check) = &self.check {
@@ -614,6 +527,8 @@ impl View for Transaction<'_> {
         path: &[&[u8]],
         limit: usize,
     ) -> Result<Option<Cow<'_, OwnedNode>>, ReadError> {
+        #[cfg(test)]
+        read_fault(path)?;
         let ours = self.store.tree_view().lend(path, limit);
         #[cfg(debug_assertions)]
         if let Some(check) = &self.check {
@@ -634,6 +549,8 @@ impl View for Transaction<'_> {
         max: usize,
         out: &mut Vec<Child<'v>>,
     ) -> Result<bool, ReadError> {
+        #[cfg(test)]
+        read_fault(path)?;
         let given = out.len();
         let more = self
             .store
@@ -664,6 +581,8 @@ impl View for Transaction<'_> {
         limit: usize,
         out: &mut Vec<Cow<'v, OwnedNode>>,
     ) -> Result<bool, ReadError> {
+        #[cfg(test)]
+        read_fault(path)?;
         let given = out.len();
         let more = self
             .store
@@ -696,6 +615,8 @@ impl View for Transaction<'_> {
         max: usize,
         out: &mut Vec<Step<'v>>,
     ) -> Result<Option<Vec<Vec<u8>>>, ReadError> {
+        #[cfg(test)]
+        read_fault(path)?;
         let given = out.len();
         let resume = self.store.tree_view().walk_into(path, after, max, out);
         #[cfg(debug_assertions)]
@@ -730,6 +651,8 @@ impl View for Transaction<'_> {
     }
 
     fn count_children(&self, path: &[&[u8]]) -> Result<usize, ReadError> {
+        #[cfg(test)]
+        read_fault(path)?;
         let ours = self.store.tree_view().count_children(path)?;
         #[cfg(debug_assertions)]
         if let Some(check) = &self.check {
@@ -777,6 +700,32 @@ thread_local! {
     /// finished the work (`engine::tests`).
     pub(super) static PANIC_RECOVERING: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
+    /// The reads of the file transactions made on this thread, and the one
+    /// of them that fails (counted from 1; 0, none fails and none is
+    /// counted), as storage that cannot be read fails it (`engine::tests`).
+    pub(super) static READ_FAULT: std::cell::Cell<(u64, u64)> =
+        const { std::cell::Cell::new((0, 0)) };
+}
+
+/// A read at `path` of the file through a transaction, failed when it is
+/// the one [`READ_FAULT`] names: the file engine's reads never fail, so a
+/// test fails them here to see what an operation does with one that does.
+#[cfg(test)]
+fn read_fault(path: &[&[u8]]) -> Result<(), ReadError> {
+    READ_FAULT.with(|fault| {
+        let (reads, fails) = fault.get();
+        if fails == 0 {
+            return Ok(());
+        }
+        fault.set((reads + 1, fails));
+        if reads + 1 != fails {
+            return Ok(());
+        }
+        Err(ReadError::Unreadable {
+            path: path.iter().map(|s| s.to_vec()).collect(),
+            why: "a test fails this read".into(),
+        })
+    })
 }
 
 /// A file's lock table as an operation uses it ([`super::run`]). It takes
