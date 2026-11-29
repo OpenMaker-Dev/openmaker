@@ -1596,6 +1596,14 @@ impl Store {
         }
     }
 
+    /// The bookkeeping a commit's save does before it writes the file
+    /// ([`Store::finish_commit`]), for the measurement of a commit's time
+    /// (`engine::commit_timings`).
+    #[cfg(test)]
+    pub(crate) fn finish_commit_for_timings(&mut self, journal: &mut Journal) {
+        self.finish_commit(journal);
+    }
+
     /// Within a commit of a server script's record of `table`, count its
     /// container references as FileMaker Pro's op87 counts a client's
     /// (containers.md 5.1): a value the record holds now and did not

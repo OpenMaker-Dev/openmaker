@@ -182,6 +182,8 @@
 
 #[cfg(debug_assertions)]
 mod checking;
+#[cfg(test)]
+mod commit_timings;
 #[cfg(debug_assertions)]
 mod copies;
 #[cfg(debug_assertions)]
