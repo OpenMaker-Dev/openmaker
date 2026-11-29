@@ -342,7 +342,8 @@ impl<'a> Transaction<'a> {
     /// index's, `records::record_refusal`), and none of its own writes after
     /// them may be refused part way by a shape its writes left a moment
     /// before (an index node that reads as a value once a move took out its
-    /// last entry beside a length header: #1241's second review), as none
+    /// last entry beside a length header: the second review of
+    /// [#1241](https://github.com/OpenMaker-Dev/openmaker/pull/1241)), as none
     /// could be when the commit edited the store's tree in place. A node
     /// the file cannot hold fails the commit's save, which takes it back,
     /// as before. A removal is refused only at the root.

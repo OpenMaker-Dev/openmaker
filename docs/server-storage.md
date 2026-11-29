@@ -1449,10 +1449,10 @@ it checks the marks. That the counts leaf a commit writes is still the
 one it wrote before the counts were kept was compared, not proved: the
 commit oracle of
 [#1239](https://github.com/OpenMaker-Dev/openmaker/issues/1239)
-(`engine::tests::commit_oracle`) ran 10,000 seeds (120,000 operations,
+(`engine::tests::commit_oracle`) ran 20,000 seeds (240,000 operations,
 among them entries an upload left empty, swept and moved into) on `main`
 and on the change, with the same replies, trees, marks and files on both.
-The review of #1241 found the one case its first 96 seeds had missed, a
+The review of [#1241](https://github.com/OpenMaker-Dev/openmaker/pull/1241) found the one case its first 96 seeds had missed, a
 sweep that filled an entry left empty counting it twice, now counted once
 (`engine::tests::a_sweep_that_fills_an_empty_entry_counts_it_once`).
 
@@ -2336,7 +2336,8 @@ first, each with the test view's runs of its tests:
    length header leaves the index node reading as a value of length zero
    (`OwnedNode::assembled`); the entry it joins is put beneath it all the
    same, as when the commit edited the store's tree in place, where the
-   check refused it (#1241's second review). A record that a later
+   check refused it (the second review of
+   [#1241](https://github.com/OpenMaker-Dev/openmaker/pull/1241)). A record that a later
    record of the same commit, or a later commit, would write beneath
    such a node is refused by its own questions, as before. A node the
    file cannot hold fails the save, as before. What a commit's save did before

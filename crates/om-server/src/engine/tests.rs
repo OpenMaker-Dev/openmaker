@@ -4241,15 +4241,17 @@ fn a_value_without_a_key_marks_its_index_disagreeing() {
     }
 }
 
-/// The review of #1241, round 1: a sweep that fills an entry an upload left
-/// empty counts it once. Name's value and word indexes stored, the entries
-/// that hold record 1 alone made empty lists (as an op13 upload of each
-/// with its last record taken out leaves them), then record 1's Name
-/// changed in case only: the same keys, another text, so the commit sweeps
-/// the indexes, which disagree, and fills the empty entries again. The
-/// counts leaves are what the indexes hold, as before the counts were kept:
-/// (6, 6) and (12, 7); and the check of the commit's writes, on, counts
-/// each kept count again (`checking::counts_hold`).
+/// The review of
+/// [#1241](https://github.com/OpenMaker-Dev/openmaker/pull/1241), round 1:
+/// a sweep that fills an entry an upload left empty counts it once. Name's
+/// value and word indexes stored, the entries that hold record 1 alone made
+/// empty lists (as an op13 upload of each with its last record taken out
+/// leaves them), then record 1's Name changed in case only: the same keys,
+/// another text, so the commit sweeps the indexes, which disagree, and
+/// fills the empty entries again. The counts leaves are what the indexes
+/// hold, as before the counts were kept: (6, 6) and (12, 7); and the check
+/// of the commit's writes, on, counts each kept count again
+/// (`checking::counts_hold`).
 #[test]
 fn a_sweep_that_fills_an_empty_entry_counts_it_once() {
     let t = uint_segment(fixture::TABLE);
@@ -4315,14 +4317,16 @@ fn a_sweep_that_fills_an_empty_entry_counts_it_once() {
     assert_eq!((counts(0), counts(1)), ((6, 6), (12, 7)));
 }
 
-/// The second review of #1241 (P0): no write of a commit's own upkeep is
-/// refused by a shape the commit's writes left a moment before. Name's
-/// value index holds a length header `[00]` of zero beside the one entry,
-/// its only record's, and the record is moved to another key: taken out of
-/// its entry, it leaves the index node reading as a value of length zero
-/// (`OwnedNode::assembled`), and the entry it joins is put beneath that
-/// node all the same, as the commit edited the index node in place before
-/// it went through the transaction. The header stays as it was.
+/// The second review of
+/// [#1241](https://github.com/OpenMaker-Dev/openmaker/pull/1241) (P0): no
+/// write of a commit's own upkeep is refused by a shape the commit's writes
+/// left a moment before. Name's value index holds a length header `[00]` of
+/// zero beside the one entry, its only record's, and the record is moved to
+/// another key: taken out of its entry, it leaves the index node reading as
+/// a value of length zero (`OwnedNode::assembled`), and the entry it joins
+/// is put beneath that node all the same, as the commit edited the index
+/// node in place before it went through the transaction. The header stays
+/// as it was.
 #[test]
 fn a_move_out_of_the_last_entry_beside_a_length_header_is_written() {
     let t = uint_segment(fixture::TABLE);
@@ -5299,7 +5303,8 @@ fn seeded_step(kind: usize, file: &Hosted, reserved: Option<&[u8]>) -> Option<(S
         27 => Operation::SaveFile,
         // A server script's deletion of record 1, whose photo it releases
         // in the library, under every shape the library's sites take (the
-        // review of #1241, round 1).
+        // review of https://github.com/OpenMaker-Dev/openmaker/pull/1241,
+        // round 1).
         29 => {
             node_at(file, &record(1))?;
             Operation::CommitScriptRecords(CommitScriptRecords {
