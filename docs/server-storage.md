@@ -5504,7 +5504,10 @@ hand and fails with the plant in. The plants:
 - a passed-over copy with no whole batch after the marker whose mark is
   removed with no record and no fence (the sign check);
 - a repair recorded only after the start's first answer has gone out
-  (the record check, at that answer);
+  (the record check, at that answer: 76 seeds of 240; in 5 more the
+  member starts again before answering anyone, the late record never
+  comes, and only the fence kept check sees it, which counts as not found
+  by the plant's own check);
 - a record cleared by a start that finds no sign (the fence kept check);
 - an unreadable end that fences its own start and is never recorded (the
   record check at the member's first answer, or, when it starts again
