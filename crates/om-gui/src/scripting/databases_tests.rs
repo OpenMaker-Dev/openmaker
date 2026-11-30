@@ -3617,3 +3617,40 @@ fn a_script_its_set_gives_no_access_is_refused_however_it_runs() {
     c.run();
     assert_eq!(c.result(), "9|");
 }
+
+#[test]
+fn a_runnable_scripts_abort_poll_defers_queued_display_relationship_reads() {
+    use om_data::host::{CalcCancel, CalcNeed};
+
+    let mut c = Client::new(vec![exit("\"finished\"")], vec![]);
+    c.server.lock().unwrap().related = true;
+    let need = CalcNeed::Related {
+        from: 5,
+        record: 1,
+        to: 90,
+    };
+    c._keep_jobs
+        .send(Job {
+            epoch: 1,
+            window: 1,
+            ctx: Default::default(),
+            request: Request::CalcData {
+                needs: vec![need.clone()],
+                cancel: CalcCancel::default(),
+            },
+        })
+        .unwrap();
+    c.run();
+
+    assert_eq!(c.result(), "finished");
+    let response = c
+        .events
+        .try_iter()
+        .find_map(|response| match response.reply {
+            worker::Reply::CalcData { needs, result } => Some((needs, result)),
+            _ => None,
+        });
+    let (needs, result) = response.expect("an answer so paint can request the data again");
+    assert_eq!(needs, [need]);
+    assert!(result.unwrap().superseded);
+}

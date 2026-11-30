@@ -793,6 +793,12 @@ Browse shows no authoring part tabs or object kind captions.
 - A window asks its provider for what its calculations lack once per
   frame, all of it in one request. The request carries the window's token
   for its current layout, page revision, view and found set.
+  - While a script is executing, the window defers display reads of
+    related sets until the script pauses, waits at a dialog, or finishes.
+    The next paint asks for the relationships of the window it then shows.
+    This keeps a display scan out of the script worker's abort poll. A
+    calculation evaluated by the script still runs as part of its step
+    ([#1245](https://github.com/OpenMaker-Dev/openmaker/issues/1245)).
   - The found set counts as changed after every find, omit or sort that
     replaced it, also one that keeps its counts.
   - When any of them changes, or the window's file closes, the token is
