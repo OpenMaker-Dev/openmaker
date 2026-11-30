@@ -1499,7 +1499,28 @@ fn desktop_open_file_close_peer_leaves_caller_and_reopen_has_fresh_variables() {
         ],
         vec![var("$$mark", "\"old\""), exit("$$mark")],
     );
+    let events = std::mem::replace(&mut c.events, mpsc::channel().1);
+    let jobs = std::mem::replace(&mut c._keep_jobs, mpsc::channel().0);
+    let preflight = std::thread::spawn(move || loop {
+        let response = events
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .unwrap();
+        if let worker::Reply::Script(ScriptEvent::CheckCloseFile { id, .. }) = response.reply {
+            jobs.send(Job {
+                epoch: response.epoch,
+                window: response.window,
+                ctx: Default::default(),
+                request: Request::Answer {
+                    prompt: id,
+                    answer: crate::scripting::Answer::CloseFile(Ok(())),
+                },
+            })
+            .unwrap();
+            break;
+        }
+    });
     c.run();
+    preflight.join().unwrap();
     assert_eq!(c.result(), "Root|0");
     assert_eq!(c.files.peers.len(), 1);
     let id = *c.files.peers.keys().next().unwrap();
