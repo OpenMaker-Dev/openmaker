@@ -99,6 +99,32 @@ after Commit and position 3 after the script ended and after reopen.
 The measurement does not locate the reorder within that interval.
 [Native comparison](https://github.com/OpenMaker-Dev/openmaker/issues/1210#issuecomment-7232048701)
 
+### Date Self with a same-table Date dependency
+
+In a local English MDY FileMaker Pro 26.1.1 file, the unindexed,
+single-repetition Date `EventDate` had no validation and used replacing
+auto-entry (`0x00000088`). Its calculation was
+`Case ( IsEmpty ( Self ) ; Get ( CurrentDate ) ; Self < ReferenceDate ; ReferenceDate ; 1 ; Self )`.
+`ReferenceDate` was an ordinary unindexed Date on the same occurrence.
+
+- New Record stored today's date in `EventDate` while `ReferenceDate`
+  was empty. A Note-only write and Commit kept the default.
+- With yesterday in `ReferenceDate`, Set Field raised an earlier
+  `EventDate` to yesterday, kept an equal or later date, and restored
+  today on clear. In Browse, the earlier text and the clear stayed in
+  the editor until Tab. The calculated value was visible with the
+  record still open and persisted at commit.
+- Changing `ReferenceDate` to tomorrow on a committed row with an
+  earlier `EventDate` raised `EventDate` to tomorrow in the same Set
+  Field. Clearing `ReferenceDate` and changing only Note kept that
+  `EventDate`. In a second fixture `ReferenceDate` itself used the
+  replacing current-date clamp above. Setting it to a future date
+  produced today in both fields immediately.
+
+All sampled script steps returned 0. Closed-file inspection confirmed
+the final Date cells. The comparison covers unsorted local records and
+this one dependency. [Native comparison and closed-file evidence](https://github.com/OpenMaker-Dev/openmaker/issues/1217#issuecomment-7266203567)
+
 ### Self in an ordinary Number field
 
 FileMaker Pro 26.1.1 [measured the `Self` token](https://github.com/OpenMaker-Dev/openmaker/issues/1059)
