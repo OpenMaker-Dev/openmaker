@@ -3012,6 +3012,24 @@ impl<'a> WorkerHost<'a> {
         }
     }
 
+    /// Whether a named insert would lose the identity of a related record.
+    /// A global aliases the same session value through either occurrence.
+    fn related_insert(&mut self, field: FieldRef) -> bool {
+        self.s.file.window.state.mode != Mode::Find
+            && self.is_related(field.occurrence)
+            && self
+                .schema()
+                .and_then(|schema| schema.field(field.occurrence, field.field))
+                .is_some_and(|def| !def.global)
+    }
+
+    fn named_insert_target(&mut self, field: Option<FieldRef>) -> HostResult<String> {
+        if field.is_some_and(|field| self.related_insert(field)) {
+            return Err(HostError::Unsupported);
+        }
+        self.target_name(field)
+    }
+
     fn set_named(&mut self, name: &str, text: String) -> HostResult {
         let (window, provider) = self.wp();
         window.set(provider, name, text, false).map_err(data_error)
@@ -5192,6 +5210,19 @@ impl Fields for WorkerHost<'_> {
     /// point follows it; the field is being typed into until it is left.
     fn insert(&mut self, target: InsertTarget, value: Value) -> HostResult {
         let name = self.target_name(target.field)?;
+        if let Some(field) = target.field.filter(|&field| self.related_insert(field)) {
+            // An entire text replacement needs no selection or text read
+            // from the layout's editor. Partial insertion must first know
+            // the target row's value and selection.
+            if self.s.file.window.state.mode != Mode::Browse
+                || !target.select_all
+                || matches!(value, Value::Container(_))
+                || self.is_container_field(&name)
+            {
+                return Err(HostError::Unsupported);
+            }
+            return self.replace_related_text(field, &value);
+        }
         if matches!(value, Value::Container(_))
             && self.s.file.window.state.mode == Mode::Browse
             && self.is_container_field(&name)
@@ -5244,7 +5275,7 @@ impl Fields for WorkerHost<'_> {
     }
 
     fn insert_from(&mut self, target: InsertTarget, last_visited: bool) -> HostResult {
-        let name = self.target_name(target.field)?;
+        let name = self.named_insert_target(target.field)?;
         if self.s.file.window.state.mode == Mode::Browse && self.is_container_field(&name) {
             return Err(ErrorCode::UNAVAILABLE.into());
         }
@@ -5279,7 +5310,7 @@ impl Fields for WorkerHost<'_> {
     }
 
     fn clipboard(&mut self, op: Clipboard, target: InsertTarget) -> HostResult {
-        let name = self.target_name(target.field)?;
+        let name = self.named_insert_target(target.field)?;
         // The text clipboard carries raw field strings, not owned
         // container values. Refuse transfers until it preserves those
         // values and acquires a reference for every pasted target.
@@ -5484,7 +5515,7 @@ impl WorkerHost<'_> {
     /// the field) or replaces the contents with "Select entire contents".
     /// Cancel is error 1.
     fn insert_from_index(&mut self, target: InsertTarget) -> HostResult {
-        let name = self.target_name(target.field)?;
+        let name = self.named_insert_target(target.field)?;
         let layout = self
             .s
             .file
@@ -6315,7 +6346,7 @@ impl Network for WorkerHost<'_> {
         let into = match request.target {
             None => om_url::Into::Variable,
             Some(target) => {
-                let name = self.target_name(target.field)?;
+                let name = self.named_insert_target(target.field)?;
                 if self.is_container_field(&name) {
                     om_url::Into::Container
                 } else {
