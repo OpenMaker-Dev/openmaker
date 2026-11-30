@@ -392,8 +392,8 @@ allows calculation results as match fields and requires the related-side
 match field to be indexable. Its
 [Relookup Field Contents help](https://help.claris.com/en/pro-help/content/relookup-field-contents.html)
 says that, when the matching value is calculated, a relookup targets an
-editable input of that calculation. This documents calculated matching,
-not the timing of automatic lookups during creation or an input edit.
+editable input of that calculation. See the [stored Number-key trial](#text-to-date-lookup-over-stored-number-calculations)
+for New Record and scripted Relookup using a literal calculation key.
 
 **Relookup from the Records menu (documented, unmeasured).** Claris's
 [lookups help](https://help.claris.com/en/pro-help/content/lookups.html):
@@ -565,9 +565,35 @@ relationship with "If no exact match: Use" selected
 
 Unmeasured for this option: explicit clear with a blank fallback, a replacing
 `Get ( UUID )` match key, hosting, imports and other field types. More generally,
-copying the next lower or higher value, container fields, Relookup Field
-Contents, which of several matches an unsorted relationship gives, and
-additional scripted and import cases remain unmeasured here.
+copying the next lower or higher value, container fields, unsorted match
+order beyond the cases observed, and additional scripted and import cases
+remain unmeasured here.
+
+### Text-to-Date lookup over stored Number calculations
+
+In local English MDY FileMaker Pro 26.1.1, one unsorted equality joined
+two stored, value-indexed Number calculations returning `1`. Their option
+words were `0x80080000` and `0x80080020`. The Date target had `0x80000400`
+and lookup bytes `00 00` for no copy on miss and skip empty source.
+
+- At New Record, the local key already read `1`. With no related row or
+  an empty source, the target stayed blank. With two matching rows
+  inserted in order, the relationship and the lookup both read the first
+  row in this trial. The copied result was visible before any Set Field
+  or Commit.
+- With one source row, `2/3/24` was stored as `02/03/2024` in this file's
+  date format. `not-a-date` was stored verbatim. The closed Date index
+  held numeric keys for valid dates, `feff` for invalid text, and `01`
+  for rows with no Date cell. The Number index keyed `1` as `800120`.
+- Changing the source and then editing only the destination's Note kept
+  the old copy. Scripted Relookup Field Contents with the calculation key
+  focused prompted for all five records in the found set. Confirmation
+  kept existing copies with an empty source. With a nonempty source it
+  refreshed all five cells and their Date index in the closed file.
+
+The measured script steps returned 0. Other calculation expressions,
+relationship sort orders and hosted writes were outside the trial.
+[Native comparison and closed-file evidence](https://github.com/OpenMaker-Dev/openmaker/issues/1213#issuecomment-7266203324)
 
 ## Reading a global from an unrelated table
 
