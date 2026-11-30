@@ -38,6 +38,11 @@ use om_layout::{FieldSpec, LayoutObject};
 use crate::document::DocumentState;
 use crate::session::{RenderState, Session};
 
+/// Relationship reads can fall back to downloading the target table.
+pub(crate) fn reads_relationship(need: &CalcNeed) -> bool {
+    matches!(need, CalcNeed::Related { .. } | CalcNeed::RelatedIds { .. })
+}
+
 /// A passive portal row. Its layout record stays the calculation context;
 /// fields in the portal occurrence read this related record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1413,6 +1418,16 @@ impl Calculations {
             self.requested.remove(need);
         }
         self.wanted.get_mut().extend(needs);
+    }
+
+    /// The provider worker is running a script. If a relationship is
+    /// still needed when the script yields the window, paint asks again
+    /// using the layout and record shown then.
+    pub fn defer_relationship_reads(&mut self) -> bool {
+        let wanted = self.wanted.get_mut();
+        let count = wanted.len();
+        wanted.retain(|need| !reads_relationship(need));
+        wanted.len() < count
     }
 
     /// What to ask the provider for now.

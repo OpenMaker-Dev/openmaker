@@ -500,6 +500,26 @@ impl<'a> WorkerHost<'a> {
                     self.s.deferred = Some(job);
                     return None;
                 }
+                Request::CalcData { needs, .. }
+                    if wait_for.is_none() && needs.iter().any(crate::calc::reads_relationship) =>
+                {
+                    // A request queued as the script resumed (or left a
+                    // dialog) may already be in the channel. Let paint
+                    // ask again when the script next waits or finishes.
+                    let sent = self.responses.send(Response {
+                        epoch: job.epoch,
+                        window: job.window,
+                        reply: Reply::CalcData {
+                            needs,
+                            result: Box::new(Ok(CalcData::superseded())),
+                        },
+                    });
+                    if sent.is_err() {
+                        self.s.interrupted = true;
+                        return None;
+                    }
+                    job.ctx.request_repaint();
+                }
                 request => {
                     let file = self.s.file.id;
                     let Some(target) = self.files.owner(&self.s.file, job.window) else {
