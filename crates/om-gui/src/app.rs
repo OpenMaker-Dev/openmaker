@@ -2452,6 +2452,7 @@ impl OpenMakerApp {
                                 content::LayoutPanels {
                                     inspector: self.w.inspector,
                                     objects: self.w.objects,
+                                    closing: self.script.closing_peer == Some(self.w.file_id),
                                 },
                                 (
                                     &placeable,
@@ -3566,6 +3567,10 @@ impl OpenMakerApp {
             },
             _ => return false,
         };
+        self.has_unsaved_layouts(file)
+    }
+
+    fn has_unsaved_layouts(&self, file: Option<u64>) -> bool {
         self.docs().any(|doc| {
             doc.session.is_some()
                 && file.is_none_or(|file| doc.file_id == file)
@@ -7196,6 +7201,7 @@ impl OpenMakerApp {
                 Err(PollError::Stopped) => {
                     if !self.worker_stopped {
                         self.worker_stopped = true;
+                        self.script.closing_peer = None;
                         // No answer will come for what waits on one.
                         self.part_setup = None;
                         // Hidden windows too, which Quit counts.
