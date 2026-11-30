@@ -12,6 +12,7 @@ use om_data::scripts::save_records::Format as SaveFormat;
 
 use crate::app::{shortcuts, steps, Action, EditCommand, FindState, Mode, ViewMode};
 use crate::file_history::{Change, History, SavedFile, Tab};
+use crate::layout_canvas::DraftEdit;
 use crate::session::Session;
 use crate::theme;
 use crate::widgets::{menu_item, menu_separator, submenu};
@@ -35,6 +36,7 @@ pub(crate) struct MenuContext<'a> {
     pub home: bool,
     pub find: &'a FindState,
     pub toolbar: bool,
+    pub toolbar_toggle_available: bool,
     pub formatting: bool,
     pub inspector: bool,
     pub objects: bool,
@@ -102,12 +104,24 @@ pub(crate) struct MenuContext<'a> {
     /// Layout mode has a field placed with the Field tool and not yet
     /// saved (Save Layout, Revert Layout).
     pub layout_edit: bool,
+    /// A draft or a redo branch can be discarded explicitly.
+    pub layout_revert: bool,
+    pub layout_history: (bool, bool),
+    /// The active Layout mode tool can take Edit > Select All.
+    pub layout_select_all: bool,
     /// Layout mode has an object selected that can be deleted (Edit >
     /// Clear).
     pub layout_delete: bool,
     /// How many of Layout mode's selected objects Arrange's Align,
     /// Distribute and Resize To apply to.
     pub layout_arrange: usize,
+    /// Insert > Part... can open Part Definition now: the layout is read,
+    /// holds no unsaved change, nothing is with the host, and it lacks a
+    /// kind of part Part Definition adds (`OpenMakerApp::can_insert_part`).
+    pub insert_part: bool,
+    /// Insert > Field... can add an edit box now
+    /// (`OpenMakerApp::can_insert_field`).
+    pub insert_field: bool,
 }
 
 impl MenuContext<'_> {
@@ -601,15 +615,28 @@ fn edit_menu(rows: &mut dyn MenuRows, context: &MenuContext<'_>, actions: &mut V
     // Undo, Redo, Clear and Select All change the record's own field's
     // text here; a portal row's editor takes only its keys.
     let own = text && context.own_field;
-    let (undo, redo) = context.field_undo;
-    let (undo, redo) = (own && undo, own && redo);
+    let layout = context.mode == Mode::Layout;
+    let (undo, redo) = if layout {
+        context.layout_history
+    } else {
+        let (undo, redo) = context.field_undo;
+        (own && undo, own && redo)
+    };
     let undo_label = if undo { "Undo" } else { "Can't Undo" };
-    if rows.item(undo_label, command(CMD, Key::Z), false, undo) {
-        actions.push(Action::EditField(EditCommand::Undo));
+    if rows.item(undo_label, Some(shortcuts::UNDO), false, undo) {
+        actions.push(if layout {
+            Action::EditLayoutDraft(DraftEdit::Undo)
+        } else {
+            Action::EditField(EditCommand::Undo)
+        });
     }
     let redo_label = if redo { "Redo" } else { "Can't Redo" };
-    if rows.item(redo_label, command(SHIFT_CMD, Key::Z), false, redo) {
-        actions.push(Action::EditField(EditCommand::Redo));
+    if rows.item(redo_label, Some(shortcuts::REDO), false, redo) {
+        actions.push(if layout {
+            Action::EditLayoutDraft(DraftEdit::Redo)
+        } else {
+            Action::EditField(EditCommand::Redo)
+        });
     }
     rows.separator();
     if rows.item("Cut", command(CMD, Key::X), false, text) {
@@ -644,7 +671,17 @@ fn edit_menu(rows: &mut dyn MenuRows, context: &MenuContext<'_>, actions: &mut V
         });
     }
     rows.separator();
-    if rows.item("Select All", command(CMD, Key::A), false, own) {
+    if context.mode == Mode::Layout {
+        if rows.keyed_item(
+            om_data::layout_selection::ID,
+            om_data::layout_selection::LABEL,
+            Some(shortcuts::SELECT_ALL),
+            false,
+            context.layout_select_all,
+        ) {
+            actions.push(Action::SelectAllLayoutObjects);
+        }
+    } else if rows.item("Select All", Some(shortcuts::SELECT_ALL), false, own) {
         actions.push(Action::EditField(EditCommand::SelectAll));
     }
     rows.separator();
@@ -677,7 +714,7 @@ fn view_menu(rows: &mut dyn MenuRows, context: &MenuContext<'_>, actions: &mut V
         "Status Toolbar",
         Some(shortcuts::STATUS_TOOLBAR),
         open && context.toolbar,
-        open,
+        open && context.toolbar_toggle_available,
     ) {
         actions.push(Action::ToggleToolbar);
     }
@@ -729,6 +766,10 @@ fn view_menu(rows: &mut dyn MenuRows, context: &MenuContext<'_>, actions: &mut V
 /// stores for each is not measured, containers.md "Desktop menus and file
 /// dialogs").
 fn insert_menu(rows: &mut dyn MenuRows, context: &MenuContext<'_>, actions: &mut Vec<Action>) {
+    if context.mode == Mode::Layout {
+        layout_insert_menu(rows, context, actions);
+        return;
+    }
     // Editing only and Minimum leave both out (FileMaker Pro 26.0.3,
     // #651's reading).
     let insert = context.container_insert && context.full_menus();
@@ -791,6 +832,93 @@ fn insert_menu(rows: &mut dyn MenuRows, context: &MenuContext<'_>, actions: &mut
             actions.push(Action::Step(step, 0));
         }
     }
+}
+
+/// Layout mode's Insert menu: FileMaker Pro 26.1.1's items, titles, order,
+/// submenus and shortcuts (re/client-ui.md, "Layout mode's Insert menu").
+/// Part... opens Part Definition, as the Part tool does; the other items
+/// are shown but not offered yet.
+fn layout_insert_menu(
+    rows: &mut dyn MenuRows,
+    context: &MenuContext<'_>,
+    actions: &mut Vec<Action>,
+) {
+    // A long menu: in a short window it scrolls, as the Scripts menu does.
+    rows.scrolled(&mut |rows| layout_insert_rows(rows, context, actions));
+}
+
+fn layout_insert_rows(
+    rows: &mut dyn MenuRows,
+    context: &MenuContext<'_>,
+    actions: &mut Vec<Action>,
+) {
+    let alt_cmd = |key| command(CMD.plus(Modifiers::ALT), key);
+    if rows.item("Field...", None, false, context.insert_field) {
+        actions.push(Action::InsertField);
+    }
+    if rows.item("Part...", None, false, context.insert_part) {
+        actions.push(Action::InsertPart(None));
+    }
+    rows.separator();
+    // The submenus open on their items, none offered yet.
+    for (submenu, items) in [
+        (
+            "Graphic Object",
+            &["Text", "Line", "Rectangle", "Rounded Rectangle", "Oval"][..],
+        ),
+        (
+            "Field/Control",
+            &[
+                "Edit Box",
+                "Drop-down List",
+                "Pop-up Menu",
+                "Checkbox Set",
+                "Radio Button Set",
+                "Drop-down Calendar",
+                "Concealed Edit Box",
+            ][..],
+        ),
+    ] {
+        rows.submenu(submenu, true, &mut |rows| {
+            for item in items {
+                pending(rows, item, None);
+            }
+        });
+    }
+    for label in [
+        "Portal...",
+        "Tab Control...",
+        "Slide Control",
+        "Web Viewer...",
+        "Chart...",
+        "Button",
+        "Popover Button",
+        "Button Bar",
+    ] {
+        pending(rows, label, None);
+    }
+    rows.separator();
+    pending(rows, "Picture...", None);
+    rows.separator();
+    pending(rows, "Current Date", None);
+    pending(rows, "Current Time", command(CMD, Key::Semicolon));
+    pending(rows, "Current User Name", command(SHIFT_CMD, Key::N));
+    rows.separator();
+    for label in [
+        "Date Symbol",
+        "Time Symbol",
+        "User Name Symbol",
+        "Page Number Symbol",
+        "Record Number Symbol",
+        "Other Symbol...",
+    ] {
+        pending(rows, label, None);
+    }
+    rows.separator();
+    pending(rows, "Merge Field...", alt_cmd(Key::M));
+    pending(rows, "Merge Variable", None);
+    rows.separator();
+    pending(rows, "Layout Calculation...", command(SHIFT_CMD, Key::C));
 }
 
 fn format_menu(rows: &mut dyn MenuRows) {
@@ -1088,7 +1216,7 @@ fn layouts_menu(rows: &mut dyn MenuRows, context: &MenuContext<'_>, actions: &mu
     ) {
         actions.push(Action::SaveLayout);
     }
-    if rows.item("Revert Layout", None, false, context.layout_edit) {
+    if rows.item("Revert Layout", None, false, context.layout_revert) {
         actions.push(Action::RevertLayout);
     }
 }

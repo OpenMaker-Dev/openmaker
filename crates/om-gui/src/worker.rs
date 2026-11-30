@@ -115,6 +115,9 @@ pub(crate) enum Request {
     PlaceLayoutButton(om_data::layout_placement::LayoutButtonPlacement),
     /// Save Layout: place a portal (`DataProvider::place_layout_portal`).
     PlaceLayoutPortal(om_data::layout_placement::LayoutPortalPlacement),
+    /// Save Layout: place a web viewer
+    /// (`DataProvider::place_layout_web_viewer`).
+    PlaceLayoutWebViewer(om_data::layout_placement::LayoutWebViewerPlacement),
     /// Save Layout: place a text on its own
     /// (`DataProvider::place_layout_text`).
     PlaceLayoutText(om_data::layout_placement::LayoutTextPlacement),
@@ -128,12 +131,14 @@ pub(crate) enum Request {
     },
     RenderLayout {
         layout_id: u32,
+        scripted: bool,
     },
     LayoutGeometry {
         layout_id: u32,
     },
     RecordCapabilities {
         layout_id: u32,
+        scripted: bool,
     },
     /// Where the window starts on the layout's table: the record a local
     /// file was closed on (`DataProvider::take_saved_position`). Asked
@@ -459,6 +464,7 @@ pub(crate) enum Reply {
     LayoutTextSet(Result<om_data::layout_objects::FramedObjects, DataError>),
     LayoutButtonPlaced(Result<om_data::layout_placement::PlacedLayoutButton, DataError>),
     LayoutPortalPlaced(Result<om_data::layout_placement::PlacedLayoutPortal, DataError>),
+    LayoutWebViewerPlaced(Result<om_data::layout_placement::PlacedLayoutWebViewer, DataError>),
     LayoutTextPlaced(Result<om_data::layout_placement::PlacedLayoutText, DataError>),
     ObjectsFramed(Result<om_data::layout_objects::FramedObjects, DataError>),
     ObjectsDeleted(Result<om_data::layout_objects::DeletedObjects, DataError>),
@@ -633,6 +639,7 @@ impl Reply {
             Reply::LayoutTextSet(r) => r.as_ref().err(),
             Reply::LayoutButtonPlaced(r) => r.as_ref().err(),
             Reply::LayoutPortalPlaced(r) => r.as_ref().err(),
+            Reply::LayoutWebViewerPlaced(r) => r.as_ref().err(),
             Reply::LayoutTextPlaced(r) => r.as_ref().err(),
             Reply::ObjectsFramed(r) => r.as_ref().err(),
             Reply::ObjectsDeleted(r) => r.as_ref().err(),
@@ -1351,6 +1358,9 @@ fn answer(
         Request::PlaceLayoutPortal(place) => {
             Reply::LayoutPortalPlaced(contain(provider, |p| p.place_layout_portal(place)))
         }
+        Request::PlaceLayoutWebViewer(place) => {
+            Reply::LayoutWebViewerPlaced(contain(provider, |p| p.place_layout_web_viewer(place)))
+        }
         Request::PlaceLayoutText(place) => {
             Reply::LayoutTextPlaced(contain(provider, |p| p.place_layout_text(place)))
         }
@@ -1368,17 +1378,31 @@ fn answer(
             token,
             result: contain(provider, |p| p.value_list_catalog()),
         },
-        Request::RenderLayout { layout_id } => Reply::RenderLayout {
+        Request::RenderLayout {
             layout_id,
-            result: Box::new(contain(provider, |p| p.render_layout(layout_id))),
+            scripted,
+        } => Reply::RenderLayout {
+            layout_id,
+            result: Box::new(contain(provider, |p| {
+                if scripted {
+                    p.render_script_layout(layout_id)
+                } else {
+                    p.render_layout(layout_id)
+                }
+            })),
         },
         Request::LayoutGeometry { layout_id } => Reply::LayoutGeometry {
             layout_id,
             result: contain(provider, |p| p.layout_geometry(layout_id)),
         },
-        Request::RecordCapabilities { layout_id } => Reply::RecordCapabilities {
+        Request::RecordCapabilities {
             layout_id,
-            result: contain(provider, |p| p.record_capabilities(layout_id)),
+            scripted,
+        } => Reply::RecordCapabilities {
+            layout_id,
+            result: contain(provider, |p| {
+                p.record_capabilities_for_layout(layout_id, scripted)
+            }),
         },
         Request::SavedPosition { layout_id } => Reply::SavedPosition {
             layout_id,

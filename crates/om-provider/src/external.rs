@@ -124,9 +124,11 @@ const MAX_PATHS: usize = 16;
 /// Open statuses meaning the host does not have the file: 0x4fb5,
 /// FileMaker's `kFileNotFound`, which FileMaker Server answers for a file it
 /// does not host (network-protocol.md 5.5) and OpenMaker Server answers
-/// since #914 of github.com/OpenMaker-Dev/openmaker; and 4, which OpenMaker
-/// Server answers for a hosted file it is not serving (closing, closed or
-/// opening) and answered for a missing name before #914.
+/// since #914 of github.com/OpenMaker-Dev/openmaker, for a closed hosted
+/// file too since #939 there, as FileMaker Server answers it; and 4, which
+/// OpenMaker Server answers for a hosted file that is closing or opening,
+/// and answered for a missing name before #914 and for a closed file before
+/// #939.
 const NOT_HOSTED: [u16; 2] = [4, 0x4fb5];
 
 /// Keep a bounded alert while counting problems omitted from it.
@@ -537,6 +539,9 @@ pub(crate) struct ExternalFiles {
     /// Where the opened file's additional certificate authority is trusted
     /// ([`crate::NativeProvider::with_ca_scope`]).
     ca_scope: Option<(String, u16)>,
+    /// The certificates the user permitted, each for its host and port
+    /// ([`crate::NativeProvider::with_permitted_certificate`]).
+    permits: Vec<crate::Permit>,
     files: Vec<RelatedFile>,
     /// What went wrong opening each file that could not be, by
     /// [`Target::key`]: it is not tried again until the file is reopened.
@@ -608,6 +613,11 @@ pub(crate) struct ExternalFiles {
     /// The opened file's occurrences of other files' tables, as of the last
     /// [`Self::hydrate`].
     root_bindings: Vec<Binding>,
+    /// Local variable-backed occurrences wait for their first read. Once
+    /// a source opens successfully, its binding stays for the session.
+    variable_occurrences: BTreeMap<u64, String>,
+    variable_targets: BTreeMap<u64, Target>,
+    file_variables: std::sync::Arc<om_data::calc::eval::Variables>,
     /// Each imported occurrence (client-only id): its file's index in
     /// [`Self::files`] and its id there, as of the last [`Self::hydrate`].
     imported: BTreeMap<u64, (usize, u64)>,
@@ -714,10 +724,47 @@ impl ExternalFiles {
         Path::new(&self.root).parent().map(Path::to_path_buf)
     }
 
+    pub(crate) fn set_file_variables(&mut self, variables: &om_data::calc::eval::Variables) {
+        if self.local.is_some() && self.file_variables.revision() != variables.revision() {
+            self.file_variables = std::sync::Arc::new(variables.clone());
+            self.read
+                .retain(|occurrence| !self.variable_occurrences.contains_key(occurrence));
+        }
+    }
+
+    pub(crate) fn file_variables(&self) -> om_data::rules::WriteFileVariables {
+        om_data::rules::WriteFileVariables::new(std::sync::Arc::clone(&self.file_variables))
+    }
+
+    pub(crate) fn local_source_variable(&self, name: &str) -> Option<&str> {
+        use om_data::calc::Value;
+        let Value::Text(value) = self.file_variables.get(name, 1)? else {
+            return None;
+        };
+        (!value.as_str().is_empty()).then(|| value.as_str())
+    }
+
+    pub(crate) fn unset_variable_source(&self, occurrence: u64) -> bool {
+        self.variable_occurrences
+            .get(&occurrence)
+            .is_some_and(|name| {
+                self.file_variables
+                    .get(name, 1)
+                    .is_none_or(om_data::calc::Value::is_empty)
+            })
+    }
+
     /// Whether a related file named `name` (with or without `.fmp12`, any
     /// case) is open beside a file opened from this computer. A family has
     /// one file of a name open (local.rs).
     pub fn has_local_file(&self, name: &str) -> bool {
+        if !om_data::file_refs::is_plain_name(name) {
+            let path = self
+                .local_folder()
+                .and_then(|folder| om_data::file_refs::local_database_path(name, &folder))
+                .and_then(|path| path.canonicalize().ok());
+            return path.is_some() && self.files.iter().any(|file| file.path == path);
+        }
         let key = hosted_key(name);
         self.files.iter().any(|file| {
             file.path
@@ -824,9 +871,30 @@ impl ExternalFiles {
         self.ca_scope = scope;
     }
 
-    /// Whether related files open only when something reads them.
+    /// A related file on a host with a certificate the user permitted
+    /// accepts it there, and only there.
+    pub(crate) fn set_permits(&mut self, permits: Vec<crate::Permit>) {
+        self.permits = permits;
+    }
+
+    /// Whether any related files wait until something reads them.
     pub fn on_demand(&self) -> bool {
-        self.on_demand
+        self.on_demand || !self.variable_occurrences.is_empty()
+    }
+
+    /// A local variable source needs the root schema kept for its first read.
+    pub fn has_local_variable_sources(&self, catalog: &Catalog, tree: &KeyTree<'_>) -> bool {
+        let mut seen = BTreeSet::new();
+        self.local.is_some()
+            && catalog
+                .table_occurrences
+                .iter()
+                .filter_map(|occurrence| occurrence.reference())
+                .any(|(source, _)| {
+                    source != 0
+                        && seen.insert(source)
+                        && matches!(source_files(tree, source, None), SourcePaths::Variable(_))
+                })
     }
 
     /// Ask for the files `schema`'s occurrences `occurrences` show (the
@@ -840,13 +908,16 @@ impl ExternalFiles {
         schema: &CalcSchema,
         occurrences: impl IntoIterator<Item = u64>,
     ) -> bool {
-        if !self.on_demand {
+        if !self.on_demand() {
             return false;
         }
         let mut more = false;
         let mut demand = Vec::new();
         let mut truncated = false;
         for occurrence in occurrences {
+            if !self.on_demand && !self.variable_occurrences.contains_key(&occurrence) {
+                continue;
+            }
             if !self.recovery_topology_incomplete {
                 if demand.len() < MAX_SOURCES {
                     demand.push(occurrence);
@@ -875,7 +946,11 @@ impl ExternalFiles {
                 more = true;
                 continue;
             }
-            if schema.is_pending(occurrence) {
+            if self.variable_occurrences.contains_key(&occurrence)
+                && schema.external_occurrence(occurrence).is_some()
+            {
+                more |= self.read.insert(occurrence);
+            } else if schema.is_pending(occurrence) {
                 let binding = match self.imported.get(&occurrence) {
                     Some(&(file, own)) => self
                         .files
@@ -1083,6 +1158,9 @@ impl ExternalFiles {
         self.routes.clear();
         self.owner_plans.get_mut().clear();
         self.resolved.clear();
+        self.variable_targets.clear();
+        self.variable_occurrences.clear();
+        self.file_variables = Default::default();
         self.failed.clear();
         self.not_hosted.clear();
         self.refused.clear();
@@ -1181,8 +1259,9 @@ impl ExternalFiles {
             return Err(error);
         }
         let config = crate::scoped_config(config, self.ca_scope.as_ref(), &auth.host, auth.port);
+        let permitted = crate::permitted_for(&self.permits, &auth.host, auth.port);
         let loaded = load(
-            &config,
+            (&config, &permitted),
             &auth,
             self.local.as_ref(),
             self.keepalive,
@@ -1509,7 +1588,84 @@ impl ExternalFiles {
             .endpoint
             .as_ref()
             .map(|(host, port)| (host.as_str(), *port));
-        let root_bindings = bindings(catalog, tree, folder.as_deref(), endpoint, &root_name);
+        let mut root_bindings = bindings(catalog, tree, folder.as_deref(), endpoint, &root_name);
+        let mut variable_targets = BTreeMap::new();
+        let mut variable_warnings = Warnings::default();
+        self.variable_occurrences.clear();
+        if let Some(folder) = &folder {
+            let mut variables = BTreeMap::new();
+            let occurrences: Vec<_> = catalog
+                .table_occurrences
+                .iter()
+                .filter_map(|occurrence| {
+                    let (source, table) = occurrence.reference().filter(|(id, _)| *id != 0)?;
+                    let variable = variables.entry(source).or_insert_with(|| {
+                        match source_files(tree, source, None) {
+                            SourcePaths::Variable(name) => Some(name),
+                            _ => None,
+                        }
+                    });
+                    variable.is_some().then_some((occurrence, source, table))
+                })
+                .collect();
+            let demanded: BTreeSet<_> = occurrences
+                .iter()
+                .filter_map(|(occurrence, source, _)| {
+                    self.read.contains(&occurrence.id).then_some(*source)
+                })
+                .collect();
+            for (occurrence, source, table) in occurrences {
+                let variable = variables[&source].as_deref().expect("variable source");
+                self.variable_occurrences
+                    .insert(occurrence.id, variable.to_owned());
+                let target = if let Some(target) = self.variable_targets.get(&source) {
+                    Some(target)
+                } else if !demanded.contains(&source) {
+                    schema.set_pending(occurrence.id);
+                    None
+                } else {
+                    variable_targets
+                        .entry(source)
+                        .or_insert_with(|| {
+                            let path = self
+                                .local_source_variable(variable)
+                                .and_then(|value| {
+                                    om_data::file_refs::local_database_path(value, folder)
+                                })
+                                .and_then(|path| path.canonicalize().ok())
+                                .filter(|path| path.is_file());
+                            let Some(path) = path else {
+                                variable_warnings.push(format!(
+                                    "The file “{variable}” could not be opened.  (Not Found)"
+                                ));
+                                return None;
+                            };
+                            let name = path.file_name()?.to_string_lossy().into_owned();
+                            Some(Target {
+                                key: path.as_os_str().to_owned(),
+                                paths: vec![beside(&name)],
+                                name,
+                                path: Some(path),
+                                from: root_name.clone(),
+                                source: source_name(tree, source),
+                            })
+                        })
+                        .as_ref()
+                };
+                if let Some(target) = target {
+                    self.wanted_tables
+                        .entry(target.key.clone())
+                        .or_default()
+                        .insert(table);
+                    root_bindings.push(Binding {
+                        occurrence: occurrence.id,
+                        occurrence_name: occurrence.name.clone(),
+                        target: target.clone(),
+                        table,
+                    });
+                }
+            }
+        }
         self.occurrences.clear();
         for binding in &root_bindings {
             self.occurrences
@@ -1522,6 +1678,7 @@ impl ExternalFiles {
         // reported once something reads one of its occurrences.
         let read = self.on_demand.then_some(&self.read);
         let mut warnings = unavailable_sources(catalog, tree, endpoint, &root_name, read);
+        warnings.extend(variable_warnings.finish());
         // The data sources left untried, on demand: their occurrences wait.
         let mut deferred: BTreeSet<OsString> = BTreeSet::new();
         // Each file opened, by key: the opened file's own (`None`) and the
@@ -1774,6 +1931,7 @@ impl ExternalFiles {
             // are in the batch.
             let keepalive = self.keepalive;
             let ca_scope = self.ca_scope.as_ref();
+            let permits = &self.permits;
             let local = self.local.as_ref();
             let refusals = &self.refusals;
             // On demand, a file's open reads the field catalogs of the tables
@@ -1786,8 +1944,9 @@ impl ExternalFiles {
                 let auth = account_of(account, auth.as_ref(), &other_hosts)
                     .ok_or_else(|| DataError::new("there is no account for its host"))?;
                 let config = crate::scoped_config(config, ca_scope, &auth.host, auth.port);
+                let permitted = crate::permitted_for(permits, &auth.host, auth.port);
                 load(
-                    &config,
+                    (&config, &permitted),
                     auth,
                     local,
                     keepalive,
@@ -2032,6 +2191,11 @@ impl ExternalFiles {
             warnings.prepend(format!("This file references more than {MAX_FILES} related files; the rest were not opened."));
         }
         self.warnings = warnings.finish();
+        self.variable_targets
+            .extend(variable_targets.into_iter().filter_map(|(source, target)| {
+                let target = target?;
+                known.contains_key(&target.key).then_some((source, target))
+            }));
         // Added to: a data source resolved stays so until the file closes,
         // also when a later import stops part way. Related files are only
         // added to until then, so their indexes hold.
@@ -2473,10 +2637,12 @@ fn catalogs_from_list(
 
 /// Open related file `target` on the opened file's host (on this
 /// computer: through its host in the family, `local`) and read what its
-/// calculations need. Once a Close waits in `cancel` it stops before the
-/// next step that waits for the host, the Login above all.
+/// calculations need, with `connecting`'s configuration and the
+/// certificates permitted for that host. Once a Close waits in `cancel` it
+/// stops before the next step that waits for the host, the Login above
+/// all.
 fn load(
-    config: &NativeConfig,
+    connecting: (&NativeConfig, &[[u8; 32]]),
     auth: &Auth,
     local: Option<&LocalFiles>,
     keepalive: Option<Duration>,
@@ -2485,6 +2651,7 @@ fn load(
     request: (&Target, Option<&BTreeSet<u64>>),
 ) -> Result<RelatedFile, DataError> {
     let (target, eager) = request;
+    let (config, permitted) = connecting;
     let go_on = || {
         if cancel.pending() {
             Err(closing())
@@ -2520,8 +2687,11 @@ fn load(
             hosted_name(&target.name),
         ),
     };
+    // A file on this computer is on the family's own host, whose
+    // certificate it was given.
+    let permitted = if lease.is_some() { &[][..] } else { permitted };
     let connect = || {
-        Session::connect_verified(
+        Session::connect_trusting(
             &host,
             port,
             &config.client_cert_pem,
@@ -2529,6 +2699,7 @@ fn load(
             &config.callback_host,
             &machine,
             &ca_pem,
+            permitted,
         )
         // The operating system's own words for it are left out of the alert.
         .map_err(|_| unreachable())
@@ -2947,7 +3118,7 @@ fn unavailable_sources(
             SourceName::Absent => format!("A data source of “{from}” used by {}", used_by()),
         };
         match paths {
-            SourcePaths::Files(_) => {}
+            SourcePaths::Files(_) | SourcePaths::Variable(_) => {}
             SourcePaths::Absent if !listed => warnings.push(format!(
                 "{subject} is not among the file's data sources as the host sent them, so its \
                  tables are unavailable."
@@ -3057,6 +3228,8 @@ fn read_source_name(tree: &KeyTree<'_>, source: u64) -> SourceName {
 enum SourcePaths {
     /// The files it names by relative references, in order (at least one).
     Files(Vec<Located>),
+    /// The sole path of a local source is read from a file variable.
+    Variable(String),
     /// Paths, none of them a relative reference.
     NoneFollowed,
     /// A list of no paths.
@@ -3090,6 +3263,11 @@ fn source_files(tree: &KeyTree<'_>, source: u64, endpoint: Option<(&str, u16)>) 
     match om_data::file_refs::decode(&bytes) {
         None => SourcePaths::Malformed,
         Some(paths) if paths.is_empty() => SourcePaths::Empty,
+        Some(paths)
+            if endpoint.is_none() && paths.len() == 1 && paths[0].global_variable().is_some() =>
+        {
+            SourcePaths::Variable(paths.into_iter().next().expect("one path").name)
+        }
         Some(_) => match followed_files(&bytes, endpoint) {
             files if files.is_empty() => SourcePaths::NoneFollowed,
             files => SourcePaths::Files(files),

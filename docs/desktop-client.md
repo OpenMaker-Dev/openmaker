@@ -37,6 +37,18 @@ own chrome uses are in [design.md](design.md). Related notes:
   to the front. Elsewhere, and in the GUI tests, which run without a native
   window, the menu bar is drawn inside each window. The window title is the
   platform's own.
+- Show/Hide Toolbars changes the status toolbar and layout bar together.
+  Lock disables View > Status Toolbar and its shortcut in the current
+  window until a script changes the lock. `Get ( StatusAreaState )` returns
+  1 for shown, 0 for hidden, 2 for shown and locked, and 3 for hidden and
+  locked. New windows inherit the current toolbar state, which is
+  unmeasured in FileMaker. In a regular macOS Browse window, hiding the
+  bars shortens the frame by 55 pt and adds 25 pt of content height.
+  Showing them reverses the change. Restoring the original frame with
+  the bars hidden gives the content area the full 80 pt.
+  OpenMaker keeps the frame size on Linux and Windows, where the
+  FileMaker comparison is unmeasured.
+  [Native comparison](https://github.com/OpenMaker-Dev/openmaker/issues/1040#issuecomment-7188552787)
 - The Window menu's New Window runs the step. Show Window lists every open
   file's windows but cards, front first, a hidden one in parentheses, and
   scrolls when they do not fit; choosing one brings it to the front, shown
@@ -69,8 +81,8 @@ own chrome uses are in [design.md](design.md). Related notes:
   Linux and Windows.
 - The UI font is the bundled Inter (OFL), a cross-platform stand-in for the
   system font with similar metrics. Layout text uses the fonts the host
-  sends; on macOS, System Arial is used when the file asks for it and it is
-  installed, with a bundled open font as the fallback.
+  sends. On macOS, a document's Arial or Helvetica Neue selection uses the
+  installed family when available, with a bundled open font as the fallback.
 
 ## Opening files
 
@@ -632,9 +644,33 @@ and named styles, padding, borders, fonts, styled text runs, static text,
 literal placeholders, merge fields, tab and slide panels, portals, popovers,
 button bars, conditional formatting and hide conditions, and field values
 from the current record page. Stored anchors resize objects within their
-containers. Record changes keep the user's selected panels. Browse shows no
-authoring part tabs or object kind captions.
+containers. Record changes keep the user's selected panels. Clicking a
+visible navigation dot in Browse selects its slide panel. The dots use
+the slide control's stored sizes, insets and normal and active colors.
+Slide panel contents use their own fill and border and clip their children
+to the contents frame.
+Browse shows no authoring part tabs or object kind captions.
 
+- Browse draws a single opaque outer shadow behind the fill and border of
+  an opaque, square, unrotated top-level rectangle. The offset and spread
+  come from the stored style, with egui edge feathering approximating the
+  measured blur (layout-model.md 9.2). An accompanying inset is still
+  omitted. Buttons, multiple outer layers, translucent shadows or fills,
+  rounded shapes and nested objects remain outside this support.
+- Text objects in Browse draw an edge only when its style resolves to a
+  line. A width and color alone leave the edge hidden.
+- Styled layout labels keep the stored formatting of literal text around
+  a merge symbol or field. The replacement takes the styling at its
+  opening delimiter. OpenMaker also applies this rule to merge variables
+  and paragraph runs (layout-model.md 8.2). Explicit uppercase, lowercase, and
+  title-case styles apply to their saved character runs, including resolved
+  symbols.
+  In OpenMaker an object-level uppercase style continues to apply to the
+  whole object. Its precedence in FileMaker is unmeasured.
+- Date fields, merge fields and date symbols in Browse can show the
+  fixed named month and weekday presets in month-first English (see
+  data-format.md). OpenMaker takes names from the file's locale for
+  those presets. Short System Date is still displayed as entered.
 - A text, number, date, time or timestamp value stored with character
   styles (a chunked value beside a style subtree `ff`, calc-values.md
   implementation notes) shows its text; a nested form the provider cannot
@@ -820,8 +856,9 @@ authoring part tabs or object kind captions.
   as above.
 - An interactive container's audio and video play on the current record
   in Form or List view outside portal rows. Playback uses the native web
-  viewer in builds with `web-viewer` (WebKitGTK on Linux/X11, including
-  XWayland, or WKWebView on macOS). The audio or video is copied to a
+  viewer in builds with `web-viewer` (WebKitGTK on Linux, painted by the
+  app on a Wayland session and in a child window on X11, or WKWebView on
+  macOS). The audio or video is copied to a
   folder only its user may read and removed with the window. The player
   starts automatically when the container's "Start playback
   automatically" bit is set (`0x0200`, `GraphicFormat::autoplay`,
@@ -946,6 +983,31 @@ compared. Limits:
 - The last column takes what is left of the window, at least 80 points, and
   dragging its edge does not resize it.
 - The record-number column scrolls away with the others.
+
+**Table view's parts.** On a layout OpenMaker draws, Table view shows the
+top navigation, header, footer and bottom navigation parts that the
+layout's Table View Properties include, with their objects, around the
+grid ([#306](https://github.com/OpenMaker-Dev/openmaker/issues/306)).
+The options' bits and FileMaker Pro 26.1.1's placement of the parts are
+measured ([layout-model.md](re/layout-model.md) 4.2,
+[#927](https://github.com/OpenMaker-Dev/openmaker/issues/927)), and
+OpenMaker places them the same way: the top navigation and header parts
+above the column headings, the footer and bottom navigation parts below
+the rows, stacked at the window's bottom however few the rows. They do
+not scroll sideways with the columns. Their fields show the current
+record, and a web viewer in one of them shows one page that follows the
+current record, as in a List's header and footer. Limits:
+- **Zoom:** the parts zoom with the table. Pro keeps the navigation
+  parts at 100% ([#981](https://github.com/OpenMaker-Dev/openmaker/issues/981)).
+- **Tab:** Tab goes through the table's cells as it does without the
+  parts; from a part's field that has the keyboard it goes to the first
+  cell (Shift-Tab: the last). New Record's first field is the table's.
+  Whether Pro's Tab reaches the parts' fields is unmeasured.
+- **Unmeasured in Pro:** the pages of web viewers in the parts, and how
+  the header's, footer's and bottom navigation part's objects behave when
+  the table scrolls sideways.
+- **Find mode:** Table view in Find mode still draws its criteria grid
+  without the parts.
 
 **Limits.** List view shows no sub-summary parts, with a note saying why,
 when their groups cannot be read: a break field of another table, a summary
@@ -1373,12 +1435,12 @@ layout with none of them in its tab order, the first field drawn takes
 it. Table view focuses its first column (FileMaker's choice there is
 unmeasured).
 
-**Tab.** In Form and List view, Tab and Shift-Tab move the focus to the
-next or previous field object of the current record in the layout's
-stored tab order, by place and then paint order, as New Record picks the
-first field. That holds whatever the field's control is: an edit box,
-drop-down list, pop-up menu, or checkbox or radio button set. In Find
-mode they move the same way through the request's criteria, and wrap, as
+**Tab.** In Form and List view, Tab and Shift-Tab move the focus through
+the current record's field objects and the active panels of tab controls
+in the layout's stored tab order, by place and then paint order. Fields
+include edit boxes, drop-down lists, pop-up menus, and checkbox and radio
+button sets. A field's pending draft stays open when Tab focuses a panel.
+In Find mode they move through the request's criteria and wrap, as
 FileMaker Pro does on the Tasks starter (client-ui.md, "Tab in Browse");
 a criterion entered has its insertion point after its text. In Table view
 they move across the current record's cells in column order and wrap
@@ -1395,7 +1457,7 @@ in Browse"):
   typing replaces it (Pro on Meetings' Date, #964;
   `FieldObject::tab_selects_content`); that the control decides, not
   the date or an auto-entered value, is inferred;
-- Tab from the last field of the order goes to the first, and Shift-Tab
+- Tab from the last stop of the order goes to the first, and Shift-Tab
   from the first to the last;
 - in List view Tab stays on the current record;
 - with a pop-up menu's list open, Tab does nothing;
@@ -1411,15 +1473,14 @@ Inferred, unmeasured in Pro:
 - a row the portal shows only in part scrolls into view when Tab enters
   it;
 - a drop-down list's open list keeps Tab as a pop-up menu's does;
-- from a field outside the order, or with no widget focused, Tab goes to
-  the first field and Shift-Tab to the last;
+- with no widget focused, Tab goes to the first stop and Shift-Tab to
+  the last;
 - Tab with Ctrl, Alt or Command is not taken.
 
 **Limits of Tab:**
-- **Stops Pro has that OpenMaker passes over:** the front tab panel
-  itself, web viewers, buttons and container fields ([#253](https://github.com/OpenMaker-Dev/openmaker/issues/253)). On Contact
-  Details OpenMaker's cycle is Title, First Name, Last Name, Job Title,
-  Company and Website, where Pro's has 11 stops.
+- **Stops Pro has that OpenMaker passes over:** web viewers, buttons,
+  container fields and tab controls in portal rows.
+  [Open parity work](https://github.com/OpenMaker-Dev/openmaker/issues/253).
 - **Hidden tab panels:** fields on them are passed over, as in Pro.
 - **Table view's columns** are its stops, in their order. A calculation
   column, or one the account may not see, is passed over; a cell the
@@ -2144,12 +2205,52 @@ apply. The dialog has not been compared with FileMaker Pro's.
 
 ### Layout mode and Manage Layouts
 
-Layout mode renders the provider's `LayoutGeometry` at the window zoom.
+Layout mode uses the provider's `LayoutGeometry` at the window zoom.
+When the decoded layout is available, the canvas uses its stored
+background, part colors, text, shapes, fields, button labels, button
+library icons and standalone library images. These use Browse's static
+paint routines in their normal style at the current draft frames. Button
+icons and labels use the saved placement. Merge text shows its stored
+markers and fields show their design names. The editor draws this artwork
+without evaluating record calculations or running document actions. If an icon
+cannot be resolved, a labeled button keeps its full-width label and an
+image-only button uses the canvas's outline and caption.
+Saved web viewers show a centered OpenMaker globe and their stored address
+expression in the upper left. Layout mode never loads a page. The caption
+uses the file's names when available and is clipped to the first line of a
+multiline expression. If the formatted expression is missing, unreadable,
+over 64 KiB or needs names from an unavailable schema, the caption says
+Web Viewer.
+The glyph, sizing rule and clipping are OpenMaker's choices
+([FileMaker comparison](re/client-ui.md#web-viewer-artwork-in-layout-mode)).
+Unsupported objects and geometry-only providers still use outlines and
+captions.
 The scrollable canvas, part tabs, objects and selection handles scale
 together. Placement, movement, resizing and the Inspector use the original
 layout points at every zoom. The toolbar, Objects pane and Inspector keep
 their size. The wheel and scroll bars scroll the canvas at every zoom.
 Touch drag to scroll is available at Actual Size.
+
+Stored artwork is dimmed on the visible pasteboard to the right of the
+layout. Objects below the last part and behind the part strip still use
+outlines. Borderless fields and text have a faint editing boundary.
+FileMaker Pro 26.1.1 can toggle field and text boundaries separately, and
+its field boundaries include dotted baselines. OpenMaker uses fixed faint
+outlines ([client-ui.md](re/client-ui.md#artwork-and-boundaries)).
+Closed popovers and their contents are hidden from the canvas. Selecting
+a popover or one of its objects from Objects previews the styled surface
+and contents above the stored layout objects, at their saved positions.
+The preview takes input above those objects. In FileMaker Pro 26.1.1, one
+click on blank canvas space cleared selection and left the popover visible.
+OpenMaker keeps the preview visible through further blank clicks and
+dismisses it when you select an object outside the popover, change tools, or
+leave Layout mode. Those choices were not measured in FileMaker.
+Field drafts keep their editing layer. FileMaker Pro opens a popover and
+selects its child when you click that child in Objects. Direct opening
+and dismissal controls, the title and pointer, and FileMaker's
+open-position behavior remain unavailable
+([#1019](https://github.com/OpenMaker-Dev/openmaker/issues/1019)).
+
 The Objects pane is 220 pt wide, lists the layout's objects front to back,
 filters by kind or known field name, and selects and reveals the matching
 canvas object. Inspector tabs are interactive; Position shows real bounds
@@ -2189,24 +2290,47 @@ stored tab order.
   definitions and the existing tools for other objects.
 - **Selection.** Plain click selects one saved object or field draft;
   Shift-click adds/removes it from the selection, on the canvas or in
-  Objects. Blank canvas clicks clear selection. Dragging any selected
-  movable member moves the whole selection, including a mix of saved
+  Objects. Blank canvas clicks clear selection. With the Selection tool,
+  Edit > Select All (Cmd/Ctrl+A) selects standalone objects, locked objects,
+  each group as one, both tab panels and their contents, and field drafts.
+  The front panel stays active. OpenMaker maps its Shape Tools button to
+  the Rectangle tool for Select All. This selects ungrouped rectangles,
+  including those on inactive panels, and returns to the Selection tool.
+  Selected shapes on inactive panels get outlines.
+  The combined handles span the visible selection. Locked objects can be
+  selected and refuse frame edits and deletion. A box starting on blank
+  layout space replaces the selection
+  with the objects it crosses. Hold Cmd on macOS or Ctrl elsewhere to
+  select only objects entirely inside. Crossing a group member selects
+  its group. Surrounding a whole tab control selects its panels and their
+  objects without switching the front panel. Handles span the outer
+  control and label outlines use the saved tab geometry. The modified marquee uses
+  the documented containment rule. That variant has not been tested in
+  FileMaker. Select All treats slide panels like tab panels and a portal
+  as one object, both unverified against FileMaker. Other tool-specific
+  Select All actions, Select Same and popover-scoped boxes remain unavailable.
+  Draft text, buttons and portals keep their existing editors. Dragging any
+  selected movable member moves the whole selection, including a mix of saved
   objects and unsaved field drafts. Origins snap to whole points, keeping
   each object's size and the spacing between whole-point members; fractional
   stored origins are rounded before saving. A Shift-drag of an unselected
   member adds it rather than replacing the selection (OpenMaker's choice;
   native Shift-drag axis constraints are not measured). If any member
-  cannot move, the selection stays put and Inspector states why. Delete
-  and Edit > Clear validate the whole selection before staging deletions;
+  cannot move, the selection stays put and Inspector states why.
+  An arrow key nudges the selection by one layout point, Shift+arrow by
+  ten, and Option+arrow on macOS by one. All three use the same whole-point
+  frame and draft checks as a drag. The distances were measured in FileMaker
+  Pro on macOS at Actual Size. OpenMaker uses layout points at every zoom
+  and also applies the plain and Shift steps on other desktop platforms.
+  A focused text editor keeps its keys. Delete and Edit > Clear validate the whole
+  selection before staging deletions;
   an unsupported member refuses the whole action, without deleting peers.
   These changes stay unsaved until Save; Revert/Discard clears additions,
   moves and deletions. Selection belongs to the exact shown layout revision.
   Multiple-object Inspector frame/binding/control edits and handle resizing
   are not supported: Inspector shows the selected count and asks for a
-  single selection. It never edits an arbitrary member. Box selection,
-  groups, Select All and other bulk-formatting operations are not added by
-  this slice. Native mixed locked-object and bulk Inspector behavior has
-  not been measured.
+  single selection. It never edits an arbitrary member. Native mixed
+  locked-object and bulk Inspector behavior has not been measured.
 - **Drawing and choosing.** Each drag on the canvas adds an independent
   field draft, in whole points, as a dashed box over the layout. The
   ordinary Field tool returns to Selection after the drag; double-clicking
@@ -2258,6 +2382,24 @@ objects are stored and unfinished work remains staged; Revert discards only
 that remaining work. An unknown outcome keeps the draft for the existing
 idempotent/revision checks rather than assuming it was saved. The checked
 revision/table identity is rebased only after a known successful reply.
+
+**Undo and Redo.** Edit > Undo and Redo (Ctrl/Cmd-Z and Shift-Ctrl/Cmd-Z)
+step through this window's unsaved changes. Each drag or arrow-key nudge
+is one step. History covers moves, resizes, Arrange, deletions, layout
+width, field controls,
+text edits and staged placements and their settings. A focused text
+editor keeps its own keyboard undo and redo. On leaving the editor, the
+completed edit becomes part of the draft history. A new draft edit drops
+the redo branch. OpenMaker keeps up to 32 steps and clears history if the
+draft exceeds its snapshot budget. Applying a step clears selection.
+Undo and Redo remain available for a local draft after disconnect.
+History ends when Save Layout queues a write, when the user reverts the
+layout, when the layout revision changes, or when the user leaves the
+layout or mode. A Save Layout refusal before queuing a write keeps the
+history. Part boundaries, Part Setup and Layout Setup are immediate
+writes outside the draft. FileMaker Pro's precise
+menu labels, supported operations and history across Save are unmeasured
+([#902](https://github.com/OpenMaker-Dev/openmaker/issues/902)).
 
 OpenMaker chooses bindings and label/control options in Inspector rather
 than FileMaker's Specify Field dialog. The deferred layout-save workflow
@@ -2322,6 +2464,34 @@ a script or a single step, with `DataProvider::place_layout_button`
   script with its parameter, or its step as a script step runs (a step
   OpenMaker does not run fails as in a script), and it stays after the
   file is closed and opened again.
+
+**Placing a web viewer.** The Web Viewer tool places a web viewer with a
+custom web address, with `DataProvider::place_layout_web_viewer`, the
+operation `om-author`'s `place_web_viewer` uses ([authoring](authoring.md),
+"Web viewers on layouts").
+- **Drawing.** A drag on the canvas draws its frame, in whole points, as a
+  dashed box. When the drag ends, **Web Viewer Setup** opens: Custom Web
+  Address, the only website offered; the Web Address, typed as a
+  calculation; and the six options with the titles and order FileMaker
+  Pro 26.1.1 gave them, at Pro's defaults for a new viewer
+  (re/client-ui.md, "Web Viewer Setup").
+- **OK** compiles the address against the file's names, with unqualified
+  field names read as the layout's occurrence's and stored qualified. A
+  calculation that does not compile shows FileMaker's message for its
+  error under the options. OK is disabled for an option combination
+  FileMaker Pro was not seen to store, with a note saying so; the ones it
+  stored are listed in [authoring](authoring.md), "Web viewers on
+  layouts". Cancel drops
+  a viewer not set up yet; a double click on the new viewer opens the
+  dialog again.
+- **Save Layout** places it as it places a new portal, with the layout's
+  revision, and the answers are handled the same way. One new object at a
+  time, as for the other tools.
+
+Limits: no website templates, no Specify button (the address is typed in
+the dialog), and a stored viewer's setup cannot be opened or changed. The
+dialog's look is OpenMaker's, not compared with a FileMaker Pro
+screenshot.
 
 **Placing a portal.** The Portal tool places a portal of related records
 with fields in its first row, with `DataProvider::place_layout_portal`
@@ -2408,8 +2578,15 @@ the changes. A new field drawn meanwhile is placed after them, on the
 layout they made. Revert Layout drops them. While a layout has unsaved
 changes (moved or deleted objects or a new field), another layout, another mode and
 New Layout/Report are refused with an alert asking for Save Layout or
-Revert Layout. Saving them is OpenMaker's choice of UI (FileMaker Pro saves a layout's changes when the user leaves
-it or confirms), and so are the handles' size and the outline.
+Revert Layout. The desktop close controls check the affected drafts. A
+document window's close button checks that window, File > Close checks the
+file's windows, and Quit checks every open file. A layout save awaiting
+the host also keeps the affected windows open. After a connection drops,
+Revert Layout can still discard the local draft so the window can close.
+A script's Close Window step targeting another window can still discard
+its draft ([#978](https://github.com/OpenMaker-Dev/openmaker/issues/978)).
+Explicit saving, the handle sizes and the outline are OpenMaker's choices.
+FileMaker Pro saves layout changes when the user leaves or confirms them.
 
 **Arranging objects.** Arrange > Align (Left Edges, Vertical Centers,
 Right Edges, Top Edges, Horizontal Centers, Bottom Edges), Distribute
@@ -2469,10 +2646,16 @@ operation `om-author`'s `set_field_control` uses
 controls") after any deletions, one object at a time on the layout the one
 before made, then places a new field and sends its control. A list control
 without a value list is not sent: an alert asks for one. A layout changed
-since it was shown is refused (306): the control changes are dropped and
-the layout read again; another refusal keeps them. Revert Layout drops
-them, and so does reading the layout again without the object (another
-window deleted it). A related field's control is offered too. Limits: the canvas outlines the changed object but does not draw the
+since it was shown is refused (306): the layout is read again, and the
+control changes, like retyped texts, are kept (any refusal keeps them: a
+refused save never drops them; the alert says so). Revert Layout drops
+them. When the layout is read again without the object (another window
+or client deleted it), the change stays, as a retyped text's words do: an
+alert says it cannot be saved, Save Layout is refused for it, and closing
+or quitting waits until Revert Layout discards it (OpenMaker's choice, so
+that no change is dropped unseen; FileMaker Pro locks a layout being
+edited, so it meets no such case). An editor opened on such a text and
+left unchanged is no change. A related field's control is offered too. Limits: the canvas outlines the changed object but does not draw the
 control until the layout is saved and read again; the options under Values
 from (the arrow, editing, other values, auto-complete, the checkbox icon)
 and the button that edits value lists are not offered, and the Data tab's
@@ -2481,13 +2664,56 @@ look is OpenMaker's.
 Limits: a stored object cannot be moved between parts or restyled;
 groups, portals, tab and slide controls, popovers and button bars and the
 objects inside them do not move and cannot be deleted, nor can objects
-showing a library image, a field's label or a popover button; only a stored text of one line of plain text can be retyped; and the Text tool places one line of plain text in the theme's text style, with no character styles. The Field, Text, Button and Portal tools place objects; the other tool buttons only select a tool. The provider exposes no
-object styles, autosizing, names or tooltips, so the Inspector does not
-show them, and the other property and arrangement controls stay disabled. Layouts without geometry keep the generic field
-view, which is not inspectable as document objects; they cannot be edited.
+showing a library image, a field's label or a popover button; only a stored text of one line of plain text can be retyped; and the Text tool places one line of plain text in the theme's text style, with no character styles. The Field, Text, Button, Portal and Web Viewer tools place objects and the Part tool adds a part; the other tool buttons only select a tool. For a stored object, the Inspector shows its
+named style and calls out local styling beyond the object's stored
+rotation. Appearance shows known
+normal-state fill, border and text colors and the base font from Browse's
+style cascade. These properties are read-only. Appearance can show swatches
+for sides that draw no border, and Styles can list names the cascade skips
+([#886](https://github.com/OpenMaker-Dev/openmaker/issues/886)). Position
+shows the stored name of a single decoded object as read-only, or a dash
+when the object has no name. Renaming and object tooltips are unavailable
+([#887](https://github.com/OpenMaker-Dev/openmaker/issues/887)). The
+Autosizing section lists the selected object's stored edge anchors as
+read-only. The list shows the saved flags before constraints from enclosing
+objects. Changing anchors is unavailable
+([#888](https://github.com/OpenMaker-Dev/openmaker/issues/888)). Data
+Formatting shows OpenMaker's read-only summary of the decoded number,
+date, time or graphic format for
+a stored field whose type is known to the window. Its wording has not been
+compared with FileMaker Pro's Inspector
+([#891](https://github.com/OpenMaker-Dev/openmaker/issues/891)). Layouts
+without geometry keep the generic field view, which is not inspectable as
+document objects; they cannot be edited.
 The revision is the one the window read when it opened the file or after
 its last placement: a layout another client changed since is refused at
 Save Layout, not shown changed before.
+
+Within the artwork region, an ordinary group with decoded member frames
+takes its appearance from its members and shows its enclosing frame on
+selection. Grouped buttons and groups without a decoded member frame
+still show a placeholder
+([#1019](https://github.com/OpenMaker-Dev/openmaker/issues/1019)).
+
+On a decoded layout, the canvas draws saved tab labels and the styled
+front tab panel even with nothing selected. Only the front tab or
+slide's contents draw and take canvas input. The canvas starts with the
+stored current tab, the stored default tab, or the first panel, in that
+order. The Objects list still includes inactive panels and their contents.
+Selecting one of those rows reveals its containing panels in this window.
+This editor navigation makes no layout changes. Tab and slide navigation
+directly on the design surface and handoff of the last Browse panel are
+unavailable. The canvas reads the stored label without evaluating label
+calculations.
+
+Layout mode joins an opaque active tab to its panel when the panel has a
+body below the tabs. Browse keeps the active tab's authored bottom rule
+when present and uses fallback dimensions when stored tab geometry is
+missing. Browse tab appearance has yet to be compared with FileMaker Pro.
+In the synthetic Apex Blue Layout mode comparison, OpenMaker drew the
+label about 5 pt higher than FileMaker Pro 26.1.1
+([#1165](https://github.com/OpenMaker-Dev/openmaker/issues/1165)). Other
+themes are unverified.
 
 Manage Layouts opens from File > Manage > Layouts, Layouts > Manage Layouts
 and the Layout mode Manage button. Search, row selection, double-click,
@@ -2541,12 +2767,13 @@ Neither FileMaker Pro's drag nor OpenMaker's stops at the rightmost
 object (re/layout-model.md 10.12).
 
 **Layout Setup.** Layouts > Layout Setup... and the layout bar's Layout
-Setup button (Layout mode, design access) open FileMaker Pro's Layout Setup
-dialog over the layout the window shows, its controls where Pro's places
-them (re/client-ui.md, "Layout Setup"). OK sets the Layout Name, "Include
-in layout menus", the General tab's five checkboxes, the views available
-and the default view, and the Printing tab's "Use fixed page margins" and
-its Top, Bottom, Left and Right margins, with the
+Setup button (Layout mode, design access) open the dialog over the current
+layout. Its window and tabs follow FileMaker Pro 26.0.3
+(re/client-ui.md, "Layout Setup"). The General tab uses estimated widths
+and row spacing to fit the 26.1.1 field-alert checkbox. OK sets the
+Layout Name, "Include in layout menus", the General tab's checkboxes,
+the views available and the default view, and the Printing tab's "Use
+fixed page margins" and its Top, Bottom, Left and Right margins, with the
 operation `om-author`'s `layout_setup` uses (`DataProvider::set_layout_setup`;
 [authoring](authoring.md), "Layout Setup"); every window of the file then
 reads its layouts again. The margins are edited in points (OpenMaker's
@@ -2563,6 +2790,17 @@ stores them is unknown
 ([#948](https://github.com/OpenMaker-Dev/openmaker/issues/948)). Nor are
 Reset Quick Find, the Script Triggers tab or Manage Layouts' Edit offered. It is refused while the layout has unsaved
 changes, as New and Duplicate Layout are.
+
+In a drawn Browse Form with a loaded empty found set, clicking a bound
+edit box directly on the canvas shows the New Record alert when the
+General tab's "Show alerts when field isn't modifiable or no records are
+present" option is on. FileMaker Pro was measured with an empty table.
+OpenMaker applies the option to the empty found set shown in the window.
+Clicks on checkbox sets, radio button sets, pop-up menus and drop-down
+lists leave the New Record alert closed in OpenMaker. FileMaker Pro's
+behavior for these controls remains unmeasured. Field clicks inside
+popovers, nonmodifiable field clicks and defaults for new files remain open
+([#353](https://github.com/OpenMaker-Dev/openmaker/issues/353)).
 
 **Part Setup.** Layouts > Part Setup... (Layout mode, design access) opens
 FileMaker Pro's Part Setup over the layout the window shows, its controls
@@ -2593,12 +2831,103 @@ Both go with the operation `om-author`'s `change_parts` uses
 parts are keyed again and the objects below move with their parts. Part
 Setup shows the parts as saved, takes later changes at the layout's new
 revision, and every window of the file reads the layout again. Until the
-host has answered a change and the layout is read again, the window's
-canvas takes no edit and Part Setup cannot be opened anew; the dialog
+host has answered a change and, when the layout may have changed (saved, or
+refused because it changed meanwhile), the layout is read again, the
+window's canvas takes no edit and Part Setup cannot be opened anew; the dialog
 itself waits without closing, unless another window comes forward, which
 closes it as it closes Layout Setup. A change refused because the layout
 changed meanwhile closes it; opened again, it shows the layout as it is
 now.
+
+**The Part tool and Insert > Part.** Dragging the status toolbar's Part
+Tool button onto the layout, as Claris documents it (re/client-ui.md, "Part
+Setup"), or choosing the tool and clicking the layout (OpenMaker's choice),
+follows what FileMaker Pro 26.1.1's tool was seen to do (re/client-ui.md,
+"The Part tool"), with the differences listed below. Dropped up to 25
+points below the layout's last part, it opens Part Definition alone,
+offering the kinds of part that may follow the last part and the layout
+lacks, the first of them chosen; OK adds the one chosen after the last
+part, from the layout's bottom down to the drop point, rounded to whole
+points. Dropped anywhere else across the layout's width, within the parts
+or farther below, it adds none and says "This part cannot be positioned
+here." Insert > Part... opens Part Definition alone
+offering every kind of part the layout lacks, the first of them chosen
+(from Pro's Insert > Part choosing Title Header on a layout with a top
+navigation part and a body; Pro's choice elsewhere is unmeasured), and OK
+adds the one chosen at its place in the order of parts, at Create's
+heights. Both add with Part Setup's operation, and neither offers
+sub-summaries. While OK is with the host the dialog stays, taking no input;
+it closes with Cancel or with the host's answer, and the tool goes back to
+Selection. Both are refused as Part Setup is (unsaved changes, a change
+still with the host), and with an alert when no kind is offered.
+
+Limits, against Pro's tool:
+- After a body, where Pro chose Sub-summary, OpenMaker chooses the next
+  kind offered, as it adds no sub-summaries.
+- Pro said "This part cannot be positioned here." at some boundaries
+  within the parts and otherwise ignored the drop, by a rule not measured,
+  so OpenMaker says it for every drop it refuses. Nor does OpenMaker
+  insert a part between two others with the tool; whether Pro does is not
+  measured.
+- Pro added a part 25 points below a Form's Body but none 50 points below
+  it, nor about 22 below a List's Footer. OpenMaker adds one up to 25
+  points below the parts, the farthest Pro was seen to, so it still adds
+  one where Pro ignored the List drop. Pro's limit is not known
+  ([#1182](https://github.com/OpenMaker-Dev/openmaker/issues/1182)).
+- Parts stored out of FileMaker's order, or with a height that is not a
+  number, are refused, as the part would not go after the last one.
+- A drop beside the layout, outside its width, does nothing; Pro's was
+  not tried.
+
+**Layout mode's Insert menu** has FileMaker Pro 26.1.1's items, in its
+order, with its submenus and shortcuts (re/client-ui.md, "Layout mode's
+Insert menu"). Part... works as above, enabled when Part Definition can open
+(the layout read, no unsaved change, nothing with the host, a kind of part
+missing). It adds a Title Header to a layout with a top navigation part 22
+points high, right below that part, the parts below moving down 22 points,
+as Pro 26.1.1's did.
+
+Field... adds an edit box to the layout's draft and selects it, with Create
+label on, as a field dragged from the Fields pane is; the Inspector
+chooses its field, and Save Layout places it; Undo takes it back. It is
+enabled in Layout mode when the layout is read, has a body part, and
+nothing is being saved or placed with the Button, Text or Portal tool. The
+box is 253 points wide, as Pro 26.1.1's was, and centered where Pro
+centered its box (re/client-ui.md, "Layout mode's Insert menu"):
+- **After a press on the layout** that can be edited (a click, or the start
+  of a drag) with any tool, it is centered on that point, its edges rounded
+  down and its left kept at the layout's left edge. The point is used once,
+  and forgotten when the mode changes, the layout is reverted or read
+  again, or another layout is shown.
+- **Without one,** it is centered on the canvas the window shows. This fits
+  where Pro put it on two layouts, but Pro's rule is not measured.
+
+Either way it is kept within the layout's width and inside the body part,
+where Save Layout places fields, narrower or lower than 253 by 44 points
+where the layout or the body is. Pro kept its box's bottom at a short
+layout's bottom, and put the box in whichever part its top was in.
+
+Limits of Field..., against Pro:
+- Pro opens Specify Field, and its OK inserts the chosen field. OpenMaker
+  chooses the field in the Inspector, as for its Field tool.
+- The box is 44 points high, as from the Fields pane. Pro's was 31 on an
+  Apex Blue layout and 44 on another layout. The theme probably decides it
+  (inferred: no layout was compared under two themes), and OpenMaker does
+  not read the theme yet.
+- The label follows OpenMaker's rule for new fields: 90 points wide, 4 left
+  of the box and as high as it, and none at the layout's left edge. Pro's
+  was about 91 by 21 points, 11 left of the box and 6 points down, and at
+  the left edge it overlapped the box.
+- Pro did not follow a selection made in the Objects pane or a move made
+  in the Inspector. How long its point lasts, scrolling and zoom were not
+  measured.
+
+The other items are shown but not offered yet:
+- the items of the Graphic Object and Field/Control submenus (which open
+  on them);
+- the objects of the other tools, and Picture...;
+- the current date, time and user name, and the symbols;
+- Merge Field..., Merge Variable and Layout Calculation....
 
 **A part's boundary.** In Layout mode the Selection tool drags a part's
 lower boundary (a band across the layout and the part strip) to set its

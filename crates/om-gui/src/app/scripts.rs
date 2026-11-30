@@ -414,6 +414,7 @@ impl OpenMakerApp {
             uncommitted,
             title: self.w.title.clone(),
             toolbar: self.w.show_toolbar,
+            toolbar_locked: self.w.toolbar_locked,
             menubar: self.w.menubar,
             zoom: self.w.document.zoom.percent(),
             zoom_locked: self.w.zoom_locked,
@@ -727,6 +728,8 @@ impl OpenMakerApp {
                         begun: Some(*id),
                         matched: false,
                         creation_parent: None,
+                        first_related_key: None,
+                        related_self: None,
                         deleted: false,
                         saved: BTreeMap::new(),
                         prepared: None,
@@ -772,6 +775,8 @@ impl OpenMakerApp {
                     begun: None,
                     matched: false,
                     creation_parent: None,
+                    first_related_key: None,
+                    related_self: None,
                     deleted: false,
                     saved: BTreeMap::new(),
                     prepared: None,
@@ -886,6 +891,8 @@ impl OpenMakerApp {
             begun: None,
             matched: false,
             creation_parent: None,
+            first_related_key: None,
+            related_self: None,
             deleted: true,
             saved: BTreeMap::new(),
             prepared: None,
@@ -933,7 +940,7 @@ impl OpenMakerApp {
             if app.record_modified() {
                 // The save failed: the action it held goes (closing the
                 // file stops here); a later one runs its own triggers.
-                app.closing = None;
+                app.cancel_close(deferred.as_ref().and_then(Action::close_id));
                 // Saved in some files but not all: the provider keeps it,
                 // and the window shows it frozen until it is settled (#1006).
                 if let Some((_, _, error)) = &refusal {
@@ -1457,6 +1464,7 @@ impl OpenMakerApp {
                 stages.push(TriggerEvent::ModeExit);
             }
             Action::CommitRecord
+            | Action::ContinueCloseCommit(_)
             | Action::GoToRecord(_)
             | Action::ExportRecords
             | Action::SaveRecordsAs(_)
@@ -1469,7 +1477,7 @@ impl OpenMakerApp {
             // The window closes; the file's last window closes the file
             // (its record is committed after these, with its own
             // OnRecordCommit).
-            Action::CloseWindow if self.w.session.is_some() => {
+            action if action.is_close_window() && self.w.session.is_some() => {
                 stages.push(TriggerEvent::WindowClose);
                 if !self.windows.iter().any(|d| d.file_id == self.w.file_id) {
                     stages.push(TriggerEvent::LastWindowClose);
@@ -1485,7 +1493,10 @@ impl OpenMakerApp {
     fn action_stages(&mut self, ctx: &egui::Context, action: &Action, from: usize) -> bool {
         let stages = self.stages_of(action);
         for (i, event) in stages.iter().enumerate().skip(from) {
-            let held = Some(Held::Action(action.clone(), i + 1));
+            let held = Some(Held::Action(
+                self.scoped_close_action(action.clone()),
+                i + 1,
+            ));
             if self.fire(ctx, *event, None, held, TriggerInfo::default()) {
                 return true;
             }
@@ -1560,6 +1571,60 @@ impl OpenMakerApp {
         }
         self.fire(ctx, TriggerEvent::LayoutEnter, None, None, info());
         self.fire(ctx, TriggerEvent::RecordLoad, None, None, info());
+    }
+
+    /// A typed field can show its measured auto-entry before the record saves.
+    pub(super) fn apply_auto_entry_on_field_exit(&mut self, ctx: &egui::Context, name: &str) {
+        if cfg!(any(target_os = "ios", target_os = "android"))
+            || self.w.mode != Mode::Browse
+            || self.w.document.left_related.is_some()
+        {
+            return;
+        }
+        let Some(session) = self.w.session.as_ref() else {
+            return;
+        };
+        if !matches!(
+            session.destination,
+            Some(crate::file_history::SavedFile::Local { .. })
+        ) {
+            return;
+        }
+        let (Some(layout), Some((_, record)), Some(schema)) = (
+            session.layout,
+            session.current_record(),
+            self.w.calcs.schema(),
+        ) else {
+            return;
+        };
+        let Some(table) = crate::calc::layout_occurrence(session).and_then(|o| schema.table_of(o))
+        else {
+            return;
+        };
+        if schema.table_context(table.id).is_some() {
+            return;
+        }
+        let Some(field) = table.fields.values().find(|field| field.name == name) else {
+            return;
+        };
+        if self
+            .w
+            .document
+            .apply_typed_auto_entry(layout, record.id, name, |proposed| {
+                if proposed.is_empty() {
+                    return om_data::rules::typed_text_self_default(field)
+                        .filter(|value| !value.is_empty())
+                        .map(str::to_owned);
+                }
+                if schema.locale_unreadable || field.value_type != om_data::calc::ValueType::Date {
+                    return None;
+                }
+                let today = om_data::host::session::today(om_provider::local_utc_offset());
+                om_data::rules::typed_date_self_clamp(field, proposed, &schema.locale, today)
+            })
+        {
+            ctx.request_repaint();
+        }
     }
 
     /// The field with the focus changed from `from` to `to` in the last
@@ -2051,7 +2116,8 @@ impl OpenMakerApp {
     /// meanwhile. `false` when no such trigger is running.
     pub(super) fn take_over_close(&mut self, file: Option<u64>, quit: bool) -> bool {
         let held = self.script.held.iter().find_map(|(token, (origin, held))| {
-            let closes = matches!(held, Held::Action(Action::CloseWindow, _));
+            let closes = matches!(held, Held::Action(action, _) if action.is_close_window()
+                && action.close_id().is_none_or(|id| self.close_is_current(id)));
             // The trigger's window, or the file it had if it closed.
             let origin_file = self
                 .docs()
@@ -2173,9 +2239,26 @@ impl OpenMakerApp {
                 return;
             }
         }
-        let closes = proceed && matches!(held, Held::Action(Action::CloseWindow, _));
+        let close_id = match &held {
+            Held::Action(action, _) => action.close_id(),
+            _ => None,
+        };
+        if close_id.is_some_and(|id| !self.close_is_current(id)) {
+            if let Held::Action(Action::ContinueCloseCommit(id), _) = held {
+                self.with_window(origin, |app| {
+                    if app.commit_is_for_close(id) {
+                        app.w.deferred_action = None;
+                    }
+                });
+            }
+            return;
+        }
+        let closes =
+            proceed && matches!(&held, Held::Action(action, _) if action.is_close_window());
         let resumed =
             self.with_window(origin, |app| match (held, proceed) {
+                (Held::Action(Action::ContinueCloseCommit(id), _), _)
+                    if !app.commit_is_for_close(id) => {}
                 (Held::Action(action, stage), true) => {
                     if !app.action_stages(ctx, &action, stage) {
                         app.script.bypass = true;
@@ -2188,12 +2271,13 @@ impl OpenMakerApp {
                 // save must not run it).
                 (Held::Action(..), false) => {
                     app.w.document.cancel_pending_focus();
+                    let deferred = app.w.deferred_action.take();
                     // A close a trigger's Close File or Exit Application
                     // took over is that script's now, not this action's.
                     if !app.script.taken_over {
-                        app.closing = None;
+                        app.cancel_close(close_id);
+                        app.cancel_close(deferred.as_ref().and_then(Action::close_id));
                     }
-                    app.w.deferred_action = None;
                 }
                 (Held::Exit(_, _, _, _, owner, _), _) if owner != app.key_owner() => {
                     app.w.document.cancel_pending_focus();
@@ -2229,7 +2313,7 @@ impl OpenMakerApp {
                 }
                 (Held::Key(key), proceed) => app.resume_keystroke(ctx, *key, proceed),
             });
-        if resumed.is_none() {
+        if resumed.is_none() && close_id.is_some() {
             // Its window closed meanwhile. A close of it its triggers let
             // go on (their script's Close Window closed it) goes on with
             // the file's next window; otherwise closing the file stops.
@@ -2241,7 +2325,7 @@ impl OpenMakerApp {
                 self.close_next(ctx, origin);
             } else if !self.script.taken_over {
                 // A close a trigger took over is that script's now.
-                self.closing = None;
+                self.cancel_close(close_id);
             }
         }
     }
@@ -2334,6 +2418,9 @@ impl OpenMakerApp {
             }
         }
         if mode != self.w.mode || state.layout != session.layout || state.focus.is_some() {
+            if mode != self.w.mode || state.layout != session.layout {
+                self.w.layout_workspace.clear_history();
+            }
             // A trigger that ends with the focus where the user put it
             // (the option set being entered) keeps the set's waiting
             // change; one that moved the focus or the context does not.
@@ -2354,6 +2441,9 @@ impl OpenMakerApp {
         // Entering Find mode puts the focus in the request's first field.
         let entered_find = mode == Mode::Find && self.w.mode != Mode::Find;
         if mode != self.w.mode {
+            if self.w.mode == Mode::Layout {
+                self.w.layout_workspace.dismiss_deselected_popovers();
+            }
             self.w.mode = mode;
             self.w.calcs.forget_results();
         }
@@ -2369,7 +2459,7 @@ impl OpenMakerApp {
             // 26.0.3 does (#696).
             session.blank_start = first && !session.shows_layout(layout);
             session.current = state.index;
-            self.request_layout(ctx, Some(key));
+            self.request_layout_with_origin(ctx, Some(key), true);
         } else if data_changed || refreshed {
             session.current = state.index;
             let key = session.refresh();
@@ -2575,6 +2665,7 @@ impl OpenMakerApp {
         self.w.hidden = state.hidden;
         self.w.title = state.title;
         self.w.show_toolbar = state.toolbar;
+        self.w.toolbar_locked = state.toolbar_locked;
         self.w.menubar = state.menubar;
         self.w.document.zoom.set_percent(state.zoom);
         self.w.zoom_locked = state.zoom_locked;

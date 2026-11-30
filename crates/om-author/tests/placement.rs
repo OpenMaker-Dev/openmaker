@@ -12,8 +12,9 @@ use om_author::api::{
     ArrangeObjectsParams, ChangePartsParams, CreateFieldParams, CreateLayoutParams,
     DeleteLayoutParams, DeleteObjectsParams, DuplicateLayoutParams, FieldControlParams, FieldType,
     FrameParams, InspectParams, LabelParams, LayoutParams, LayoutSetupParams, LayoutWidthParams,
-    ObjectFrameParams, ObjectFramesParams, PageMargins, Part, PartOptionsParams, PlaceFieldParams,
-    PlacePortalParams, PlaceTextParams, PlacementParams, TextParams,
+    MoveObjectsParams, ObjectFrameParams, ObjectFramesParams, PageMargins, Part, PartOptionsParams,
+    PlaceFieldParams, PlacePortalParams, PlaceTextParams, PlaceWebViewerParams, PlacementParams,
+    TextParams,
 };
 use om_author::{Command, Service};
 use om_data::DataProvider;
@@ -189,6 +190,37 @@ fn an_object_is_moved_and_resized_and_lasts_a_restart() {
     reopened.stop();
 }
 
+#[test]
+fn relative_move_clamps_the_selection_and_refuses_to_apply_twice() {
+    let file = TempFile::from_tree("author-relative-move", &form_tree());
+    let host = host(&file, "OpenMaker Server test");
+    let mut service = Service::new(target(&host, ACCOUNT, PASSWORD));
+    let before = get_layout(&mut service);
+    let command = Command::MoveObjects(MoveObjectsParams {
+        layout: Some(TASKS_LAYOUT.into()),
+        layout_name: None,
+        objects: [NAME_FIELD, NAME_LABEL]
+            .map(|key| format!("layout_object:1.{key}@Tasks.fmp12"))
+            .to_vec(),
+        dx: -100.0,
+        dy: 1.6,
+        expected_revision: text(&before["revision"]).into(),
+    });
+    let moved = ok(service.handle(&command));
+    assert_eq!(moved["status"], "moved");
+    assert_eq!(moved["verified"]["fresh_connection"], true);
+    let after = get_layout(&mut service);
+    for key in [NAME_FIELD, NAME_LABEL] {
+        let mut expected = object(&before, key)["frame"].clone();
+        expected["left"] = json!(expected["left"].as_f64().unwrap() - 20.0);
+        expected["top"] = json!(expected["top"].as_f64().unwrap() + 2.0);
+        assert_eq!(object(&after, key)["frame"], expected);
+    }
+    let retry = error(service.handle(&command));
+    assert_eq!(retry["kind"], "conflict");
+    assert_eq!(get_layout(&mut service)["revision"], after["revision"]);
+}
+
 /// delete_objects deletes the Name field at the revision get_layout gave:
 /// get_layout then lists the other objects only, as they were; repeated, it
 /// reports already_applied; at a stale revision another object's deletion
@@ -291,6 +323,72 @@ fn a_text_is_placed_on_its_own_and_lasts_a_restart() {
     let mut service = Service::new(target(&reopened, ACCOUNT, PASSWORD));
     let kept = get_layout(&mut service);
     assert_eq!(kept["objects"].as_array().unwrap().last(), Some(top));
+    reopened.stop();
+}
+
+/// place_web_viewer (#896) puts a web viewer reading the Name field on the
+/// layout's body at the revision get_layout gave: get_layout then lists it
+/// on top with its frame; repeated, it reports already_applied; options
+/// FileMaker Pro was not seen to store are refused before anything is sent;
+/// and the viewer, its options and its address are there after the server
+/// restarts, as the desktop client decodes them.
+#[test]
+fn a_web_viewer_is_placed_and_lasts_a_restart() {
+    let file = TempFile::from_tree("author-web-viewer", &form_tree());
+    let host = host(&file, "OpenMaker Server test");
+    let mut service = Service::new(target(&host, ACCOUNT, PASSWORD));
+    let before = get_layout(&mut service);
+    let base = text(&before["revision"]).to_owned();
+    let place = |options: Option<&[(&str, bool)]>, expected: &str| {
+        Command::PlaceWebViewer(PlaceWebViewerParams {
+            layout: Some(TASKS_LAYOUT.into()),
+            layout_name: None,
+            address: "\"https://example.com/?q=\" & Name".into(),
+            options: options.map(|o| o.iter().map(|(n, on)| (n.to_string(), *on)).collect()),
+            frame: frame(20.0, 120.0, 200.0, 60.0),
+            expected_revision: expected.into(),
+        })
+    };
+    // Two options changed together from the defaults: not measured.
+    let unmeasured = error(service.handle(&place(
+        Some(&[("encode_url", false), ("display_in_find_mode", true)]),
+        &base,
+    )));
+    assert_eq!(unmeasured["kind"], "unsupported", "{unmeasured:#}");
+    let placed = ok(service.handle(&place(None, &base)));
+    assert_eq!(placed["status"], "placed", "{placed:#}");
+    assert_eq!(placed["options"], "0x800d");
+    assert_eq!(placed["verified"]["fresh_connection"], true);
+    let after = get_layout(&mut service);
+    let top = after["objects"].as_array().unwrap().last().unwrap().clone();
+    assert_eq!(top["ref"], placed["object"], "{after:#}");
+    assert_eq!(top["kind"], "web_viewer");
+    assert_eq!(
+        top["frame"],
+        json!({"left": 20.0, "top": 120.0, "width": 200.0, "height": 60.0})
+    );
+    let again = ok(service.handle(&place(None, &base)));
+    assert_eq!(again["status"], "already_applied", "{again:#}");
+    host.stop();
+
+    let reopened = common::host(&file, "OpenMaker Server test restart");
+    let mut service = Service::new(target(&reopened, ACCOUNT, PASSWORD));
+    let kept = get_layout(&mut service);
+    assert_eq!(kept["objects"].as_array().unwrap().last(), Some(&top));
+    let mut opened = common::provider(&reopened);
+    let layout =
+        om_data::DataProvider::render_layout(&mut opened, fixture::LAYOUT.try_into().unwrap())
+            .unwrap()
+            .unwrap()
+            .layout;
+    let viewer = layout
+        .objects
+        .get(*layout.objects.root.last().unwrap())
+        .unwrap();
+    assert_eq!(viewer.web_viewer().map(|o| o.0), Some(0x800d));
+    let address = viewer.calcs.web_address.as_ref().expect("the web address");
+    assert_eq!(address.polish.field_references().len(), 1);
+    om_data::DataProvider::close(&mut opened);
     reopened.stop();
 }
 
@@ -497,6 +595,55 @@ fn a_set_up_layout_keeps_its_name_views_and_menus_after_a_restart() {
         json!({"top": 50.0, "bottom": 60.0, "left": 70.0, "right": 80.0})
     );
     reopened.stop();
+}
+
+/// A rename keeps what a layout's flags hold only in its catalog index
+/// entry (#977): "Use fixed page margins" (`f1` bit `0x40`) and "Include in
+/// layout menus" cleared (`f0` bit `0x08`) stay as they are, and both
+/// `layout_setup` and `get_layout` report them.
+#[test]
+fn a_rename_keeps_flags_the_layout_holds_only_in_its_index_entry() {
+    let mut tree = form_tree();
+    fixture::index_layouts(&mut tree);
+    for key in [0xf1u8, 0xf0] {
+        tree.remove(&[&[4], &[5], &[2], &[key]]);
+    }
+    for (key, value) in [(0xf1u8, 0x40u64), (0xf0, 0x08)] {
+        tree.put(
+            &[&[4], &[1], &[7], &[2], &[key]],
+            OwnedNode::leaf(Vec::new(), value.to_be_bytes().to_vec()),
+        );
+    }
+    let file = TempFile::from_tree("author-layout-setup-index", &tree);
+    let host = host(&file, "OpenMaker Server test");
+    let mut service = Service::new(target(&host, ACCOUNT, PASSWORD));
+    let get = |service: &mut Service, name: &str| {
+        ok(service.handle(&Command::GetLayout(LayoutParams {
+            layout: None,
+            layout_name: Some(name.into()),
+        })))
+    };
+    let notes = get(&mut service, "Notes");
+    assert_eq!(notes["fixed_page_margins"], true, "{notes:#}");
+    let set = ok(service.handle(&Command::LayoutSetup(LayoutSetupParams {
+        layout: Some(text(&notes["layout"]["ref"]).to_owned()),
+        layout_name: None,
+        expected_revision: text(&notes["revision"]).to_owned(),
+        name: Some("Meeting notes".into()),
+        views: None,
+        default_view: None,
+        include_in_layout_menus: None,
+        options: None,
+        fixed_page_margins: None,
+        page_margins: None,
+    })));
+    assert_eq!(set["status"], "set_up", "{set:#}");
+    assert_eq!(set["verified"]["fresh_connection"], true, "{set:#}");
+    assert_eq!(set["fixed_page_margins"], true);
+    assert_eq!(set["include_in_layout_menus"], false);
+    let renamed = get(&mut service, "Meeting notes");
+    assert_eq!(renamed["fixed_page_margins"], true, "{renamed:#}");
+    host.stop();
 }
 
 /// set_field_control shows the Name field as a pop-up menu with a value

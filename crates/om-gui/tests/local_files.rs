@@ -1246,6 +1246,96 @@ fn consecutive_fields_are_drafts_until_save_and_survive_reopen() {
     reader.close();
 }
 
+#[test]
+fn variable_data_source_open_reports_file_errors_and_continues() {
+    use om_hbam::OwnedNode;
+    use om_scripts::{flag, ScriptStep, StepData};
+
+    let folder = Folder::new("variable-source");
+    let mut peer = fixture::tree(&[], true);
+    fixture::add_local_accounts(&mut peer);
+    fixture::write_tree(&folder.0.join("Peer.fmp12"), &peer);
+    let outside = Folder::new("absolute-variable-source");
+    let absolute_peer = outside.0.join("AbsolutePeer.fmp12");
+    fixture::write_tree(&absolute_peer, &peer);
+
+    let open = || {
+        let mut step = ScriptStep::new(33);
+        step.flags |= flag::FILE_REFERENCE | flag::OPTION;
+        step.set_data_leaf(
+            StepData::FILE_REFERENCES,
+            Some(OwnedNode::leaf([StepData::FILE_REFERENCES], [1, 1])),
+        );
+        step
+    };
+    let script = |id, name, path: &str| {
+        fixture::script(
+            id,
+            name,
+            vec![
+                fixture::on(86, true),
+                fixture::set_variable("$$RelatedPath", &format!("{path:?}")),
+                open(),
+                fixture::set_variable("$openError", "Get ( LastError )"),
+                show(&format!("\"{name}:\" & $openError")),
+            ],
+        )
+    };
+    let mut scripts = vec![
+        script(1, "Unset", ""),
+        script(2, "Missing", "file:Missing.fmp12"),
+        script(3, "Relative", "file:Peer.fmp12"),
+    ];
+    let mut cases = vec![
+        ("Unset", "Unset:802"),
+        ("Missing", "Missing:100"),
+        ("Relative", "Relative:0"),
+    ];
+    if cfg!(target_os = "macos") {
+        let path = om_data::file_refs::local_file_path(&absolute_peer.canonicalize().unwrap());
+        scripts.push(script(
+            4,
+            "Absolute",
+            &path.replacen("file:", "filemac:", 1),
+        ));
+        cases.push(("Absolute", "Absolute:0"));
+    }
+    let mut root = fixture::tree(&scripts, true);
+    fixture::add_local_accounts(&mut root);
+    add_name_field(&mut root);
+    root.put(
+        &[&[32], &[5], &[1], &[16]],
+        om_scripts::text_node(&[], "Peer"),
+    );
+    let mut paths = 1u32.to_be_bytes().to_vec();
+    for text in ["", "", "$$RelatedPath"] {
+        paths.extend(om_scsu::encode_counted(text));
+    }
+    root.put(&[&[32], &[5], &[1], &[0x82]], OwnedNode::leaf([], paths));
+    fixture::write_tree(&folder.file(), &root);
+
+    let mut app = app();
+    common::open_menu(&mut app, "File");
+    common::click(&mut app, "Open...");
+    choose(&mut app, &folder.file());
+    sign_in(&mut app, fixture::PASSWORD);
+    wait_open(&mut app);
+    for (script, expected) in cases {
+        common::open_menu(&mut app, "Scripts");
+        common::click(&mut app, script);
+        common::wait_until(&mut app, expected, |a| {
+            a.query_by_label(expected).is_some() || a.state().error().is_some()
+        });
+        assert!(
+            app.query_by_label(expected).is_some(),
+            "{:?}",
+            app.state().error()
+        );
+        common::click(&mut app, "OK");
+        common::wait_until(&mut app, "script ended", |a| !a.state().script_running());
+    }
+}
+
 /// A local file whose script performs a script of the file beside it,
 /// through the window, with no server and no license: Root's data source
 /// names Peer by a plain relative name. Peer's script runs in Peer's own
@@ -2106,4 +2196,418 @@ fn the_script_workspace_shows_new_steps_of_a_filemaker_written_probe_file() {
         original_bytes,
         "the probe file is unchanged"
     );
+}
+
+/// A row shown while held has no stored version. Committing the new row
+/// without further edits must refresh that page before the next edit.
+#[test]
+fn a_committed_untouched_new_record_can_be_edited_in_its_window() {
+    use egui::Role;
+    use egui_kittest::kittest::By;
+    use om_hbam::slot::uint_segment;
+    use om_scripts::ScriptStep;
+
+    let folder = Folder::new("untouched-new-record");
+    let mut second = ScriptStep::new(122);
+    second.set_calculation(0, Some(&fixture::calc("\"Item Detail\"")));
+    let scripts = [fixture::script(
+        1,
+        "Start item",
+        vec![second, ScriptStep::new(7)],
+    )];
+    let mut root = fixture::tree(&scripts, true);
+    fixture::add_local_accounts(&mut root);
+    add_name_field(&mut root);
+    fixture::set_field_options(&mut root, fixture::TABLE, fixture::NAME, 4);
+    root.put(
+        &[
+            &uint_segment(fixture::TABLE),
+            &[3],
+            &[5],
+            &uint_segment(fixture::NAME),
+            &[0x0d],
+        ],
+        om_scripts::text_node(&[], "Default"),
+    );
+    fixture::write_tree(&folder.file(), &root);
+
+    let mut app = app();
+    common::open_menu(&mut app, "File");
+    common::click(&mut app, "Open...");
+    choose(&mut app, &folder.file());
+    sign_in(&mut app, fixture::PASSWORD);
+    wait_open(&mut app);
+    common::open_menu(&mut app, "Scripts");
+    common::click(&mut app, "Start item");
+
+    let title = By::new().role(Role::TextInput).label("Name");
+    common::wait_until(&mut app, "the held item in its new window", |a| {
+        a.state().window_name() == "Item Detail"
+            && a.state().is_settled()
+            && a.query_all(title.clone())
+                .any(|field| field.value().as_deref() == Some("Default"))
+    });
+
+    let stored = |value: &str| {
+        let file = om_hbam::HbamFile::open(folder.file()).unwrap();
+        let tree = file.key_tree().unwrap();
+        om_hbam::record::records(&tree, fixture::TABLE)
+            .into_iter()
+            .any(|row| {
+                row.cells
+                    .get(&fixture::NAME)
+                    .and_then(|cell| cell.text())
+                    .and_then(Result::ok)
+                    .as_deref()
+                    == Some(value)
+            })
+    };
+    assert!(!stored("Default"), "the versionless row is still held");
+    common::save_record(&mut app);
+    common::wait_until(&mut app, "the untouched record commit", |a| {
+        a.state().is_settled() && a.state().record_edit_state().is_none() && stored("Default")
+    });
+
+    app.query_all(title.clone())
+        .find(|field| field.value().as_deref() == Some("Default"))
+        .unwrap()
+        .click();
+    app.run_steps(3);
+    app.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    app.event(egui::Event::Text("Edited".into()));
+    common::wait_until(&mut app, "the typed draft", |a| {
+        a.state().record_edit_state() == Some(false)
+    });
+    common::save_record(&mut app);
+    common::wait_until(&mut app, "the post-create save to settle", |a| {
+        a.state().is_settled()
+    });
+    assert!(stored("Edited"), "the next edit must reach the stored row");
+}
+
+/// Set Field through a global match key creates the first child, whose
+/// stored position is visible before Commit and is written with that row.
+#[test]
+fn local_related_position_is_visible_before_commit() {
+    local_first_related(RelatedProbe::Position);
+}
+
+#[test]
+fn local_related_position_keeps_the_copied_uuid_key() {
+    local_first_related(RelatedProbe::IndexedPosition);
+}
+
+#[test]
+fn local_related_creation_keeps_the_validated_match_key() {
+    local_first_related(RelatedProbe::ValidatedUuidKey);
+}
+
+#[test]
+fn local_related_self_is_visible_after_an_intermediate_commit() {
+    local_first_related(RelatedProbe::ReplacingAmount {
+        intermediate_commit: true,
+    });
+}
+
+#[test]
+fn local_related_self_is_visible_without_an_intermediate_commit() {
+    local_first_related(RelatedProbe::ReplacingAmount {
+        intermediate_commit: false,
+    });
+}
+
+#[test]
+fn local_related_position_refuses_an_unmeasured_calculated_match_key() {
+    local_first_related(RelatedProbe::CalculatedMatchKey);
+}
+
+enum RelatedProbe {
+    Position,
+    IndexedPosition,
+    ValidatedUuidKey,
+    ReplacingAmount { intermediate_commit: bool },
+    CalculatedMatchKey,
+}
+
+fn local_first_related(probe: RelatedProbe) {
+    use fixture::{BODY, NAME, NOTES, NOTES_OCCURRENCE, OCCURRENCE, TABLE, TASK};
+    use om_hbam::{HbamFile, OwnedNode};
+    use om_scripts::{flag, Calculation, FieldSpec, ScriptStep, StoredKey};
+
+    const RESULT: u64 = 3;
+    const AMOUNT: u64 = 4;
+    let replacing = matches!(probe, RelatedProbe::ReplacingAmount { .. });
+    let intermediate_commit = matches!(
+        probe,
+        RelatedProbe::ReplacingAmount {
+            intermediate_commit: true
+        }
+    );
+    let refuses = matches!(probe, RelatedProbe::CalculatedMatchKey);
+    let validated = matches!(probe, RelatedProbe::ValidatedUuidKey);
+    let result_name = if replacing { "Amount" } else { "Position" };
+    let mut names = fixture::calculated_names();
+    names.add_field(NOTES, RESULT, result_name);
+    let amount = if validated {
+        names.add_field(NOTES, AMOUNT, "Amount");
+        " & \"|\" & Notes::Amount"
+    } else {
+        ""
+    };
+    let calc = |text: &str| {
+        let mut context = om_formula::Context::new(&names);
+        context.occurrence = Some(OCCURRENCE);
+        let compiled = om_formula::compile(text, &context).unwrap();
+        Calculation::new(
+            Some(om_formula::formatted::encode(&compiled.tokens)),
+            om_formula::polish::encode(&compiled.expr),
+        )
+    };
+    let set_related = |field, expression| {
+        let mut step = ScriptStep::new(76);
+        step.set_field_spec(
+            0,
+            Some(FieldSpec::new(
+                StoredKey::from_id(NOTES_OCCURRENCE).unwrap(),
+                StoredKey::from_id(field).unwrap(),
+                1,
+            )),
+        );
+        step.set_calculation(0, Some(&calc(expression)));
+        step
+    };
+    let mut pending = show("\"\"");
+    pending.set_calculation(
+        1,
+        Some(&calc(&format!(
+            "Get ( LastError ) & \"|\" & Count ( Notes::Task ) & \"|\" & Notes::{result_name} & \"|\" & Notes::Task{amount}",
+        ))),
+    );
+    let mut commit = ScriptStep::new(75);
+    commit.flags |= flag::NO_INTERACT;
+    let mut report = show("\"\"");
+    report.set_calculation(
+        1,
+        Some(&calc(&format!(
+            "Get ( LastError ) & \"|\" & Notes::{result_name}{amount}"
+        ))),
+    );
+    let mut steps = vec![
+        fixture::on(86, true),
+        fixture::set_field(NAME, "\"fresh key\""),
+        set_related(BODY, "\"linked\""),
+        pending,
+    ];
+    if validated {
+        steps.push(set_related(AMOUNT, "25"));
+    }
+    if replacing {
+        if intermediate_commit {
+            let mut after_commit = show("\"\"");
+            after_commit.set_calculation(
+                1,
+                Some(&calc(
+                    "\"first commit|\" & Get ( LastError ) & \"|\" & Notes::Amount",
+                )),
+            );
+            steps.extend([commit.clone(), after_commit]);
+        }
+        let mut assigned = show("\"\"");
+        assigned.set_calculation(
+            1,
+            Some(&calc(
+                "\"pending|\" & Get ( LastError ) & \"|\" & Notes::Amount",
+            )),
+        );
+        steps.extend([set_related(RESULT, "25"), assigned]);
+    }
+    steps.push(commit);
+    steps.push(report);
+    if refuses {
+        let mut revert = ScriptStep::new(51);
+        revert.flags |= flag::NO_INTERACT;
+        steps.push(revert);
+    }
+    let script = fixture::script(1, "Create first match", steps);
+    let mut root = fixture::tree(&[script], true);
+    fixture::add_local_accounts(&mut root);
+    add_name_field(&mut root);
+    fixture::add_calculated(&mut root);
+    fixture::set_field_options(&mut root, TABLE, NAME, 0x10000);
+    let relationship: &[&[u8]] = &[&[3], &[0xfb], &[5], &[1], &[2]];
+    let mut definition = root.at(relationship).unwrap().value.clone().unwrap();
+    let flags = definition.len() - 4;
+    definition[flags..].copy_from_slice(&0x10u32.to_be_bytes());
+    root.put(relationship, OwnedNode::leaf(Vec::new(), definition));
+    let (kind, options, formula, tag) = match probe {
+        RelatedProbe::Position => (2, 0x0008_0000, "Get ( RecordNumber )", "related-position"),
+        RelatedProbe::IndexedPosition => (
+            2,
+            0x8008_0000,
+            "Get ( RecordNumber )",
+            "related-position-uuid",
+        ),
+        RelatedProbe::ValidatedUuidKey => (
+            2,
+            0x8008_0000,
+            "Get ( RecordNumber )",
+            "related-position-validated-uuid",
+        ),
+        RelatedProbe::CalculatedMatchKey => (
+            2,
+            0x8008_0000,
+            "Get ( RecordNumber )",
+            "related-position-calculated-key",
+        ),
+        RelatedProbe::ReplacingAmount {
+            intermediate_commit,
+        } => (
+            1,
+            0x0000_0088,
+            "If ( IsEmpty ( Self ) ; 0 ; Self + 1 )",
+            if intermediate_commit {
+                "related-replacing-self"
+            } else {
+                "related-replacing-self-no-intermediate-commit"
+            },
+        ),
+    };
+    fixture::add_field(
+        &mut root,
+        NOTES,
+        RESULT,
+        result_name,
+        kind,
+        2,
+        0,
+        options,
+        0,
+    );
+    fixture::add_formula(
+        &mut root,
+        &names,
+        (NOTES, NOTES_OCCURRENCE),
+        RESULT,
+        5,
+        formula,
+    );
+    if !matches!(probe, RelatedProbe::Position) {
+        fixture::set_field_options(&mut root, NOTES, TASK, 0xa000_0088);
+        fixture::add_formula(
+            &mut root,
+            &names,
+            (NOTES, NOTES_OCCURRENCE),
+            TASK,
+            5,
+            if refuses {
+                "\"calculated key\""
+            } else {
+                "Get ( UUID )"
+            },
+        );
+    }
+    if validated {
+        fixture::set_field_validation(&mut root, NOTES, TASK, 0x0000_041c);
+        fixture::add_field(&mut root, NOTES, AMOUNT, "Amount", 1, 2, 0, 0x8000_0008, 0);
+        fixture::add_formula(
+            &mut root,
+            &names,
+            (NOTES, NOTES_OCCURRENCE),
+            AMOUNT,
+            5,
+            "If ( IsEmpty ( Self ) ; 0 ; Self )",
+        );
+    }
+    let folder = Folder::new(tag);
+    fixture::write_tree(&folder.file(), &root);
+    let mut app = app();
+    common::open_menu(&mut app, "File");
+    common::click(&mut app, "Open...");
+    choose(&mut app, &folder.file());
+    sign_in(&mut app, fixture::PASSWORD);
+    wait_open(&mut app);
+    common::open_menu(&mut app, "Scripts");
+    common::click(&mut app, "Create first match");
+    let initial = if refuses {
+        "0|0||"
+    } else if replacing {
+        "0|1|0|fresh key"
+    } else if validated {
+        "0|1|1|fresh key|0"
+    } else {
+        "0|1|1|fresh key"
+    };
+    common::wait_for_label(&mut app, initial);
+    let before_commit = HbamFile::open(folder.file())
+        .unwrap()
+        .records(NOTES)
+        .unwrap();
+    assert!(before_commit
+        .iter()
+        .all(|row| { row.text(BODY).transpose().unwrap().as_deref() != Some("linked") }));
+    common::click(&mut app, "OK");
+    if intermediate_commit {
+        common::wait_for_label(&mut app, "first commit|0|0");
+        let saved_rows = HbamFile::open(folder.file())
+            .unwrap()
+            .records(NOTES)
+            .unwrap();
+        let linked = saved_rows
+            .iter()
+            .find(|row| row.text(BODY).transpose().unwrap().as_deref() == Some("linked"))
+            .unwrap();
+        assert_eq!(
+            linked.text(RESULT).transpose().unwrap().as_deref(),
+            Some("0")
+        );
+        common::click(&mut app, "OK");
+    }
+    if replacing {
+        common::wait_for_label(&mut app, "pending|0|26");
+        common::click(&mut app, "OK");
+    }
+    let committed = if refuses {
+        "3|"
+    } else if replacing {
+        "0|26"
+    } else if validated {
+        "0|1|25"
+    } else {
+        "0|1"
+    };
+    common::wait_for_label(&mut app, committed);
+    common::click(&mut app, "OK");
+    common::wait_until(&mut app, "the script to finish", |app| {
+        !app.state().script_running()
+    });
+    assert!(app.state().error().is_none(), "{:?}", app.state().error());
+    common::open_menu(&mut app, "File");
+    common::click(&mut app, "Close");
+    common::wait_until(&mut app, "the local file to close", |a| {
+        !a.state().is_open()
+    });
+    let file = HbamFile::open(folder.file()).unwrap();
+    let rows = file.records(NOTES).unwrap();
+    if refuses {
+        assert_eq!(rows, before_commit);
+        return;
+    }
+    let child = rows
+        .iter()
+        .find(|row| row.text(BODY).transpose().unwrap().as_deref() == Some("linked"))
+        .unwrap();
+    assert_eq!(
+        child.text(TASK).transpose().unwrap().as_deref(),
+        Some("fresh key")
+    );
+    assert_eq!(
+        child.text(RESULT).transpose().unwrap().as_deref(),
+        Some(if replacing { "26" } else { "1" })
+    );
+    if validated {
+        assert_eq!(
+            child.text(AMOUNT).transpose().unwrap().as_deref(),
+            Some("25")
+        );
+    }
 }

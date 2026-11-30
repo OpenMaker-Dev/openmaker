@@ -146,6 +146,22 @@ fn opened_as_filemaker_pro(port: u16) {
     assert!(third.read_only);
 }
 
+#[test]
+fn a_third_open_with_the_original_read_only_handle_starts_a_new_incarnation() {
+    let (file, _) = read_only_tasks("store-engine-third-open", &[]);
+    let mut session = server::connected(server::start(&file), "three opens");
+    let first = session.open_file("127.0.0.1", FILE).unwrap();
+    assert!(first.read_only);
+    let second = session.perform(&open_again(first.session_value)).unwrap();
+    assert_eq!(second, first.to_result());
+
+    let third_request = om_protocol::open_transaction("127.0.0.1", FILE, first.session_value, 3);
+    let third = om_protocol::parse_open_reply(&session.perform(&third_request).unwrap()).unwrap();
+    assert!(third.read_only);
+    assert_eq!(third.file_id, first.file_id);
+    assert_ne!(third.session_value, first.session_value);
+}
+
 /// An Open of a writable file the session has open, with the session value
 /// its reply gave, is not FileMaker Pro's pair: it is answered anew, before
 /// a Login as after one (what FileMaker Server does then is unmeasured;
@@ -495,8 +511,7 @@ fn a_clients_writes_are_refused_as_on_a_file_hosted_read_only() {
     // A program that deletes the table (op86), with the key the session's
     // connection gives it.
     use om_query::program::{leaf, opcode};
-    for i in 0..2 {
-        let (session, id) = &mut both.sessions[i];
+    for (i, (session, id)) in both.sessions.iter_mut().enumerate() {
         let mut program = OwnedNode::list(Vec::new(), Vec::new());
         for (key, value) in [
             (leaf::OPCODE, vec![opcode::DELETE_TABLE]),
@@ -521,12 +536,15 @@ fn a_clients_writes_are_refused_as_on_a_file_hosted_read_only() {
 
 /// docs/server-storage.md 11: on a file hosted read-only, on either
 /// engine alike, a server script opens no record for editing and creates
-/// none: Set Field and New Record fail with 3, "Command is unavailable",
-/// where the script sees it, and a script that sets a field and ends with
-/// the record open reports 3 too, never 0 with its edit dropped at the
-/// session's end. Set Next Serial Value fails with 3 before anything is
-/// written. A global, the session's own value, is set and read in the
-/// next step. Nothing changes.
+/// none: Set Field and New Record fail with 6, "File is read-only", where
+/// the script sees it, and a script that sets a field and ends with the
+/// record open reports 6 too, never 0 with its edit dropped at the
+/// session's end. Set Next Serial Value fails with 6 before anything is
+/// written. FileMaker Server's own script (script-runtime.md 13.28): Set
+/// Field, Commit Records, New Record and Delete Record answer 6, 0, 6 and
+/// 6, and the run's error is 0, as each error was kept in a variable. A
+/// global, the session's own value, is set and read in the next step.
+/// Nothing changes.
 #[test]
 fn server_scripts_that_would_write_fail_alike_on_both_engines() {
     let edit = fixture::script(
@@ -583,9 +601,27 @@ fn server_scripts_that_would_write_fail_alike_on_both_engines() {
             fixture::exit_with("Get ( LastError ) & \"|\" & Tasks::Setting"),
         ],
     );
+    let error = |name: &str| fixture::set_variable(name, "Get ( LastError )");
+    let four = fixture::script(
+        9,
+        "Four steps",
+        vec![
+            fixture::on(86, true),
+            fixture::go_to_record(1),
+            fixture::set_field(fixture::COUNT, "99"),
+            error("$set"),
+            ScriptStep::new(75),
+            error("$commit"),
+            ScriptStep::new(7),
+            error("$new"),
+            ScriptStep::new(9),
+            error("$delete"),
+            fixture::exit_with("$set & \"|\" & $commit & \"|\" & $new & \"|\" & $delete"),
+        ],
+    );
     let (file, _) = read_only_tasks(
         "store-engine-scripts",
-        &[edit, add, left_open, serial, global],
+        &[edit, add, left_open, serial, global, four],
     );
     let mut both = Both::host("scripts", file);
     let [by_file, by_store] = [0, 1].map(|i| {
@@ -606,8 +642,17 @@ fn server_scripts_that_would_write_fail_alike_on_both_engines() {
             (reply.error, reply.result)
         });
         assert_eq!(by_store, by_file, "script {script}");
-        assert_eq!(by_store.0, 3, "script {script}: {by_store:?}");
+        assert_eq!(by_store.0, 6, "script {script}: {by_store:?}");
     }
+    let [by_file, by_store] = [0, 1].map(|i| {
+        let reply = both.sessions[i]
+            .0
+            .perform_script_on_server(9, "", true)
+            .unwrap();
+        (reply.error, reply.result)
+    });
+    assert_eq!(by_store, by_file, "the four steps");
+    assert_eq!(by_store, (0, "6|0|6|6".to_owned()));
     both.unchanged();
 }
 

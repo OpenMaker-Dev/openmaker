@@ -843,6 +843,108 @@ fn a_sidebar_field_drop_saves_a_44_point_edit_box() {
     assert_eq!(field.rect.height(), 44.0);
 }
 
+/// Insert > Field... (#911) stages an edit box 253 points wide, its field
+/// chosen in the Inspector. With no click on the layout yet it is centered
+/// on the canvas shown, its bottom kept at the bottom of the short body, not
+/// in the Footer below (Save Layout places fields in the body); after a
+/// click on blank space it is centered on that point, its left kept at the
+/// layout's left edge, as FileMaker Pro 26.1.1's was. Undo takes back the
+/// insertion alone.
+#[test]
+fn insert_field_puts_its_edit_box_where_filemaker_pro_did() {
+    let file = form_file();
+    let hosted = hosted::host_file(
+        "insert-field",
+        Path::new(&file.0),
+        fixture::FILE,
+        (ACCOUNT, PASSWORD),
+    );
+    let mut other = hosted.opened();
+    let shown = other.layout_member(fixture::LAYOUT).unwrap().unwrap();
+    other
+        .set_layout_parts(om_data::layout_placement::PartsChange {
+            layout: u32::try_from(fixture::LAYOUT).unwrap(),
+            expected: catalog_revision(&shown),
+            change: om_data::layout_placement::PartChange::Add {
+                part_type: 7,
+                size: 22.0,
+            },
+        })
+        .unwrap();
+    other.close();
+    let mut app = open_window(&hosted);
+    common::click(&mut app, "Edit Layout");
+    common::wait_for_label(&mut app, "Field: Count (object 1)");
+    let inserted = |app: &mut common::App| {
+        common::open_menu(app, "Insert");
+        common::click(app, "Field...");
+        app.run_steps(2);
+        ["Left", "Top", "Width", "Height"].map(|side| {
+            app.get_by_label(&format!("New Field {side}"))
+                .accesskit_node()
+                .numeric_value()
+                .unwrap()
+        })
+    };
+    let [left, top, width, height] = inserted(&mut app);
+    assert_eq!([top, width, height], [200.0 - 44.0, 253.0, 44.0]);
+    assert!(left >= 0.0, "{left}");
+    shot(&mut app, "insert-field", "Insert > Field..., no click yet");
+    common::click(&mut app, "Field to Place");
+    app.get_all_by_label("Name").last().unwrap().click();
+    app.run_steps(3);
+    save_layout(&mut app);
+    common::wait_until(&mut app, "the inserted field saved", |app| {
+        assert!(app.state().error().is_none(), "{:?}", app.state().error());
+        app.state().is_settled() && app.query_by_label("New field Name").is_none()
+    });
+    let geometry = hosted
+        .opened()
+        .layout_geometry(fixture::LAYOUT.try_into().unwrap())
+        .unwrap()
+        .unwrap();
+    let field = geometry
+        .objects
+        .iter()
+        .find(|object| object.field_name.as_deref() == Some("Name"))
+        .unwrap();
+    assert_eq!(
+        [
+            field.rect.left,
+            field.rect.top,
+            field.rect.width(),
+            field.rect.height()
+        ],
+        [left, top, 253.0, 44.0]
+    );
+
+    // A click on blank space of the Body, 50 points from the layout's left.
+    let canvas = app.get_by_label("Layout canvas").rect();
+    click_at(&mut app, canvas.min + egui::vec2(22.0 + 50.0, 150.0));
+    assert_eq!(inserted(&mut app), [0.0, 150.0 - 22.0, 253.0, 44.0]);
+    shot(
+        &mut app,
+        "insert-field-click",
+        "Insert > Field... after a click 50 points from the left edge",
+    );
+
+    // Count nudged one point right, then a field inserted: Undo takes back
+    // the field, and the nudge stays.
+    click_at(&mut app, canvas.min + egui::vec2(22.0 + 170.0, 30.0));
+    let count = canvas_frame(&app, "Field: Count (object 1)");
+    app.key_press(egui::Key::ArrowRight);
+    app.run_steps(2);
+    let nudged = canvas_frame(&app, "Field: Count (object 1)");
+    assert_eq!(nudged[0], count[0] + 1.0);
+    inserted(&mut app);
+    assert_eq!(app.get_all_by_label("New field").count(), 2);
+    common::open_menu(&mut app, "Edit");
+    common::click(&mut app, "Undo");
+    app.run_steps(2);
+    assert_eq!(app.get_all_by_label("New field").count(), 1);
+    assert_eq!(canvas_frame(&app, "Field: Count (object 1)"), nudged);
+}
+
 /// Layout mode's Portal tool draws a portal; Portal Setup, which opens as
 /// the drawing ends, offers the occurrences related to the layout's and the
 /// number of rows, and Add Fields to Portal the occurrence's fields; Save
@@ -969,6 +1071,107 @@ fn a_portal_drawn_in_layout_mode_is_set_up_and_saved() {
         field.field_spec().map(|s| s.field_key),
         om_data::layout_placement::serial_value(fixture::BODY)
     );
+}
+
+/// Layout mode's Web Viewer tool draws a web viewer (#896); Web Viewer
+/// Setup, which opens as the drawing ends, takes a custom web address and
+/// refuses options FileMaker Pro was not seen to store; Save Layout places
+/// it with the operation `om-author`'s `place_web_viewer` uses, and a new
+/// connection reads it with its options and address.
+#[test]
+fn a_web_viewer_drawn_in_layout_mode_is_set_up_and_saved() {
+    use egui::accesskit::Role;
+    let file = form_file_with(NAME);
+    let hosted = hosted::host_file(
+        "place-web-viewer",
+        Path::new(&file.0),
+        fixture::FILE,
+        (ACCOUNT, PASSWORD),
+    );
+    let mut app = open_window(&hosted);
+    common::click(&mut app, "Edit Layout");
+    common::wait_until(&mut app, "the layout canvas", |app| {
+        app.query_by_label("Field: Name (object 1)").is_some()
+    });
+    common::click(&mut app, "Web Viewer");
+    let canvas = app.get_by_label("Layout canvas").rect();
+    let origin = canvas.min + egui::vec2(22.0, 0.0);
+    drag(
+        &mut app,
+        origin + egui::vec2(20.0, 60.0),
+        origin + egui::vec2(320.0, 170.0),
+    );
+    common::wait_until(&mut app, "Web Viewer Setup", |app| {
+        app.query_by_role_and_label(Role::MultilineTextInput, "Web Address")
+            .is_some()
+    });
+    app.get_by_role_and_label(Role::MultilineTextInput, "Web Address")
+        .click();
+    app.run_steps(2);
+    app.get_by_role_and_label(Role::MultilineTextInput, "Web Address")
+        .type_text("\"https://example.com/?q=\" & Name");
+    app.run_steps(2);
+    // Encoding off alone is a combination Pro was seen to store (W7); with
+    // Find mode on too it is not, and OK waits.
+    let checkbox = |app: &mut common::App, title: &str| {
+        app.get_by_role_and_label(Role::CheckBox, title).click();
+        app.run_steps(2);
+    };
+    checkbox(&mut app, "Automatically encode URL");
+    assert!(!app.get_by_label("OK").accesskit_node().is_disabled());
+    checkbox(&mut app, "Display content in Find mode");
+    assert!(app.get_by_label("OK").accesskit_node().is_disabled());
+    checkbox(&mut app, "Display content in Find mode");
+    checkbox(&mut app, "Automatically encode URL");
+    shot(
+        &mut app,
+        "web-viewer-setup",
+        "Web Viewer Setup for the drawn web viewer",
+    );
+    ok(&mut app);
+    let drafted = "New web viewer \"https://example.com/?q=\" & Name";
+    common::wait_for_label(&mut app, drafted);
+    // Setup's OK is a step of the draft's history: Undo drops the set-up
+    // viewer and Redo brings it back (#1076's review).
+    common::open_menu(&mut app, "Edit");
+    common::click(&mut app, "Undo");
+    assert!(app.query_by_label(drafted).is_none());
+    app.key_press_modifiers(
+        egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+        egui::Key::Z,
+    );
+    app.run_steps(3);
+    common::wait_for_label(&mut app, drafted);
+    save_layout(&mut app);
+    common::wait_until(&mut app, "the layout saved", |app| {
+        assert!(app.state().error().is_none(), "{:?}", app.state().error());
+        app.state().is_settled()
+            && app
+                .query_by_role_and_label(Role::MultilineTextInput, "Web Address")
+                .is_none()
+            && app
+                .query_by_label("New web viewer \"https://example.com/?q=\" & Name")
+                .is_none()
+    });
+    shot(&mut app, "web-viewer-saved", "the web viewer saved");
+    drop(app);
+
+    let mut reader = hosted.opened();
+    let member = reader.layout_member(fixture::LAYOUT).unwrap().unwrap();
+    reader.close();
+    let layout = om_data::layout_placement::decode(&member).unwrap();
+    let viewer = layout
+        .objects
+        .get(*layout.objects.root.last().unwrap())
+        .unwrap();
+    assert_eq!(viewer.web_viewer().map(|o| o.0), Some(0x800d));
+    let bounds = viewer.bounds.as_ref().unwrap();
+    assert_eq!(
+        (bounds.left, bounds.top, bounds.right, bounds.bottom),
+        (20.0, 60.0, 320.0, 170.0)
+    );
+    let address = viewer.calcs.web_address.as_ref().expect("the web address");
+    assert_eq!(address.polish.field_references().len(), 1);
 }
 
 /// Layout mode's New Layout / Report adds a Form layout on the occurrence
@@ -1129,6 +1332,31 @@ fn a_stored_field_is_moved_and_resized_and_kept() {
         .accesskit_node()
         .numeric_value();
     assert_eq!(left, Some(150.0));
+    common::open_menu(&mut app, "Edit");
+    shot(
+        &mut app,
+        "layout-undo-available",
+        "Undo enabled for the unsaved move",
+    );
+    common::click(&mut app, "Undo");
+    assert_eq!(
+        canvas_frame(&app, "Field: Count (object 1)"),
+        [110.0, 20.0, 230.0, 42.0]
+    );
+    shot(
+        &mut app,
+        "layout-undo-result",
+        "the move undone before Save Layout",
+    );
+    app.key_press_modifiers(
+        egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+        egui::Key::Z,
+    );
+    app.run_steps(3);
+    assert_eq!(
+        canvas_frame(&app, "Field: Count (object 1)"),
+        [150.0, 50.0, 270.0, 72.0]
+    );
     // Another layout, or Browse, would drop the move: both wait for Save
     // Layout or Revert Layout.
     common::click(&mut app, "Layout");
@@ -1169,32 +1397,137 @@ fn a_stored_field_is_moved_and_resized_and_kept() {
         "layout-zoom-200",
         "the same canvas at 200 percent",
     );
-    let from = app.get_by_label("Field: Count (object 1)").rect().center();
+    let field = app.get_by_label("Field: Count (object 1)").rect();
+    assert!(app.query_by_label("Resize right").is_none());
+    // The box starts on empty canvas and crosses only part of the field.
+    // At 200% its press origin must be converted back to canvas points.
+    drag(&mut app, field.min - egui::vec2(12.0, 12.0), field.center());
+    app.get_by_label("Resize right");
+    shot(
+        &mut app,
+        "layout-box-selected-200",
+        "Count selected by a box at 200 percent",
+    );
+    let from = field.center();
     drag(&mut app, from, from + egui::vec2(80.0, 60.0));
     let handle = app.get_by_label("Resize right").rect().center();
     drag(&mut app, handle, handle + egui::vec2(60.0, 0.0));
     common::open_menu(&mut app, "View");
     common::click(&mut app, "Actual Size");
     // The Inspector still measures in layout points.
+    // Move directly from one Inspector editor to the next without Return.
+    app.get_by_label("Object Width").click();
+    app.run_steps(3);
+    app.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    app.event(egui::Event::Text("160".into()));
+    app.run_steps(2);
     // A click on the Inspector's Height starts typing a value into it.
     app.get_by_label("Object Height").click();
     app.run_steps(3);
     app.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
-    app.event(egui::Event::Text("30".into()));
-    app.key_press(egui::Key::Enter);
+    app.event(egui::Event::Text("2".into()));
+    app.run_steps(2);
+    app.event(egui::Event::Text("7".into()));
+    app.run_steps(2);
+    // Selecting and replacing characters in the same editor keeps this
+    // one typing session.
+    let height = app.get_by_label("Object Height").rect();
+    drag(
+        &mut app,
+        egui::pos2(height.right() - 4.0, height.center().y),
+        egui::pos2(height.left() + 4.0, height.center().y),
+    );
+    app.event(egui::Event::Text("28".into()));
+    app.run_steps(2);
+    // An outside drag can keep the Inspector editor focused.
+    let handle = app.get_by_label("Resize bottom").rect().center();
+    drag(&mut app, handle, handle + egui::vec2(0.0, 2.0));
+    click_at(&mut app, origin + egui::vec2(420.0, 150.0));
+    assert_eq!(
+        canvas_frame(&app, "Field: Count (object 1)"),
+        [150.0, 50.0, 310.0, 80.0]
+    );
+    let history_key = |app: &mut common::App, redo: bool| {
+        let modifiers = if redo {
+            egui::Modifiers::COMMAND | egui::Modifiers::SHIFT
+        } else {
+            egui::Modifiers::COMMAND
+        };
+        app.key_press_modifiers(modifiers, egui::Key::Z);
+        app.run_steps(3);
+    };
+    history_key(&mut app, true);
+    assert_eq!(
+        canvas_frame(&app, "Field: Count (object 1)"),
+        [150.0, 50.0, 310.0, 80.0],
+        "a disabled Redo must not run Undo"
+    );
+    history_key(&mut app, false);
+    assert_eq!(
+        canvas_frame(&app, "Field: Count (object 1)"),
+        [150.0, 50.0, 310.0, 78.0],
+        "a canvas drag while an Inspector editor is focused gets its own step"
+    );
+    history_key(&mut app, false);
+    assert_eq!(
+        canvas_frame(&app, "Field: Count (object 1)"),
+        [150.0, 50.0, 310.0, 72.0],
+        "one Undo reverses the entire Inspector typing session"
+    );
+    history_key(&mut app, false);
+    assert_eq!(
+        canvas_frame(&app, "Field: Count (object 1)"),
+        [150.0, 50.0, 300.0, 72.0],
+        "switching Inspector editors starts a separate step"
+    );
+    history_key(&mut app, false);
+    assert_eq!(
+        canvas_frame(&app, "Field: Count (object 1)"),
+        [150.0, 50.0, 270.0, 72.0],
+        "one Undo reverses the full resize gesture"
+    );
+    history_key(&mut app, true);
+    history_key(&mut app, true);
+    history_key(&mut app, true);
+    history_key(&mut app, true);
+    // Both keys reach the app in one frame. Undo makes the next Redo available.
+    app.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+    app.key_press_modifiers(
+        egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+        egui::Key::Z,
+    );
     app.run_steps(3);
     assert_eq!(
         canvas_frame(&app, "Field: Count (object 1)"),
-        [150.0, 50.0, 300.0, 80.0]
+        [150.0, 50.0, 310.0, 80.0]
     );
-    shot(&mut app, "31-moved", "Count moved and resized, not saved");
-    save_layout(&mut app);
+    common::click(&mut app, "Field: Count (object 1)");
+    app.key_press(egui::Key::Delete);
+    app.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+    app.run_steps(3);
+    assert_eq!(
+        canvas_frame(&app, "Field: Count (object 1)"),
+        [150.0, 50.0, 310.0, 80.0],
+        "Undo in the same frame as Delete restores the object"
+    );
+    common::click(&mut app, "Field: Count (object 1)");
+    app.key_press(egui::Key::Delete);
+    app.run_steps(3);
+    assert!(app.query_by_label("Field: Count (object 1)").is_none());
+    // Undo Delete and then Save in one frame. Save writes the restored
+    // object with its earlier unsaved geometry.
+    app.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+    app.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::S);
+    app.run_steps(3);
     common::wait_until(&mut app, "the layout saved", |app| {
         assert!(app.state().error().is_none(), "{:?}", app.state().error());
         app.state().is_settled()
             && app.query_by_label("Field: Count (object 1)").is_some()
             && app.query_by_label("Resize right").is_none()
     });
+    common::open_menu(&mut app, "Edit");
+    app.get_by_label("Can't Undo");
+    app.get_by_label("Can't Redo");
     drop(app);
 
     // Over a new connection, and in a new window, it is where it was put.
@@ -1209,7 +1542,7 @@ fn a_stored_field_is_moved_and_resized_and_kept() {
             top: 50.0,
             left: 150.0,
             bottom: 80.0,
-            right: 300.0,
+            right: 310.0,
             other: Vec::new(),
         })
     );
@@ -1220,7 +1553,7 @@ fn a_stored_field_is_moved_and_resized_and_kept() {
     });
     assert_eq!(
         canvas_frame(&again, "Field: Count (object 1)"),
-        [150.0, 50.0, 300.0, 80.0]
+        [150.0, 50.0, 310.0, 80.0]
     );
     shot(&mut again, "32-reopened", "Count where it was put");
 }
@@ -1374,6 +1707,9 @@ fn shift_selection_moves_and_deletes_saved_objects_and_field_drafts_together() {
     assert!(app.query_by_label("Field to Place").is_none());
     click_at(&mut app, egui::vec2(160.0, 91.0), true);
     app.get_by_label("2 objects selected");
+    common::open_menu(&mut app, "Edit");
+    common::click(&mut app, "Select All");
+    app.get_by_label("3 objects selected");
     click_at(&mut app, egui::vec2(330.0, 91.0), false);
     assert!(app.query_by_label("2 objects selected").is_none());
     click_at(&mut app, egui::vec2(440.0, 160.0), false);
@@ -1427,6 +1763,12 @@ fn shift_selection_moves_and_deletes_saved_objects_and_field_drafts_together() {
         origin + egui::vec2(160.0, 91.0),
         origin + egui::vec2(190.0, 101.0),
     );
+    app.key_press(egui::Key::ArrowRight);
+    app.run_steps(3);
+    assert_eq!(
+        canvas_frame(&app, "Field: Count (object 1)"),
+        [141.0, 30.0, 261.0, 52.0]
+    );
     save_layout(&mut app);
     common::wait_until(&mut app, "the mixed selection saved", |app| {
         assert!(app.state().error().is_none(), "{:?}", app.state().error());
@@ -1448,8 +1790,8 @@ fn shift_selection_moves_and_deletes_saved_objects_and_field_drafts_together() {
         .iter()
         .find(|o| o.field_name.as_deref() == Some("Name"))
         .unwrap();
-    assert_eq!((count.rect.left, count.rect.top), (140.0, 30.0));
-    assert_eq!((name.rect.left, name.rect.top), (140.0, 90.0));
+    assert_eq!((count.rect.left, count.rect.top), (141.0, 30.0));
+    assert_eq!((name.rect.left, name.rect.top), (141.0, 90.0));
     reader.close();
 }
 
@@ -1828,6 +2170,11 @@ fn layout_setup_renames_the_layout_and_sets_its_views_and_options() {
     // replaces it.
     app.run_steps(2);
     assert!(common::text_field(&app, "Layout Name").is_focused());
+    let alert_option = "Show alerts when field isn't modifiable or no records are present";
+    assert_eq!(
+        app.get_by_label(alert_option).accesskit_node().toggled(),
+        Some(egui::accesskit::Toggled::False),
+    );
     shot(&mut app, "80-opened", "Layout Setup as it opens");
     app.input_mut()
         .events
@@ -1837,6 +2184,7 @@ fn layout_setup_renames_the_layout_and_sets_its_views_and_options() {
     // (re/layout-model.md 10.11).
     common::click(&mut app, "Enable Quick Find");
     common::click(&mut app, "Show current record indicator in List View");
+    common::click(&mut app, alert_option);
     shot(&mut app, "81-general", "Layout Setup's General tab");
     common::click(&mut app, "Views");
     common::click(&mut app, "List View");
@@ -1859,13 +2207,22 @@ fn layout_setup_renames_the_layout_and_sets_its_views_and_options() {
     });
     let mut reader = hosted.opened();
     let member = reader.layout_member(fixture::LAYOUT).unwrap().unwrap();
+    let index = reader.layout_index().unwrap().unwrap();
     reader.close();
     assert_eq!(
         om_data::layout_catalog::member_name(&member).as_deref(),
         Some("Task Board")
     );
-    let flags = member.child(&[0xf1]).and_then(|n| n.value.clone());
-    assert_eq!(flags, Some(0x00f3_8849_u64.to_be_bytes().to_vec()));
+    let entry = index
+        .child(&[7])
+        .unwrap()
+        .child(&uint_segment(fixture::LAYOUT))
+        .unwrap();
+    let expected = 0x00f3_a849_u64.to_be_bytes();
+    for node in [&member, entry] {
+        let flags = node.child(&[0xf1]).and_then(|n| n.value.as_deref());
+        assert_eq!(flags, Some(expected.as_slice()));
+    }
     let def = om_data::layout_placement::definition(&member).unwrap();
     let margins = def.custom_margins.unwrap();
     assert_eq!(
@@ -1899,6 +2256,9 @@ fn a_stored_text_is_retyped_in_layout_mode_and_saved() {
     common::wait_until(&mut app, "the layout canvas", |app| {
         app.query_by_label("Text (object 1)").is_some()
     });
+    let edge = app.get_by_label("Layout width").rect().center();
+    drag(&mut app, edge, edge - egui::vec2(30.0, 0.0));
+    let draft_edge = app.get_by_label("Layout width").rect().center();
     let at = app.get_by_label("Text (object 1)").rect().center();
     common::workspace::double_click_at(&mut app, at);
     common::wait_until(&mut app, "the text being typed", |app| {
@@ -1907,6 +2267,18 @@ fn a_stored_text_is_retyped_in_layout_mode_and_saved() {
     app.input_mut()
         .events
         .push(egui::Event::Text(" date".into()));
+    app.run_steps(2);
+    app.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+    app.run_steps(2);
+    assert_eq!(
+        common::text_field(&app, "Text being typed")
+            .accesskit_node()
+            .value()
+            .as_deref(),
+        Some("Due")
+    );
+    assert_eq!(app.get_by_label("Layout width").rect().center(), draft_edge);
+    app.event(egui::Event::Text(" date".into()));
     app.run_steps(2);
     shot(&mut app, "70-retyping", "the stored text being typed");
     // Saved with Ctrl+S while still typing: the words go as Return would
@@ -1993,6 +2365,69 @@ fn part_setup_turns_on_the_bodys_page_break() {
     reader.close();
     let parts = om_data::layout_placement::parts(&member).unwrap();
     assert_eq!(parts[0].flags & PAGE_BREAK_BEFORE, PAGE_BREAK_BEFORE);
+}
+
+/// A retyped text whose Save Layout meets a layout another client changed
+/// (306) stays unsaved: the alert says it is kept, closing still waits for
+/// Save or Revert Layout, and Revert Layout discards it (#1048's re-check).
+#[test]
+fn a_retyped_text_is_kept_when_save_layout_meets_a_changed_layout() {
+    let mut tree = form_tree(encode::text_object(1, &rect(110.0, 20.0, 120.0, 20.0)));
+    let layout = uint_segment(fixture::LAYOUT);
+    tree.put(
+        &[&[4], &[5], &layout, &[5], &[1], &[1]],
+        om_scripts::text_node(&[], "Due"),
+    );
+    let file = fixture::TempFile::from_tree("gui-retype-conflict", &tree);
+    let hosted = hosted::host_file(
+        "retype-conflict",
+        Path::new(&file.0),
+        fixture::FILE,
+        (ACCOUNT, PASSWORD),
+    );
+    let mut app = open_window(&hosted);
+    common::click(&mut app, "Edit Layout");
+    common::wait_until(&mut app, "the layout canvas", |app| {
+        app.query_by_label("Text (object 1)").is_some()
+    });
+    let at = app.get_by_label("Text (object 1)").rect().center();
+    common::workspace::double_click_at(&mut app, at);
+    common::wait_until(&mut app, "the text being typed", |app| {
+        app.query_by_label("Text being typed").is_some()
+    });
+    app.event(egui::Event::Text(" date".into()));
+    app.run_steps(2);
+    app.key_press(egui::Key::Enter);
+    app.run_steps(2);
+    // Another client adds a Footer: the layout's revision moves on.
+    let mut other = hosted.opened();
+    let shown = other.layout_member(fixture::LAYOUT).unwrap().unwrap();
+    other
+        .set_layout_parts(om_data::layout_placement::PartsChange {
+            layout: u32::try_from(fixture::LAYOUT).unwrap(),
+            expected: catalog_revision(&shown),
+            change: om_data::layout_placement::PartChange::Add {
+                part_type: 7,
+                size: 22.0,
+            },
+        })
+        .unwrap();
+    other.close();
+    save_layout(&mut app);
+    common::wait_until(&mut app, "the refusal", |app| app.state().error().is_some());
+    let error = app.state().error().unwrap().to_owned();
+    assert!(error.contains("are kept"), "{error}");
+    assert!(app.state().layout_unsaved(), "the retyped text is kept");
+    common::click(&mut app, "OK");
+    common::wait_until(&mut app, "the layout read again", |app| {
+        app.state().is_settled()
+    });
+    app.run_steps(5);
+    assert!(app.state().layout_unsaved(), "still kept after the read");
+    common::open_menu(&mut app, "Layouts");
+    common::click(&mut app, "Revert Layout");
+    app.run_steps(2);
+    assert!(!app.state().layout_unsaved());
 }
 
 /// Part Setup's Create adds a Header above the body, which moves the body's
@@ -2129,10 +2564,156 @@ fn part_setup_creates_and_deletes_a_header_and_the_body_boundary_is_dragged() {
         "95-part-boundary",
         "the Body dragged 40 points taller",
     );
-    drop(app);
     assert_eq!(
         read(&hosted),
         (vec![(4, 0.0, 240.0), (7, 240.0, 22.0)], 20.0)
+    );
+
+    // The Part tool's button dropped within the parts adds none, as
+    // FileMaker Pro 26.1.1 added none at any such drop (#885).
+    let tool = app.get_by_label("Part Tool").rect().center();
+    let canvas = app.get_by_label("Layout canvas").rect();
+    drag(&mut app, tool, canvas.min + egui::vec2(200.0, 60.0));
+    common::wait_until(&mut app, "the drop refused", |app| {
+        app.state().error().is_some()
+    });
+    assert_eq!(
+        app.state().error(),
+        Some("This part cannot be positioned here.")
+    );
+    shot(
+        &mut app,
+        "95b-part-tool-refused",
+        "the Part tool dropped within the Body",
+    );
+    common::click(&mut app, "OK");
+    app.run_steps(2);
+
+    // Dropped 17 points below the layout's last part, it opens Part
+    // Definition alone with the kinds that follow the Footer offered and
+    // the first chosen, and OK adds that part from the Footer's bottom
+    // down to the drop point, as Pro's did on a List layout.
+    let tool = app.get_by_label("Part Tool").rect().center();
+    drag(&mut app, tool, canvas.min + egui::vec2(200.0, 262.0 + 17.0));
+    common::wait_until(&mut app, "the Part tool's Part Definition", |app| {
+        app.query_by_role_and_label(Role::RadioButton, "Title Footer")
+            .is_some()
+    });
+    assert!(
+        app.query_by_role_and_label(Role::Button, "Create")
+            .is_none(),
+        "Part Definition opens without Part Setup's list"
+    );
+    let radio = |app: &common::App, kind: &str| {
+        let radio = app.get_by_role_and_label(Role::RadioButton, kind);
+        let node = radio.accesskit_node();
+        (
+            node.toggled() == Some(egui::accesskit::Toggled::True),
+            !node.is_disabled(),
+        )
+    };
+    assert_eq!(radio(&app, "Title Footer"), (true, true));
+    assert_eq!(radio(&app, "Bottom Navigation"), (false, true));
+    assert_eq!(
+        radio(&app, "Header"),
+        (false, false),
+        "not after the Footer"
+    );
+    shot(
+        &mut app,
+        "96-part-tool",
+        "the Part tool dropped below the Footer, Title Footer chosen",
+    );
+    common::click(&mut app, "OK");
+    common::wait_until(&mut app, "the Part tool's part saved", |app| {
+        assert!(app.state().error().is_none(), "{:?}", app.state().error());
+        app.state().is_settled() && app.query_by_label("Title Footer boundary").is_some()
+    });
+    assert!(
+        app.query_by_role_and_label(Role::RadioButton, "Title Footer")
+            .is_none(),
+        "Part Definition closed"
+    );
+    shot(
+        &mut app,
+        "97-part-tool-title-footer",
+        "the Title Footer the Part tool added",
+    );
+    assert_eq!(
+        read(&hosted),
+        (
+            vec![(4, 0.0, 240.0), (7, 240.0, 22.0), (8, 262.0, 17.0)],
+            20.0
+        )
+    );
+
+    // Insert > Part... (#911) opens the same Part Definition with the first
+    // kind the layout lacks chosen, as FileMaker Pro 26.1.1's did: OK alone
+    // adds a Top Navigation part.
+    common::open_menu(&mut app, "Insert");
+    shot(&mut app, "98-insert-menu", "Layout mode's Insert menu");
+    common::click(&mut app, "Part...");
+    common::wait_until(&mut app, "Insert > Part's Part Definition", |app| {
+        app.query_by_role_and_label(Role::RadioButton, "Top Navigation")
+            .is_some()
+    });
+    shot(
+        &mut app,
+        "99-insert-part",
+        "Insert > Part..., the first kind offered chosen",
+    );
+    common::click(&mut app, "OK");
+    common::wait_until(&mut app, "Insert > Part's part saved", |app| {
+        assert!(app.state().error().is_none(), "{:?}", app.state().error());
+        app.state().is_settled() && app.query_by_label("Top Navigation boundary").is_some()
+    });
+    assert_eq!(
+        read(&hosted),
+        (
+            vec![
+                (12, 0.0, 22.0),
+                (4, 22.0, 240.0),
+                (7, 262.0, 22.0),
+                (8, 284.0, 17.0)
+            ],
+            42.0
+        )
+    );
+
+    // Again, with a Top Navigation part: Title Header is chosen, and OK
+    // adds it 22 points high right below the Top Navigation, the parts
+    // below moving down 22 points, as FileMaker Pro 26.1.1's Insert > Part
+    // did.
+    common::open_menu(&mut app, "Insert");
+    common::click(&mut app, "Part...");
+    common::wait_until(&mut app, "Insert > Part's Part Definition", |app| {
+        app.query_by_role_and_label(Role::RadioButton, "Title Header")
+            .is_some()
+    });
+    assert_eq!(
+        app.get_by_role_and_label(Role::RadioButton, "Title Header")
+            .accesskit_node()
+            .toggled(),
+        Some(egui::accesskit::Toggled::True)
+    );
+    common::click(&mut app, "OK");
+    common::wait_until(&mut app, "Insert > Part's Title Header saved", |app| {
+        assert!(app.state().error().is_none(), "{:?}", app.state().error());
+        app.state().is_settled() && app.query_by_label("Title Header boundary").is_some()
+    });
+    drop(app);
+    assert_eq!(
+        read(&hosted),
+        (
+            vec![
+                (12, 0.0, 22.0),
+                (0, 22.0, 22.0),
+                (4, 44.0, 240.0),
+                (7, 284.0, 22.0),
+                (8, 306.0, 17.0)
+            ],
+            64.0
+        )
     );
 }
 
@@ -2162,8 +2743,51 @@ fn dragging_the_layouts_right_edge_sets_its_width() {
     common::wait_until(&mut app, "the layout canvas", |app| {
         app.query_by_label("Field: Count (object 1)").is_some()
     });
+    let field = "Field: Count (object 1)";
+    common::click(&mut app, field);
+    let original_frame = canvas_frame(&app, field);
     let edge = app.get_by_label("Layout width").rect().center();
-    drag(&mut app, edge, edge - egui::vec2(100.0, 0.0));
+    let partial = edge - egui::vec2(50.0, 0.0);
+    let to = edge - egui::vec2(100.0, 0.0);
+    let width_pointer = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        pressed,
+        button: egui::PointerButton::Primary,
+        modifiers: egui::Modifiers::NONE,
+    };
+    app.event(egui::Event::PointerMoved(edge));
+    app.event(width_pointer(edge, true));
+    app.step();
+    app.event(egui::Event::PointerMoved(partial));
+    // The handle draws the staged width on the frame after the move.
+    app.run_steps(2);
+    assert_ne!(app.get_by_label("Layout width").rect().center(), edge);
+    app.get_by_label("Resize right");
+    // Keys between two frames of this resize must not move or delete
+    // the selection, or split the width gesture into multiple undo steps.
+    app.key_press(egui::Key::ArrowRight);
+    app.key_press(egui::Key::Delete);
+    app.key_press(egui::Key::Backspace);
+    app.step();
+    assert_eq!(canvas_frame(&app, field), original_frame);
+    app.event(egui::Event::PointerMoved(to));
+    app.step();
+    app.event(width_pointer(to, false));
+    app.run_steps(3);
+    let resized_edge = app.get_by_label("Layout width").rect().center();
+    assert_eq!(resized_edge.x, edge.x - 100.0);
+    app.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+    app.run_steps(3);
+    assert_eq!(app.get_by_label("Layout width").rect().center(), edge);
+    app.key_press_modifiers(
+        egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+        egui::Key::Z,
+    );
+    app.run_steps(3);
+    assert_eq!(
+        app.get_by_label("Layout width").rect().center(),
+        resized_edge
+    );
     shot(&mut app, "91-width", "the layout's right edge dragged in");
     save_layout(&mut app);
     common::wait_until(&mut app, "the saved width", |app| {

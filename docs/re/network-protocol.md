@@ -95,6 +95,15 @@ Observations (High unless noted):
   self-signed RSA-2048 cert (`FMCertificateStore::CreateSelfSignPEMFile`, subject
   "Claris Self Signed Certificate (Not for Production Use)", 1-year validity) for
   the server role.
+- The default server certificate as served (observed, FileMaker Server
+  26.0.3 on Ubuntu, a fresh install with SSL on, 2026-11-25): X.509
+  **version 1** (no extensions), RSA, issued by `CN=Claris Root Authority`
+  (not by itself), subject `CN=Claris Self Signed Certificate (Not for
+  Production Use)`, no subjectAltName, valid one year from the install.
+  Verifiers built on webpki (rustls) refuse a version 1 certificate before
+  they look at its issuer or names (`UnsupportedCertVersion`), so no trusted
+  root makes it verify there; OpenMaker connects to it only when the user
+  permits its fingerprint (docs/mobile-client.md).
 
 ### Other open ports on the test host (banners only; High)
 
@@ -1143,10 +1152,14 @@ FileMaker Server 26.0.3 for Ubuntu:
   FileMaker Server's replies during opening, closing and Pause remain
   unmeasured.
 
-OpenMaker Server answers `0x4fb5` for unhosted names and still answers
-4 for a hosted file that is closing, closed or opening. The change
-for the measured `CLOSED` case is tracked in
-[#939](https://github.com/OpenMaker-Dev/openmaker/issues/939).
+OpenMaker Server answers `0x4fb5` for unhosted names and for a hosted
+file that is closed, as FileMaker Server does, and 4 for one that is
+closing or opening, its earlier choice, kept while FileMaker Server's
+answer for these is unmeasured ([#992](https://github.com/OpenMaker-Dev/openmaker/issues/992)). A paused file's Open is held
+unanswered until it resumes, within the connection's limits on held
+requests (64 requests of 8 MiB in all), past which it is refused at once
+with the CORBA system exception `IMP_LIMIT` (OpenMaker's choice;
+admin-console.md, "Pausing a file").
 
 Record/data transactions reuse the LIFO body with the HBAM slot codec:
 `RCUploadDownload::Call` (0x1d27a1c) frames `PushPtr`/`PushLen` + a packed slot
@@ -1321,8 +1334,11 @@ one's session there, related files and the files a script opens alike
 Login. No empty-password Login is sent [I: OpenMaker's choice, until what
 it stands for is known]. Otherwise:
 - An Open answered 0x4fb5 (`kFileNotFound`, above), or 4, which OpenMaker
-  Server answers for a hosted file it is not serving (and answered for a
-  name it does not host before #914), moves on to the next path.
+  Server answers for a hosted file that is closing or opening (and
+  answered for a name it does not host before
+  [#914](https://github.com/OpenMaker-Dev/openmaker/issues/914), and for a
+  closed file before [#939](https://github.com/OpenMaker-Dev/openmaker/issues/939)),
+  moves on to the next path.
 - The first file the host has, or a file already open (the opened file
   included), is the data source's file.
 - A host that could not be reached (no connection: host lookup, connect
@@ -1590,18 +1606,17 @@ before its one Login, the bool 1 in both replies [O].
 So one case is observed: a second Open of a file whose first reply said
 read only, before any Login on it, carrying that reply's session value,
 on the same connection. Every other Open of a file the session has open
-is unmeasured on FileMaker Server: a writable file, an Open after a
-Login, a handle of 0 or of a value the server did not give, a file that
-became read only after its first reply. OpenMaker Server repeats the
-first reply as it was for the observed case alone, and answers every
-other Open of an open file as it always did: it ends what the session
-held in the file (its Login, locks and staged records) and gives a fresh
-nonce and session value. An Open that is refused is never a repeat:
-OpenMaker Server answers Block New Users (1638, below), a name it does
-not host (`0x4fb5`) and a file it does not serve now (4; 5.5) before it
-looks at what the session has open, and only a reply with status 0
-carries the read-only bool it found for the file (1638's bool is the
-captured constant).
+is unmeasured on FileMaker Server, including a third Open carrying the
+same session value before Login. OpenMaker Server repeats the first
+reply once per read-only incarnation. A successful Login also ends the
+opportunity to repeat. An Open after either event, or any other Open
+outside the observed pair, takes the ordinary path: it ends what the
+session held in the file (its Login, locks and staged records) and gives
+a fresh nonce and session value. Block New Users (1638, below), an
+unhosted name or closed file (`0x4fb5`), and a file that is closing or
+opening (4; 5.5) are handled before repeat eligibility is checked.
+Only a successful reply carries the read-only bool for the file
+(1638's bool is the captured constant).
 
 **Back channel and padding.** The three Open replies' back channels were
 `fe 01` and 2, 1 and 2 more bytes: the CPU report with its random tail
@@ -2688,7 +2703,9 @@ connection, as for record notifications (write-path.md 6.4, "Call"):
   bytes>` (7 of 7 calls).
 
 OpenMaker Server sends these messages this way, and holds a paused file's
-requests while it answers everything else
+requests while it answers everything else, within the connection's limits
+on held requests (64 requests of 8 MiB in all), past which one is refused
+at once with the CORBA system exception `IMP_LIMIT`
 ([../admin-console.md](../admin-console.md), "Administration in
 om-server").
 

@@ -76,7 +76,12 @@
 //! is deleted. After a run that completed, it deletes the schedule's
 //! oldest backups past its keep count among those that are not preserved
 //! ([`BackupTask::keep`]): only folders of that schedule's name with a
-//! `backup.config`, in the target folder. A folder is removed through the
+//! `backup.config`, in the target folder; but not one that is the newest
+//! backup of the schedule holding a hosted file (open or closed, at its
+//! place in the layout) that no newer backup that stays holds, so that a
+//! run which left a closed file out never retires the last backup of it
+//! (OpenMaker's choice). It reads names only, not whether a copy can be
+//! restored, and never deletes what the keep count alone would not. A folder is removed through the
 //! handle it was checked on, its contents first and then its name, which
 //! fails unless the name still holds an empty folder. One run copies at a
 //! time across the server (FileMaker's Parallel Backup off); a run due
@@ -264,6 +269,12 @@ pub(crate) struct Backups {
     #[cfg(debug_assertions)]
     #[allow(clippy::type_complexity)]
     removing: Mutex<Option<Box<dyn FnMut() + Send>>>,
+    /// A test fixture: run once a backup is written and its run has let go
+    /// of its files, before the hosted files' paths are resolved for
+    /// retention ([`crate::ServerHandle::after_backup_written`]).
+    #[cfg(debug_assertions)]
+    #[allow(clippy::type_complexity)]
+    written: Mutex<Option<Box<dyn FnMut() + Send>>>,
 }
 
 impl std::fmt::Debug for Backups {
@@ -719,23 +730,71 @@ impl Backups {
 
     /// Delete the oldest backups of `schedule` in `target` past `keep`,
     /// among those that are not preserved, never `made`, nor one that
-    /// hosted data lies in.
-    fn retain(&self, target: &Target, protected: &Protected, schedule: &str, keep: u8, made: &str) {
+    /// hosted data lies in, nor one that is the newest backup of the
+    /// schedule holding a hosted file (at one of `places`) that no newer
+    /// backup that stays holds: a run that left a closed file out must not
+    /// retire the last backup of it. That only keeps what the keep count
+    /// would delete; it never deletes anything the keep count alone would
+    /// not. It looks at names (`holds`), not at whether a copy can be
+    /// restored, so a planted or damaged file at a hosted file's place in a
+    /// newer backup takes the rule's protection away from an older one.
+    fn retain(
+        &self,
+        target: &Target,
+        protected: &Protected,
+        schedule: &str,
+        keep: u8,
+        made: &str,
+        places: &[Place],
+    ) {
         if let Some(reason) = protected.removal_refused() {
             error!("Schedule {schedule:?}: no old backup is deleted: {reason}");
             return;
         }
         let _manage = self.manage();
-        let mut kept: Vec<Found> = found_in(&target.folder)
+        let mut ours: Vec<Found> = found_in(&target.folder)
             .into_iter()
-            .filter(|found| found.schedule == schedule && !found.config.preserved())
+            .filter(|found| found.schedule == schedule)
             .collect();
-        kept.sort_by_key(|found| (found.started, found.config.time()));
-        let excess = kept.len().saturating_sub(usize::from(keep));
-        for found in kept
+        ours.sort_by_key(|found| (found.started, found.config.time()));
+        // What the keep count deletes, as before: the oldest past it among
+        // those not preserved, never the one just made.
+        let unpreserved = ours
+            .iter()
+            .filter(|found| !found.config.preserved())
+            .count();
+        let mut excess = unpreserved.saturating_sub(usize::from(keep));
+        let mut doomed: Vec<bool> = ours
+            .iter()
+            .map(|found| {
+                let take = excess > 0 && !found.config.preserved();
+                if take {
+                    excess -= 1;
+                }
+                take && found.name != made
+            })
+            .collect();
+        let spared = spare_last_holders(&mut doomed, places.len(), |backup, open| {
+            open.iter()
+                .copied()
+                .filter(|&place| holds(&ours[backup].folder, &places[place]))
+                .collect()
+        });
+        for (backup, held) in spared {
+            let names: Vec<&str> = held
+                .iter()
+                .map(|&place| places[place].name.as_str())
+                .collect();
+            info!(
+                "Schedule {schedule:?}: the old backup {} is kept: it is the newest that holds \
+                 {names:?}",
+                target.path.join(&ours[backup].name).display()
+            );
+        }
+        for found in ours
             .into_iter()
-            .take(excess)
-            .filter(|found| found.name != made)
+            .zip(doomed)
+            .filter_map(|(found, doomed)| doomed.then_some(found))
         {
             let path = target.path.join(&found.name);
             if protected.lies_in(&found.folder).unwrap_or(true) {
@@ -774,6 +833,68 @@ impl Backups {
     pub fn on_removal(&self, hook: Box<dyn FnMut() + Send>) {
         *self.removing.lock().unwrap_or_else(PoisonError::into_inner) = Some(hook);
     }
+
+    /// Run the test hook set to run once a backup is written and its run
+    /// has let go of its files.
+    fn after_written(&self) {
+        #[cfg(debug_assertions)]
+        {
+            let mut hook = self.written.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(hook) = hook.as_mut() {
+                hook();
+            }
+        }
+    }
+
+    /// Run `hook` each time a backup is written and its run has let go of
+    /// its files, before retention resolves the hosted files' paths
+    /// (tests).
+    #[cfg(debug_assertions)]
+    pub fn on_written(&self, hook: Box<dyn FnMut() + Send>) {
+        *self.written.lock().unwrap_or_else(PoisonError::into_inner) = Some(hook);
+    }
+}
+
+/// Retention's rule over a schedule's backups, oldest first: `doomed`
+/// marks those the keep count would delete. Walking newest first, a doomed
+/// backup that holds a place (of `places`) that no newer backup that stays
+/// holds stays too: its mark is cleared, and it is returned with those
+/// places. `held_by(backup, open)` gives the places among `open`, those
+/// no backup that stays holds yet, that `backup` holds.
+///
+/// Only what can change a mark is looked at: nothing when no backup is
+/// doomed, nothing older than the oldest doomed one, and nothing once every
+/// place is held by a backup that stays. A covered place is not looked at
+/// again, so a run that holds every hosted file costs one look per place.
+fn spare_last_holders(
+    doomed: &mut [bool],
+    places: usize,
+    mut held_by: impl FnMut(usize, &[usize]) -> Vec<usize>,
+) -> Vec<(usize, Vec<usize>)> {
+    let mut spared = Vec::new();
+    let Some(oldest) = doomed.iter().position(|&doomed| doomed) else {
+        return spared;
+    };
+    let mut covered = vec![false; places];
+    let mut open: Vec<usize> = (0..places).collect();
+    for backup in (oldest..doomed.len()).rev() {
+        if open.is_empty() {
+            break;
+        }
+        let held = held_by(backup, &open);
+        if held.is_empty() {
+            continue;
+        }
+        for &place in &held {
+            covered[place] = true;
+        }
+        open.retain(|&place| !covered[place]);
+        if doomed[backup] {
+            doomed[backup] = false;
+            spared.push((backup, held));
+        }
+    }
+    spared
 }
 
 /// A target folder, opened for one operation: what an operation lists,
@@ -1080,26 +1201,197 @@ pub(crate) fn check_folder(_shared: &Shared, _folder: &Path) -> Result<(), Strin
 /// or paused, taken under its slot's lock ([`crate::hosting::Slot::admit`]),
 /// so that a backup never holds a file that is closing or closed. The run
 /// holds what it takes until it ends, as a script does, so a close waits
-/// for it.
-pub(crate) fn chosen(shared: &Shared, files: &BackupFiles) -> Vec<Arc<Hosted>> {
+/// for it. For a folder, every file's folder is resolved before any file is
+/// taken ([`in_folder`], then [`take_matched`]): a path that takes long to
+/// resolve, on a mount that does not answer, keeps no file chosen before it
+/// from closing. A file in the folder that was served when the choice
+/// began and is closed before it is taken fails the choice, with the
+/// reason: a run without it would count as a backup of the folder, and
+/// its retention could remove the last backup that held the file
+/// (OpenMaker's choice; FileMaker Server's is unmeasured).
+pub(crate) fn chosen(shared: &Shared, files: &BackupFiles) -> Result<Vec<Arc<Hosted>>, String> {
     let slots = shared.hosting.slots();
     match files {
-        BackupFiles::All => slots
+        BackupFiles::All => Ok(slots
             .iter()
             .filter_map(|slot| slot.admit(Arc::clone).ok())
-            .collect(),
-        BackupFiles::File(name) => shared.hosting.by_name(name).into_iter().collect(),
+            .collect()),
+        BackupFiles::File(name) => Ok(shared.hosting.by_name(name).into_iter().collect()),
         BackupFiles::Folder(folder) => {
+            // The moment the choosing begins, before any lookup that can
+            // stall, the folder's own included.
+            let served = served_now(slots);
             let Ok(folder) = std::fs::canonicalize(folder) else {
-                return Vec::new();
+                return Ok(Vec::new());
             };
-            slots
-                .iter()
-                .filter(|slot| real_folder(&slot.path).is_ok_and(|real| real.starts_with(&folder)))
-                .filter_map(|slot| slot.admit(Arc::clone).ok())
-                .collect()
+            take_matched(&in_folder(slots, &served, &folder))
         }
     }
+}
+
+/// Which of `slots` serve their file (open or paused): each slot's status
+/// read once, in one pass without any file-system call, as the run begins
+/// to choose. Each is read under its own slot's lock, one after another,
+/// not at one instant: a file whose close had begun when its status was
+/// read is left out, as one closed before the run, and so is one opened
+/// after that read. A file left out of a run that completes is protected
+/// by retention, which keeps the newest backup holding a hosted file no
+/// newer backup holds (`Backups::retain`), not by the timing of this pass.
+fn served_now(slots: &[crate::hosting::Slot]) -> Vec<bool> {
+    slots
+        .iter()
+        .map(|slot| {
+            matches!(
+                slot.status(),
+                crate::admin::FileStatus::Open | crate::admin::FileStatus::Paused
+            )
+        })
+        .collect()
+}
+
+/// Where a hosted file's copy lies in a backup, as a run lays it out
+/// (`write_backup`): the folders below `Databases/` (its folder's place
+/// below the database root, [`below`]) and its file name. The same names
+/// find a previous backup's copy to link to (`link_previous`).
+struct Place {
+    /// The hosted file's id ([`Hosted::id`]).
+    id: u32,
+    /// The file's hosted name, for the log.
+    name: String,
+    folders: PathBuf,
+    file: OsString,
+}
+
+/// A hosted file's path as one lookup resolved it.
+struct Resolved {
+    /// The slot's id ([`crate::hosting::Slot::id`]).
+    id: u32,
+    name: String,
+    /// The folder that holds it, links followed ([`real_folder`]).
+    folder: PathBuf,
+    file: Option<OsString>,
+}
+
+/// Every slot's file, a closed one and one whose opening again failed
+/// included, its path resolved once; one whose path does not resolve now
+/// is left out. A file that failed to open at startup has no slot.
+fn resolve_slots(shared: &Shared) -> Vec<Resolved> {
+    shared
+        .hosting
+        .slots()
+        .iter()
+        .filter_map(|slot| {
+            Some(Resolved {
+                id: slot.id,
+                name: slot.name.clone(),
+                folder: real_folder(&slot.path).ok()?,
+                file: slot.path.file_name().map(OsStr::to_os_string),
+            })
+        })
+        .collect()
+}
+
+/// The places retention decides by, after a run that wrote its backup
+/// under the database root `root` and copied the files at `copied` (their
+/// places as the writer laid them out): those, and the place of every
+/// other hosted file in `now` (the slots resolved once, after the run let
+/// go of its files) below the root `now` gives. None when that root is not
+/// `root`: the hosted files' common folder changed while the backup was
+/// written, so the two sets of places follow different layouts, and a
+/// backup could be taken to hold no copy of a file it holds. The run then
+/// deletes no old backup; deleting less than the keep count says is safe,
+/// and the next run decides again.
+fn retention_places(root: &Path, copied: Vec<Place>, now: &[Resolved]) -> Option<Vec<Place>> {
+    if common_folder(now.iter().map(|resolved| resolved.folder.as_path())) != root {
+        return None;
+    }
+    let left_out: Vec<Place> = now
+        .iter()
+        .filter(|resolved| !copied.iter().any(|place| place.id == resolved.id))
+        .filter_map(|resolved| {
+            Some(Place {
+                id: resolved.id,
+                name: resolved.name.clone(),
+                folders: below(&resolved.folder, root),
+                file: resolved.file.clone()?,
+            })
+        })
+        .collect();
+    let mut places = copied;
+    places.extend(left_out);
+    Some(places)
+}
+
+/// The place of the resolved folder `real` below the database root `root`:
+/// every part a plain name; none when it does not lie below the root.
+fn below(real: &Path, root: &Path) -> PathBuf {
+    real.strip_prefix(root)
+        .unwrap_or(Path::new(""))
+        .components()
+        .filter(|part| matches!(part, Component::Normal(_)))
+        .collect()
+}
+
+/// The first pass of a folder backup's choice: the slots whose file lies
+/// in `folder` (resolved, links followed), each with whether it was served
+/// when the choice began (`served`, [`served_now`] of the same slots).
+/// Nothing is taken.
+fn in_folder<'s>(
+    slots: &'s [crate::hosting::Slot],
+    served: &[bool],
+    folder: &Path,
+) -> Vec<(&'s crate::hosting::Slot, bool)> {
+    slots
+        .iter()
+        .zip(served)
+        .filter_map(|(slot, &served)| {
+            real_folder(&slot.path)
+                .is_ok_and(|real| real.starts_with(folder))
+                .then_some((slot, served))
+        })
+        .collect()
+}
+
+/// The second pass: take the files [`in_folder`] matched that were served
+/// when the choice began. One that cannot be taken now was closed while
+/// the backup was choosing its files, and fails the choice (what was taken
+/// goes back). One that was not served then is left out, as a closed file
+/// is, also when it was opened again since: it is not taken.
+fn take_matched(matched: &[(&crate::hosting::Slot, bool)]) -> Result<Vec<Arc<Hosted>>, String> {
+    let mut taken = Vec::with_capacity(matched.len());
+    for &(slot, served) in matched {
+        if !served {
+            continue;
+        }
+        match slot.admit(Arc::clone) {
+            Ok(file) => taken.push(file),
+            Err(_) => {
+                return Err(format!(
+                    "{:?} closed while the backup was choosing its files; nothing was copied",
+                    slot.name
+                ))
+            }
+        }
+    }
+    Ok(taken)
+}
+
+/// Whether backup `backup` holds a file at `place`: a regular file of that
+/// name, looked up without following links. A name only: whether the file
+/// can be restored is not checked, so an empty or damaged file there
+/// counts. Not when the lookup fails: a backup retention would delete that
+/// cannot be read is deleted as before, and one that stays and cannot be
+/// read holds nothing for the rule, so an older one may stay instead.
+/// Either way retention deletes no more than its keep count says.
+fn holds(backup: &Folder, place: &Place) -> bool {
+    let found = (|| {
+        let mut folder = backup.open(OsStr::new(DATABASES))?;
+        for part in &place.folders {
+            folder = folder.open(part)?;
+        }
+        folder.kind(&place.file)
+    })();
+    matches!(found, Ok(Some(Kind::File)))
 }
 
 /// The folder that holds the file at `path`, links resolved.
@@ -1111,13 +1403,20 @@ fn real_folder(path: &Path) -> io::Result<PathBuf> {
 /// The deepest folder that holds every hosted file, open or not: a file
 /// closing or opening again does not move the backups' layout.
 fn database_root(shared: &Shared) -> PathBuf {
+    common_folder(
+        resolve_slots(shared)
+            .iter()
+            .map(|resolved| resolved.folder.as_path()),
+    )
+}
+
+/// The deepest folder that holds every one of `folders`; empty when there
+/// are none.
+fn common_folder<'a>(folders: impl IntoIterator<Item = &'a Path>) -> PathBuf {
     let mut root: Option<PathBuf> = None;
-    for slot in shared.hosting.slots() {
-        let Ok(folder) = real_folder(&slot.path) else {
-            continue;
-        };
+    for folder in folders {
         root = Some(match root {
-            None => folder,
+            None => folder.to_path_buf(),
             Some(root) => root
                 .components()
                 .zip(folder.components())
@@ -1179,7 +1478,20 @@ pub(crate) fn run(
             },
         );
     };
-    let files = chosen(shared, &task.files);
+    // A choice that failed copies nothing and removes nothing: an
+    // incomplete set never counts as a backup.
+    let files = match chosen(shared, &task.files) {
+        Ok(files) => files,
+        Err(message) => {
+            return failed(
+                false,
+                Failure::Failed {
+                    code: UNOPENABLE,
+                    message,
+                },
+            )
+        }
+    };
     if files.is_empty() {
         return failed(
             false,
@@ -1224,13 +1536,32 @@ pub(crate) fn run(
         Err(failure) => return failed(false, failure),
     };
     match write_backup(shared, backups, &ticket, &target, &protected, &files) {
-        Ok(folder) => {
-            backups.retain(&target, &protected, &name, task.keep, &folder);
+        Ok(written) => {
+            // The backup is published: the run lets go of the files it
+            // copied before it resolves the hosted files' paths and applies
+            // retention, so that neither keeps a file from closing. The
+            // copied files' places are those the writer laid them out at.
+            drop(files);
+            backups.after_written();
+            match retention_places(&written.root, written.places, &resolve_slots(shared)) {
+                Some(places) => backups.retain(
+                    &target,
+                    &protected,
+                    &name,
+                    task.keep,
+                    &written.folder,
+                    &places,
+                ),
+                None => warn!(
+                    "Schedule {name:?}: no old backup is deleted: the hosted files' common \
+                     folder changed while the backup was written; the next run decides again"
+                ),
+            }
             info!("Schedule {name:?} completed.");
             Outcome {
                 copied: true,
                 error: 0,
-                folder: Some(folder),
+                folder: Some(written.folder),
                 cancelled: None,
             }
         }
@@ -1272,7 +1603,17 @@ impl Drop for Unfinished<'_> {
     }
 }
 
-/// Write `ticket`'s backup of `files` in `target`; its folder name.
+/// A backup a run wrote.
+struct Written {
+    /// Its folder's name.
+    folder: String,
+    /// The database root its layout follows ([`database_root`]).
+    root: PathBuf,
+    /// Where each file it copied lies in it.
+    places: Vec<Place>,
+}
+
+/// Write `ticket`'s backup of `files` in `target`.
 fn write_backup(
     shared: &Shared,
     backups: &Backups,
@@ -1280,7 +1621,7 @@ fn write_backup(
     target: &Target,
     protected: &Protected,
     files: &[Arc<Hosted>],
-) -> Result<String, Failure> {
+) -> Result<Written, Failure> {
     let schedule = &ticket.schedule;
     let name = config::folder_name(schedule, ticket.started.datetime());
     let done = target.path.join(&name);
@@ -1336,6 +1677,7 @@ fn write_backup(
         .cloned()
         .unwrap_or_default();
     let mut made = HashMap::new();
+    let mut places = Vec::with_capacity(files.len());
     let stop = || ticket.cancelled().is_some();
     let copied = |n: u64| backups.update(ticket, |run| run.bytes_copied += n);
     for hosted in files {
@@ -1347,13 +1689,7 @@ fn write_backup(
             message: format!("{}: {e}", hosted.path.display()),
         };
         let real = real_folder(&hosted.path).map_err(|e| unreadable(&e))?;
-        // Below the root, every part a plain name (the path is canonical).
-        let relative: PathBuf = real
-            .strip_prefix(&root)
-            .unwrap_or(Path::new(""))
-            .components()
-            .filter(|c| matches!(c, Component::Normal(_)))
-            .collect();
+        let relative = below(&real, &root);
         let file_name = hosted
             .path
             .file_name()
@@ -1464,6 +1800,12 @@ fn write_backup(
         );
         back_up_container_data(hosted, &into, &stop, &mut |n| copied(n))
             .map_err(|e| Failure::copy(&hosted.path.display(), e, ticket))?;
+        places.push(Place {
+            id: hosted.id,
+            name: hosted.name.clone(),
+            folders: relative,
+            file: file_name.to_os_string(),
+        });
         backups.update(ticket, |run| run.files_done += 1);
     }
     let stamp = Config::new(
@@ -1520,7 +1862,11 @@ fn write_backup(
         ));
     }
     backups.lock().last.insert(schedule.to_lowercase(), made);
-    Ok(name)
+    Ok(Written {
+        folder: name,
+        root,
+        places,
+    })
 }
 
 /// The folder `relative` below `databases`, made as needed, each made one
@@ -1799,4 +2145,84 @@ fn back_up_container_data(
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::HostedFile;
+    use crate::hosting::{FileClose, Hosting};
+    use crate::scripts::fixture;
+
+    /// A folder backup's choice fails when a file that was served when the
+    /// choice began cannot be taken, also when it closed before its path
+    /// was looked up (the re-check's case of #1006's review), and leaves out
+    /// a file that was no longer served when it began: the served snapshot,
+    /// the lookup and the take run in turn, the file's close begun between
+    /// the snapshot and the lookup.
+    #[test]
+    fn a_file_closed_while_a_folder_backup_chooses_fails_the_choice() {
+        let disk = fixture::TempFile::new("backup-choice", &[], true);
+        let hosted = HostedFile {
+            name: fixture::FILE.into(),
+            path: disk.0.clone(),
+        };
+        let hbam = om_hbam::HbamFile::open(&disk.0).unwrap();
+        let hosting = Hosting::local(&hosted, &hbam, None, false).unwrap();
+        let folder = std::fs::canonicalize(disk.0.parent().unwrap()).unwrap();
+        let served = served_now(hosting.slots());
+        assert_eq!(served, [true], "served when the choice began");
+        hosting.slots()[0]
+            .start_close(FileClose {
+                text: String::new(),
+                started: Instant::now(),
+                grace: Duration::ZERO,
+            })
+            .unwrap();
+        let matched = in_folder(hosting.slots(), &served, &folder);
+        assert_eq!(matched.len(), 1);
+        let error = take_matched(&matched).unwrap_err();
+        assert!(
+            error.contains("closed while the backup was choosing its files"),
+            "{error}"
+        );
+        // Closing already when the choice began: left out, as on main;
+        // and so when it is opened again before it would be taken.
+        let served = served_now(hosting.slots());
+        assert_eq!(served, [false]);
+        let matched = in_folder(hosting.slots(), &served, &folder);
+        assert!(take_matched(&matched).unwrap().is_empty());
+        hosting.slots()[0].cancel_close();
+        assert!(
+            take_matched(&matched).unwrap().is_empty(),
+            "a file opened after the snapshot is not taken"
+        );
+    }
+
+    /// Retention's pass looks at no backup when the keep count deletes
+    /// none, and at no older backup once the newest holds every hosted file
+    /// (#1189): the old doomed ones then go, none spared.
+    #[test]
+    fn retention_looks_no_further_than_it_must() {
+        let mut looked: Vec<usize> = Vec::new();
+        let mut doomed = [false; 5];
+        let spared = spare_last_holders(&mut doomed, 3, |backup, open| {
+            looked.push(backup);
+            open.to_vec()
+        });
+        assert!(spared.is_empty());
+        assert!(
+            looked.is_empty(),
+            "nothing is looked at when nothing is deleted: {looked:?}"
+        );
+
+        let mut doomed = [true, true, true, false, false];
+        let spared = spare_last_holders(&mut doomed, 3, |backup, open| {
+            looked.push(backup);
+            open.to_vec()
+        });
+        assert!(spared.is_empty());
+        assert_eq!(doomed, [true, true, true, false, false]);
+        assert_eq!(looked, [4], "only the newest is looked at");
+    }
 }

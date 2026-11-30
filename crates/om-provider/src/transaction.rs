@@ -325,13 +325,17 @@ pub(crate) struct Held {
 }
 
 impl Held {
-    /// The change as reads see it: a new record's computed values
-    /// (`created`) under its cells.
+    /// The change as reads see it: a new record's supplied and computed values.
     fn shown(&self) -> Change {
         match (&self.change, &self.created) {
             (Change::New(cells), Some(created)) => {
                 let mut values = created.values.clone();
-                values.extend(cells.iter().map(|(cell, value)| (*cell, value.clone())));
+                values.extend(
+                    cells
+                        .iter()
+                        .filter(|(cell, _)| !created.proposed_self.contains(cell))
+                        .map(|(cell, value)| (*cell, value.clone())),
+                );
                 Change::New(values)
             }
             (change, _) => change.clone(),
@@ -1001,6 +1005,7 @@ impl NativeProvider {
                 .as_ref()
                 .is_some_and(|t| t.options.skip_auto_enter),
             keep_written: false,
+            imported: false,
             mapped_cells: None,
         }
     }
@@ -1033,20 +1038,35 @@ impl NativeProvider {
                     record_number: context.record_number.or(previewed.context.record_number),
                     ..previewed.context.clone()
                 },
-                // A record made in the transaction keeps the place it was
-                // made at, which its auto-entered Get ( RecordNumber ) was
-                // given, through later writes that give none: a window's
-                // commit or navigation forgets it, the record is still
-                // the transaction's to create (#526).
-                None => WriteContext {
-                    record_number: context.record_number.or_else(|| {
-                        before
-                            .filter(|h| matches!(h.change, Change::New(_)))
-                            .and_then(|h| h.context.record_number)
-                    }),
-                    ..context
-                },
+                // Keep what the new record knew at creation as it takes
+                // later field edits in this record session.
+                None => {
+                    let created = before.filter(|held| matches!(held.change, Change::New(_)));
+                    WriteContext {
+                        record_number: context
+                            .record_number
+                            .or_else(|| created.and_then(|held| held.context.record_number)),
+                        other_globals: created
+                            .and_then(|held| held.context.other_globals.clone())
+                            .or(context.other_globals),
+                        creation_utc_clock: created
+                            .and_then(|held| held.context.creation_utc_clock.clone())
+                            .or(context.creation_utc_clock),
+                        ..context
+                    }
+                }
             };
+            let mut context = context;
+            // Entry preparation can hold a lock with no cells yet. Any
+            // previous actual write makes the sequence unmeasured.
+            let prior_write = before.is_some_and(
+                |held| !matches!(&held.change, Change::Edit { values, .. } if values.is_empty()),
+            );
+            if prior_write
+                && context.sequence == om_data::rules::WriteSequence::SingleLocalFieldStep
+            {
+                context.sequence = om_data::rules::WriteSequence::Local;
+            }
             let held = Held {
                 script,
                 context,
@@ -1391,7 +1411,7 @@ impl NativeProvider {
             &plan,
             entry,
             cells,
-            false,
+            om_data::RecordCreation::NewRecord,
             (context, None, Some(layout_id)),
         )
     }
@@ -1409,10 +1429,23 @@ impl NativeProvider {
         plan: &om_data::rules::RecordPlan,
         entry: Entry,
         mut cells: Cells,
-        script: bool,
+        creation: om_data::RecordCreation,
         (context, prepared, layout): (WriteContext, Option<om_data::PreparedId>, Option<u32>),
     ) -> Result<Record, DataError> {
-        self.begin_single_root_proof(table.id, cells.keys().copied().collect(), layout);
+        plan.check_creation_context(&context, entry)?;
+        let mut globals = if plan.has_global_auto_entry(entry) {
+            if self.transaction_kind() != Some(TransactionKind::Record) || prepared.is_some() {
+                return Err(unavailable(
+                    "Auto-entry into a global is supported only for an ordinary new record.",
+                ));
+            }
+            self.leave_single_root_recovery()?;
+            let environment = self.rule_environment(table.id, plan, context.clone())?;
+            self.new_record_defaults(plan, entry, &environment, creation, &cells)?
+        } else {
+            self.begin_single_root_proof(table.id, cells.keys().copied().collect(), layout);
+            records::NewGlobals::default()
+        };
         self.retain_creation_input(table.id, &cells, prepared);
         let supplied = cells.keys().copied().collect();
         let txn = self.transaction_id()?;
@@ -1459,6 +1492,7 @@ impl NativeProvider {
             .into_iter()
             .filter(|serial| !serials.contains_key(&serial.field));
         let reserved = self.reserve_serials(table.id, missing)?;
+        globals.reserve(self, table.id)?;
         serials.extend(reserved);
         for (field, value) in &serials {
             cells.entry(*field).or_insert_with(|| Some(value.clone()));
@@ -1479,7 +1513,7 @@ impl NativeProvider {
         if let Some(transaction) = &mut self.transaction {
             transaction.serials.insert((table.id, record), serials);
         }
-        self.hold(table.id, record, Change::New(cells), script, context);
+        self.hold(table.id, record, Change::New(cells), entry.script, context);
         let Some(held) = self
             .transaction
             .as_mut()
@@ -1498,6 +1532,7 @@ impl NativeProvider {
         let record = held_record(table, record as i64, None, &shown);
         self.bind_created_row(table.id, record.id as u64);
         self.remember_single_root();
+        globals.publish(self, table.id)?;
         Ok(record)
     }
 
@@ -1575,7 +1610,12 @@ impl NativeProvider {
         // A new record's values computed again over its changed cells, as
         // the commit will: a stored calculation follows the typed inputs.
         let created = match &change {
-            Change::New(cells) => self.created_again((table.id, record), cells, script)?,
+            Change::New(cells) => self.created_again(
+                (table.id, record),
+                cells,
+                script,
+                context.assignments.clone(),
+            )?,
             _ => None,
         };
         self.hold(table.id, record, change, script, context);
@@ -1638,6 +1678,7 @@ impl NativeProvider {
         key: (u64, u64),
         cells: &Cells,
         script: bool,
+        assignments: Option<om_data::ScriptAssignments>,
     ) -> Result<Option<crate::preview::Created>, DataError> {
         let Some(transaction) = &self.transaction else {
             return Ok(None);
@@ -1648,7 +1689,11 @@ impl NativeProvider {
         let Some(created) = &held.created else {
             return Ok(None);
         };
-        let (stamp, context) = (created.stamp.clone(), held.context.clone());
+        let stamp = created.stamp.clone();
+        let context = WriteContext {
+            assignments,
+            ..held.context.clone()
+        };
         let script = script || held.script;
         let serials = transaction.serials.get(&key).cloned().unwrap_or_default();
         let (_, plan) = self.table_plan(key.0)?;
@@ -1693,6 +1738,7 @@ impl NativeProvider {
         };
         let prepared = origin.prepared;
         let layout = origin.layout;
+        let creation = origin.creation;
         // A new record a refused commit parked, named by its next write.
         if let Some(id) = record.and_then(|id| u64::try_from(id).ok()) {
             self.unpark(table.id, id);
@@ -1705,7 +1751,7 @@ impl NativeProvider {
                 &plan,
                 entry,
                 cells.clone(),
-                true,
+                creation,
                 (context, prepared, layout),
             ),
             Some(id) => self.hold_edit(&table, id, cells.clone(), true, (context, layout)),
@@ -1790,6 +1836,11 @@ impl NativeProvider {
         let txn = self.transaction_id()?;
         let entry = Entry::import(auto_enter);
         let reserve = record.is_none();
+        if reserve && plan.has_global_auto_entry(entry) {
+            return Err(unavailable(
+                "Auto-entry into a global during import is unsupported.",
+            ));
+        }
         let lock = record.is_some_and(|id| {
             u64::try_from(id)
                 .ok()
@@ -3957,6 +4008,7 @@ impl NativeProvider {
             skip_data_entry_validation: transaction.options.skip_validation || skip_validation,
             skip_auto_enter: transaction.options.skip_auto_enter,
             keep_written: false,
+            imported: false,
             mapped_cells: None,
         };
         let environment = self.record_environment()?;

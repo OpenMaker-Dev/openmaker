@@ -41,6 +41,23 @@ pub(crate) fn cell_of(field: u64, repetition: u32) -> u64 {
 }
 
 impl WorkerHost<'_> {
+    pub(super) fn assign_script_field(
+        &mut self,
+        field: FieldRef,
+        value: &Value,
+        direct_set_field: bool,
+    ) -> HostResult {
+        self.write_field(field, value, direct_set_field)?;
+        // A step's value is no longer being typed (6.3 O2).
+        if let Ok(name) = self.field_name(field) {
+            let state = &mut self.s.file.window.state;
+            if state.typing.as_deref() == Some(name.as_str()) {
+                state.typing = None;
+            }
+        }
+        Ok(())
+    }
+
     /// `schema`, or, when `occurrence` waits for its related file not open
     /// yet (`CalcSchema::is_pending`), the schema after that file opens: a
     /// step writing into it opens it now, as a read does (#983,
@@ -63,7 +80,12 @@ impl WorkerHost<'_> {
 
     /// Write `value` into `field` as a script step does (see the module
     /// documentation).
-    pub(super) fn write_field(&mut self, field: FieldRef, value: &Value) -> HostResult {
+    pub(super) fn write_field(
+        &mut self,
+        field: FieldRef,
+        value: &Value,
+        direct_set_field: bool,
+    ) -> HostResult {
         let Some(mut schema) = self.schema().cloned() else {
             // Without a calculation schema only the layout's own fields
             // are known, by name.
@@ -99,7 +121,7 @@ impl WorkerHost<'_> {
         {
             return Err(HostError::Unsupported);
         }
-        let text = self.text(value);
+        let mut text = self.text(value);
         if def.global {
             // A global field holds this session's value, in Browse and
             // Find mode alike (it takes no criterion, script-runtime.md
@@ -144,18 +166,62 @@ impl WorkerHost<'_> {
             return self.set_container(&def.name, value.clone());
         }
         let cell = cell_of(def.id, repetition);
+        if !cfg!(any(target_os = "ios", target_os = "android"))
+            && direct_set_field
+            && Some(field.occurrence) == self.s.file.occurrence
+            && def.value_type == om_data::calc::ValueType::Date
+            && !schema.locale_unreadable
+            && schema.table_context(table).is_none()
+            && !(self.s.file.transaction.is_some() && self.s.file.transaction_skips_auto_entry)
+            && self.p().local_path().is_some()
+        {
+            let today = om_data::host::session::today(om_provider::local_utc_offset());
+            if let Some(clamped) =
+                om_data::rules::scripted_date_self_clamp(&def, &text, &schema.locale, today)
+                    .map_err(data_error)?
+            {
+                text = clamped;
+            }
+        }
         if !text.is_empty() {
             self.p()
                 .check_entry(table, cell, &text)
                 .map_err(|e| self.failed(e))?;
         }
         if related {
-            return self.set_related(field.occurrence, table, cell, text);
+            return self.set_related(field.occurrence, table, cell, text, direct_set_field);
         }
+        let (ordered, force_edit) =
+            if direct_set_field && Some(field.occurrence) == self.s.file.occurrence {
+                self.p().ordered_script_entry(table, cell)
+            } else {
+                (false, false)
+            };
+        let state = &self.s.file.window.state;
+        // A typed or self-related draft value could be read by Set Field
+        // before a later script step overwrites it in the current row.
+        let record = state.record.and_then(|id| u64::try_from(id).ok());
+        let ordered = ordered
+            && !record.is_some_and(|record| {
+                state
+                    .uncommitted
+                    .related
+                    .iter()
+                    .any(|draft| draft.table == table && draft.record == Some(record))
+            })
+            && schema.table(table).is_some_and(|table| {
+                state.drafts.iter().all(|(name, value)| {
+                    table
+                        .fields
+                        .values()
+                        .find(|def| def.name == *name)
+                        .is_some_and(|def| state.uncommitted.cells.get(&def.id) == Some(value))
+                })
+            });
         let name = (repetition == 1).then_some(def.name.as_str());
         let (window, provider) = self.wp();
         window
-            .set_cell(provider, name, cell, text)
+            .set_cell(provider, name, cell, text, (ordered, force_edit && ordered))
             .map_err(data_error)
     }
 
@@ -169,7 +235,7 @@ impl WorkerHost<'_> {
         let Some(field) = self.own_field(name) else {
             return self.set_named(name, text);
         };
-        self.write_field(field, &Value::text(text))
+        self.write_field(field, &Value::text(text), false)
     }
 
     /// The layout's field named `name` as a step's target.
@@ -215,6 +281,6 @@ impl WorkerHost<'_> {
     /// A Find mode criterion of the current request.
     fn set_criterion(&mut self, name: &str, text: String) -> HostResult {
         let (window, provider) = self.wp();
-        window.set(provider, name, text).map_err(data_error)
+        window.set(provider, name, text, false).map_err(data_error)
     }
 }

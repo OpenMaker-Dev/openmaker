@@ -14,13 +14,13 @@ Initial formula is decoded from its compiled stream without field-name
 special cases. Lookups are performed only in the exact-match form below
 (Lookups); serial numbers as below (Serial numbers), reserved on the host.
 A container field a formula reads is read as its data, through the
-write's container reader. Other lookups, entry from the last visited
-record, related fields beyond the formulas docs/record-writes.md
-supports, globals other than one repetition of a non-container global of
-the record's own table read by an auto-entered or validation
-calculation, summary fields, unstored calculations other than those
-docs/record-writes.md lists, plug-in functions, custom functions that read fields and dependency cycles fail
-preflight (docs/record-writes.md, Limits).
+write's container reader. An auto-entered or validation calculation may
+read one repetition of a non-container global of its own table. Other
+global reads, entry from the last visited record, summary fields, plug-in
+functions, custom functions that read fields outside the measured named
+Text case, and dependency cycles fail
+preflight. The supported lookups, related reads and unstored calculations
+are listed in docs/record-writes.md, Limits.
 
 The provider preserves creation metadata on updates, refreshes modification
 variables, checks unique values with the server under a lock on the field's
@@ -63,6 +63,107 @@ formula once, using the entered value. A stored calculation referencing
 itself, or a dependency cycle involving different fields, is outside this
 inference and remains refused. Native timing and the named-reference
 substitution have not been measured for this slice.
+
+### Self in an ordinary Text field
+
+FileMaker Pro 26.1.1 stored the literal default at New Record for
+`If ( IsEmpty ( Self ) ; "Draft" ; Self )`. Set Field kept nonempty
+text unchanged and restored the default immediately on a clear. This
+held in unsorted and sorted local windows, with no validation and one
+repetition. The sorted comparison used "Keep records in sorted order".
+The option word was `0x00000088` without indexes and `0xa0000088`
+with All indexing. In Browse mode the cleared field showed Draft when
+Tab moved to the next field, with the record still open. Commit kept
+that value. Exact Finds and closed value and word indexes matched the
+stored result, and the previous text's index key disappeared on clear.
+[Indexed comparison](https://github.com/OpenMaker-Dev/openmaker/issues/1135#issuecomment-7214357479)
+
+The unindexed scripted suffix variant, `Self & "!"` on nonempty
+input, also ran in a sorted local window. The indexed and Browse
+comparisons used the identity formula.
+[Unindexed comparison](https://github.com/OpenMaker-Dev/openmaker/issues/1135#issuecomment-7204266848)
+
+### Date Self clamped to the current date
+
+In a local English MDY FileMaker Pro 26.1.1 file, a one-repetition Date
+field with options `0x00000088` and no validation ran
+`If ( Self > Get ( CurrentDate ) ; Get ( CurrentDate ) ; Self )`.
+An earlier date or today's date persisted as supplied. A future date
+became today at scripted Set Field or when Tab left the Browse editor,
+before Commit. New Record left the field blank. Clearing it and editing
+only the unrelated Note field left no stored Date cell.
+
+The rule produced the same Date in the sorted trials. In the corrected
+blanks-last trial, the newly clamped row was at position 2 immediately
+after Commit and position 3 after the script ended and after reopen.
+The measurement does not locate the reorder within that interval.
+[Native comparison](https://github.com/OpenMaker-Dev/openmaker/issues/1210#issuecomment-7232048701)
+
+### Self in an ordinary Number field
+
+FileMaker Pro 26.1.1 [measured the `Self` token](https://github.com/OpenMaker-Dev/openmaker/issues/1059)
+in a local Number field. A formula with an empty branch returning 0 stores
+0 at New Record and after an explicit clear. With replacement enabled,
+`Self + 1` in the nonempty branch stores 26 after Set Field of 25. With
+replacement disabled the same assignment stores 25. An unrelated edit
+keeps the value. The result is visible immediately and survives commit.
+Inferred: `Self` reads the proposed field value. This comparison covers
+local Number fields.
+
+In a [sorted local desktop trial](https://github.com/OpenMaker-Dev/openmaker/issues/1059#issuecomment-7203492423)
+with "Keep records in sorted order" on, New Record inserted at position 2
+after the selected first record in the two-row found set. The field read
+0 at creation, 26 immediately after Set Field to 25 with replacing
+`Self + 1`, and 26 after Commit and reopen. The found set remained
+sorted. The replacing identity and nonreplacing identity both kept 25
+after the write, as did the replacing identity in a new window that
+inherited the sorted found set. Every script step returned 0.
+
+The [unsorted option trial](https://github.com/OpenMaker-Dev/openmaker/issues/1059#issuecomment-7203492423)
+toggled "Do not evaluate if all referenced fields are empty" for the
+replacing Number formula `If ( IsEmpty ( Self ) ; 0 ; Self )`. The two
+closed baselines and written copies stored option words `0x88` (on)
+and `0xa8` (off). Both cases showed 0 at New Record, 25 after an explicit
+assignment, and 0 immediately on clear, with the last value stored.
+Writing an unrelated field left Amount alone. Every step returned 0.
+The off option was unmeasured in a sorted window.
+
+In a local scripted related create with a global Text match and an indexed
+replacing UUID key on the child, FileMaker Pro 26.1.1 kept the copied key.
+The child Number field with value-indexed, nonreplacing
+`If ( IsEmpty ( Self ) ; 0 ; Self )` (`0x80000008`) showed 0 immediately
+after Set Field on another child field. Setting the Number field to 25
+before Commit showed and stored 25. An unindexed, replacing
+`If ( IsEmpty ( Self ) ; 0 ; Self + 1 )` (`0x00000088`) showed and stored
+26 after the assignment, with or without an intermediate Commit. The
+tested steps all returned 0 without alerts.
+[Native comparison](https://github.com/OpenMaker-Dev/openmaker/issues/1059#issuecomment-7204905093)
+
+### GetField in a local custom auto-enter helper
+
+FileMaker Pro 26.1.1 evaluated a Text field with the formula
+`Trigger & ":" & ReadNamed ( FieldName )`, where the one-parameter
+helper was exactly `GetField ( name )`. The closed replacing and
+keep-existing definitions held `0x000000a8` and `0x00000028`.
+Ordinary New Record produced `:` in both cases. In the replacing
+case, changing a directly named field recalculated the result at once.
+Changing a field reached only by GetField did not recalculate it. The
+next direct change read that field's new value. The keep-existing case
+retained its creation value through both pre-Commit and later edits.
+The results persisted across reopen. Both scripts returned 0 at every
+step. Other helper bodies and dynamic target types were not part of
+this run.
+[Native comparison](https://github.com/OpenMaker-Dev/openmaker/issues/39#issuecomment-7205073084)
+
+In a second local run, a same-value Set Field on Trigger changed
+`one:A1` to `one:A2` immediately. Starting with Alpha at `A2`, setting
+Trigger to `three` then Alpha to `A3` kept `three:A2`. Reversing those
+steps gave `three:A3`. Both results survived Commit and reopen. On a new
+record, setting FieldName, Trigger, then Alpha kept `one:`, the value
+produced by the Trigger step. A change only to the field reached through
+GetField left the result alone before and after Commit. This measured
+scripted Set Field. Interactive edits were outside the run.
+[Set Field ordering](https://github.com/OpenMaker-Dev/openmaker/issues/39#issuecomment-7209664301)
 
 ## Fixed field definition
 
@@ -107,6 +208,17 @@ The validation word masks `0x4`, `0x8`, `0x10` correspond to XML children
 remain raw. In particular, timestamp validation `0x2000` is not interpreted.
 These flags describe requirements; recognizing them does not perform them.
 
+When the Data checkbox is on and its Text box is blank, FileMaker Pro
+26.1.1 saves the constant bit with no member `0d`. In a local,
+single-repetition field with validation off, New Record leaves its cell
+absent and keeps later explicit text. This holds with indexing None
+(`0x00000004`) and All (`0xa0000004`). With All, a closed copy made before
+any Find held the blank row under the value index's empty key. An
+explicit value appeared in both indexes, and an exact Find for it
+returned that row without changing the file.
+[Unindexed comparison](https://github.com/OpenMaker-Dev/openmaker/issues/1132#issuecomment-7204266062),
+[Indexed comparison](https://github.com/OpenMaker-Dev/openmaker/issues/1132#issuecomment-7209355458)
+
 ## Index bits
 
 schema-path.md 5.5 names the option word's index bits: `0x80000000` value
@@ -136,13 +248,30 @@ Contacts::Initial has kind 2 and option word 0, so its result is stored.
 
 `0x80` (`kOverwriteExisting`, the auto-entry "replace existing value" bit)
 is set on an unstored Date calculation (`0x00060080`) in a solution FileMaker
-Server hosts, in production use [O, PM relay, sanitized]. No other
-calculation field carries it: none of the 110 in the 66 `.fmp12` files
-FileMaker Pro 26 for macOS ships, nor the 402 in the maintainer's other test
-files [O]. It has no
-auto-entry for it to qualify; that it is left over from an earlier
-definition of the field, and changes nothing, is [I]. What FileMaker Pro's
-dialogs show for it is unmeasured.
+Server hosts, in production use [O, PM relay, sanitized]. The earlier
+survey found no other instances among the 110 calculation fields in the
+66 `.fmp12` files shipped with FileMaker Pro 26 for macOS or the 402
+calculation fields in the maintainer's other test files [O]. The unstored
+field has no auto-entry for the bit to qualify. That the bit survived
+an earlier definition of this field is [I]. Its dialog behavior is
+unmeasured.
+
+FileMaker Pro 26.1.1 converted a replacing Number auto-enter calculation
+`Year ( Issued )` (`0x00000088`) to a stored indexed Number calculation.
+The converted field kept the replacement bit (`0x80000080`), while the
+fresh stored calculation had `0x80000000`. Both had one repetition and
+no validation flags. Both accepted New Record, an unrelated Text
+assignment, and Date assignments with the calculated years 2024 and
+2025 visible before commit and retained on reopen. [Native comparison](https://github.com/OpenMaker-Dev/openmaker/issues/1133#issuecomment-7204266349)
+
+The same conversion with a Text result and `MonthName ( Issued )`
+retained `0x80`. The converted option word was `0x80000080` with
+automatic indexes on and `0xc0000080` with them off. The fresh control
+with automatic indexes off used `0xc0000000`. All three had one
+repetition, zero validation flags, a value index and no word index.
+Assigning the date immediately produced December and then January, and
+each result survived commit and reopen. The closed copies confirm that
+`0x40000000` can coexist with an existing value index. [Native comparison](https://github.com/OpenMaker-Dev/openmaker/issues/1133#issuecomment-7204722695)
 
 ## Built-in variables and Get() expressions
 
@@ -160,6 +289,26 @@ requests `kDBCurrentDateOp`, `kDBCurrentTimeOp`, `kDBLocalTimeStampOp`,
 name and user name are distinct variables. The table describes the selected
 variable; it does not establish when creation and modification defaults are
 scheduled, including initialization of modification fields on creation.
+
+FileMaker Pro 26.1.1 allows Creation Time on a Text field and retains the
+option when a Time field is converted to Text. Both Text fields use the
+creation selector `01` and option word `0x00000001`. With a local English
+12-hour file and system locale, New Record stored the same time-of-day
+string as a Time field's stored text, including seconds and the AM/PM
+suffix. An unrelated edit, a later commit, reopen and the Time field's
+24-hour layout display kept that Text value. A 24-hour file or system
+locale remains unmeasured.
+[Native results](https://github.com/OpenMaker-Dev/openmaker/issues/1035#issuecomment-7185794163).
+
+On FileMaker Pro 26.1.1, a local Text field with the calculated
+auto-enter `$$Marker` read the current file's variable at New Record.
+The two Text assignments produced two corresponding stored values. An
+unset variable produced empty and left out the stored cell. Set Field on
+an unrelated field, Commit and reopening kept those results. The check
+did not change the variable between New Record and Commit.
+[Native results](https://github.com/OpenMaker-Dev/openmaker/issues/1037#issuecomment-7185794811).
+Compound formulas, local script variables and hosted variable reads were
+not part of this comparison.
 
 In this file, a field calculation subtree is `<base-table>/3/5/<field>/5`.
 Child 4 contains its context, child 5 the formatted stream and child 6 the
@@ -204,6 +353,31 @@ unformatted calculation is exactly `9b 65`; context child 4 is `03 d0 00 02`.
 The formatted stream is 20 bytes and must not be confused with that two-byte
 code. The high option bit in PrimaryKey is preserved, not treated as an
 auto-entry flag. Fields 1..7 have none of the four supported auto-entry modes.
+
+## Filenames from a repeating Container
+
+FileMaker Pro 26.1.1 on a disposable local file saved a 24-repetition Text
+field with option word `0x88` and `GetContainerAttribute ( Attachment ;
+"Filename" )`, where Attachment was a 24-repetition Container of the
+same occurrence. "Do not evaluate if all referenced fields are empty"
+was on. Creating and committing a record with Attachment empty left no
+stored Text cells. Inserting or replacing a container affected only the
+matching Text repetition. Clearing the second container removed the
+second Text cell and kept the first. A separate Text edit left both
+repetitions as they were. Each write returned 0 with no alert, and
+closed copies confirmed the stored cells.
+[Native comparison](https://github.com/OpenMaker-Dev/openmaker/issues/39)
+
+FileMaker Pro 26.1.1 also accepted 4 and 25 repetitions on both fields
+in local files. The embedded Container had option word zero and the
+Text field had `0x88`, both with no validation flags. Empty creation and
+an unrelated Label edit left all filename cells absent. Inserting,
+replacing or clearing the last attachment affected only its matching
+filename cell. Earlier filenames remained stored after reopen. Every
+step returned 0. [Native comparison](https://github.com/OpenMaker-Dev/openmaker/issues/1134#issuecomment-7204266608)
+
+Entering a value directly in the result field, preparing a new record
+with a nonempty source, other formulas and hosted writes are unmeasured.
 
 ## Lookups
 
@@ -324,7 +498,7 @@ not returned, and then the asset's key is set to its own value:
 - Neither related record made performs the lookup; setting the key does,
   as in s41.
 
-**Other data types** [O-run: script harness battery s43 on assets-en
+**Other data types** [O-run: FileMaker Server script harness battery s43 on assets-en
 with, added by FMUpgradeTool, Assets::AT (Time) and eight Assignments
 lookups from Assets through the starter's relationship, "Do not copy",
 "Don't copy contents if empty" off]. Each asset gets one assignment made
@@ -342,19 +516,71 @@ lookups; the values are then read through it:
 | LNT, Number | Name | `Widget 42` (+1: 43) | `1/2/2020` (+1: 122021) |
 | LDT, Date | Name | `Widget 42` (+1: 1/1/0001) | `1/2/2020` (+1: 1/3/2020) |
 
-- A lookup copies the related field's stored text as it is, whatever the
-  two fields' types: a price entered as `12.50` stays `12.50`, not the
-  number 12.5, and a date copied into a text field is its stored text.
+- In those trials, a price entered as `12.50` copied as `12.50`, and
+  a date copied into a text field used its stored text.
 - The target keeps text that is not of its type ("Widget 42" in a date
   field, "7 units" in a number field) and reads it as its type does
-  elsewhere: the number of its digits, an invalid date. No validation or
-  data-entry conversion is applied.
+  elsewhere: the number of its digits, an invalid date. In this FileMaker
+  Server run the lookup kept the copied text. The run included no dates
+  with short years.
 - An empty related value is copied as empty (asset 2's date and time).
 
-Not measured: scripts (Set Field) and imports in FileMaker Pro, which of
-several matching records an unsorted relationship gives, container
-fields, Relookup Field Contents, and the next lower or higher value or a
-constant.
+In a local English MDY FileMaker Pro 26.1.1 file, a value-indexed Date
+lookup from stored Text expanded `2/3/24` to `2/3/2024`, copied
+`3/14/2025`, and stored `not-a-date` verbatim. The index used a
+numeric date key for each valid date and `feff` for the invalid text.
+The lookup copied nothing when the source was empty or the single
+Text equality found no match. The Date was updated at Set Field or
+when Tab left the typed key. The option word was `0x80000400`, with
+mode and empty-copy bytes `00 00`. On the stored invalid Date,
+`IsValid` returned 0 and adding 1 returned `1/1/0001`. The short-year
+pivot, other input forms and digit-bearing invalid text were outside the
+measurement.
+[Native comparison](https://github.com/OpenMaker-Dev/openmaker/issues/1207#issuecomment-7214621999)
+
+A local Text equality check in FileMaker Pro 26.1.1 used a regular Text
+key with calculated auto-enter. A constant formula produced its key and
+copied value at New Record. A formula that read a Text input left the
+new key and copy empty until Set Field supplied the input. With "Do not
+replace existing value" off (option word `0x00000088`), changing the input
+changed the key and copied value at Set Field. With it on
+(`0x00000008`), the original key and copied value stayed. The values
+survived commit and reopen.
+[Native steps and results](https://github.com/OpenMaker-Dev/openmaker/issues/1036#issuecomment-7185794524).
+
+FileMaker Pro 26.1.1, a local two-table Text lookup over an equality
+relationship with "If no exact match: Use" selected
+([native steps and results](https://github.com/OpenMaker-Dev/openmaker/issues/1020#issuecomment-7185793871)):
+
+- New Record and Commit with the key untouched and empty leave the target
+  empty. Setting the key to a missing match copies the fallback immediately.
+  A blank fallback clears the target.
+- An exact match copies the related value. If that value is empty, "Don't
+  copy contents if empty" preserves the prior value. Neither empty-match
+  setting copies the fallback.
+- Explicitly clearing an existing key copies a nonempty fallback. The
+  results survived commit and reopen, with LastError 0 and no alert.
+- Lookup definition `08` stores mode byte `03`. FileMaker writes member
+  `0b` for a nonempty fallback and omits it for a blank fallback.
+
+Unmeasured for this option: explicit clear with a blank fallback, a replacing
+`Get ( UUID )` match key, hosting, imports and other field types. More generally,
+copying the next lower or higher value, container fields, Relookup Field
+Contents, which of several matches an unsorted relationship gives, and
+additional scripted and import cases remain unmeasured here.
+
+## Reading a global from an unrelated table
+
+Claris documents that a calculation can read a global field from any
+context of the same file, including an unrelated table occurrence.
+[Global fields](https://help.claris.com/en/pro-help/content/global-fields.html) and
+[calculation context](https://help.claris.com/en/pro-help/content/calculation-evaluation-context.html).
+In FileMaker Pro 26.1.1, a local Text field with calculated auto-enter
+copied an unrelated table's Text global at New Record. An unrelated edit
+kept that value. Changing the global affected subsequent new records,
+and the earlier record kept its stored value. The same read and copy
+worked with a saved global and zero records in its source table.
+[Native Browse check](https://github.com/OpenMaker-Dev/openmaker/issues/1051).
 
 ## Calculations over related fields
 
@@ -454,6 +680,29 @@ Not measured: an unstored calculation over a related or global field, a
 chain of unstored calculations, a summary of another kind or over a
 sorted found set, and FileMaker Pro's own data entry.
 
+## Creation Date with a calculated auto-entry value
+
+FileMaker Pro 26.1.1 kept both options on one local Date field after
+reopening, in either authoring order. New Record yielded the creation
+date, including with a calculation that yields a different date and
+with replacement enabled. An explicit date assigned before the first
+commit survived reopening. The conditional formula reads its own field
+and returns that value when present. It does not read `Note`, so the
+unchanged date after editing `Note` does not establish re-evaluation.
+Closed copies store option words `0x00000009` (keep an existing value)
+and `0x00000089` (replace), both with Creation Date selector `0x00`
+and a saved calculation member. In a subsequent local run, changing a
+referenced `Start` date after reopening immediately replaced the creation
+date with `Start + 30` when replacement was enabled. With replacement off,
+clearing the target left it empty until a later `Start` edit calculated a
+new date. The latter formula did not read the target itself. The timing
+of a dependency edit before the first commit, the internal evaluation
+order at creation, the always-evaluate option, Prohibit modification and
+hosted behavior remain unmeasured.
+[Native measurements](https://github.com/OpenMaker-Dev/openmaker/issues/39#issuecomment-7184309937).
+[Closed-file readback](https://github.com/OpenMaker-Dev/openmaker/issues/39#issuecomment-7185113183).
+[Post-creation measurements](https://github.com/OpenMaker-Dev/openmaker/issues/39#issuecomment-7185359635).
+
 ## A new record's own self-join
 
 A new record's auto-entered calculation, reading its own table through a
@@ -537,12 +786,46 @@ committed key already matches is among them, in its creation place, read
 with the values being written (a1x, not a1). Aggregates and the first
 related record read that set.
 
+**Unsorted group join with unequal row keys.** FileMaker Pro 26.1.1
+measured two predicates on the same table: equal Text group keys and
+unequal Text record keys, with no relationship sort. The Time field's
+do-not-replace formula read fields of the first related row directly.
+New Record, setting the date and time, and the first commit left the
+result empty while the group key was empty. After assigning the group
+key on the second and third rows, the result became `0:00:10` and
+`0:00:30` during Set Field. Commit and reopen retained those values.
+The two intervals identify the oldest matching row in this setup. The
+first row retained an empty result after the later rows joined its group.
+[Native measurements](https://github.com/OpenMaker-Dev/openmaker/issues/297#issuecomment-7184309703).
+
+A second FileMaker Pro 26.1.1 run used the same unsorted join with an
+ordinary Text group key and a replacing Text `Get ( UUID )` row key
+(low option word `0x88`). A Number field had the replacing calculation
+`If ( Peer::Primary = 1 ; 0 ; 1 )`, where the related field is itself
+(low option word `0xa8`). New Record assigned `1` with the group key
+unset. After assigning group A, the first row kept `1`, and the next
+two, each of which read the first row, became `0` at Set Field. Assigning
+the first row to group B later changed it to `0` at Set Field, reading
+B's first row. A Note edit and reassigning the same group preserved
+the value. An explicit row key in a new record survived its group
+assignment and commit. Other committed rows retained their stored
+values throughout. All actions returned zero and reopened with the
+observed values.
+[Replacing native measurements](https://github.com/OpenMaker-Dev/openmaker/issues/297#issuecomment-7191674029).
+
+The follow-up isolated a row whose stored value, `0`, differed from
+the value its current first peer would give, `1`. Changing Note or
+opening and committing without a write preserved `0`. Assigning the
+same group key entered `1` during Set Field. Commit and reopen kept
+the result and the other rows were unchanged.
+[Native trigger check](https://github.com/OpenMaker-Dev/openmaker/issues/297#issuecomment-7192013761).
+
 Still unmeasured:
-- sorted or non-equality joins, a join on more than one predicate,
+- sorted joins and other non-equality and multi-predicate joins,
   stored calculations and validation, and portal rows created in one
   commit (the transaction case is a script's);
-- the stored witness for an auto-entry configured to keep the value
-  it first enters;
+- other stored outcomes for auto-entry that keeps its first value,
+  including additional writes between the group assignment and commit;
 - whether FileMaker Pro reads the same in a local file for these cases (the
   one-older-match case above agrees). Applying the reading to keys the
   record auto-enters itself is inference.
@@ -563,7 +846,58 @@ or related-values lists. Carry-over to them is inference, and this case
 does not distinguish validation being skipped from other internal timing
 that saves without a dialog. Hosted behavior is unmeasured.
 
+## Stored Evaluate with explicit dependencies
+
+FileMaker Pro 26.1.1 stored a Text calculation of the form
+`Evaluate ( "Given & Char ( 32 ) & Family" ; [ Given ; Family ] )`.
+New Record left it empty. Changing either listed field recomputed it at
+Set Field. A field the text also read and the list omitted did not trigger
+recalculation. The next listed change read its current value. The
+results persisted through commit and reopen. Reading the expression
+from a field was also allowed. Setting the source before the other fields
+stored a space from the expression's separator. Changing the source
+later recalculated against the current field values, including the
+unlisted input. In the closed copies, the listed dependency entries are
+`00` and the source's entry is `01`. The literal definitions used
+option word `0x00080000`; the field-source definition used `0x00000000`.
+Both stored the result. Clearing the source and hosted files were not compared.
+[Native results](https://github.com/OpenMaker-Dev/openmaker/issues/1072)
+
+## Get ( CurrentTimeUTCMilliseconds )
+
+FileMaker Pro 26.1.1 in a local file displayed the UTC millisecond value
+of a Text auto-enter calling a custom function at New Record. Its value
+fell inside a bracket around that operation and survived an unrelated
+Text edit and close. A direct Number auto-enter was stored as well. With
+replacement enabled, one record stored the direct and custom results
+one millisecond apart, so different field evaluations can take different
+samples. These checks did not change an input the calculation reads.
+[Native Browse check](https://github.com/OpenMaker-Dev/openmaker/issues/1055).
+
 ## Get ( RecordNumber )
+
+FileMaker Pro 26.1.1 [measured sorted ordinary New Record](https://github.com/OpenMaker-Dev/openmaker/issues/1011)
+with a stored Number calculation consisting of `Get ( RecordNumber )`.
+When sorted, a new row initially follows the current row. When unsorted,
+it goes at the end. A new window kept the found set, sort and current
+record. The stored value held the insertion position across commit and
+later reordering. The live record number changed from 3 to 2 in one
+sorted case while the stored value remained 3.
+
+**Stored Number calculation.** [O: FileMaker Pro 26.1.1, local disposable
+file, [#1011](https://github.com/OpenMaker-Dev/openmaker/issues/1011#issuecomment-7184565879).]
+FileMaker lets a Number calculation whose entire formula is
+`Get ( RecordNumber )` store its results (option word `0x00080000`).
+After scripted New Record in an unsorted found set, the field showed the
+record's position immediately. A later Set Field on another field and Commit
+kept that number. Omitting an earlier row before making a record gave the
+new row's position in the reduced found set. A later sort or omit changed
+the window position while the stored result stayed as first evaluated. In
+one descending sorted set, New Record produced a stored 2 and window
+position 2. The closed copies held the stored numbers across unrelated
+edits and reopening. All script steps returned 0 with no alerts. Timing
+before the first read remains unmeasured, as do duplicates, portals and
+hosted files for this stored formula.
 
 Two cases [O: FileMaker Pro 26.0.3, a local disposable pair made in the
 native UI, #1038, relayed sanitized].
@@ -637,6 +971,48 @@ Unmeasured [U]:
 - New Record from FileMaker Pro's menu or toolbar (inferred above, not
   run).
 
+**Stored Number calculation on a related create** [O: FileMaker Pro
+26.1.1, local macOS file,
+[#1011](https://github.com/OpenMaker-Dev/openmaker/issues/1011#issuecomment-7204449570)].
+Parent's global Text key matched Child's stored Text key in one unsorted
+equality relationship with creation enabled. The key had no matches.
+Set Field on a non-key Child field made one related row and exposed its
+stored `Get ( RecordNumber )` value, 1, immediately. Commit and reopen
+kept 1, including with the parent at position 2 and the child table
+already containing two unrelated records. A separate sorted Child window
+did not change the answer. The calculation was unindexed (option word
+`0x00080000`). Each step returned 0 without an alert. Other relationship
+shapes, portal creation and hosted writes were not measured here.
+
+A follow-up used a value index on the Number calculation
+(`0x80080000`). Set Field still made Position 1 visible immediately,
+and Commit and reopen kept it. An exact Find for Position `==1`
+returned the new row and the seed with that value. The same result
+held for a plain value-indexed Text key or an indexed Text key with
+replacing `Get ( UUID )` auto-entry. Both related creates kept the
+copied match value. Ordinary New Record in the Child table generated
+a UUID and stored its own position, 3.
+[FileMaker Pro 26.1.1 comparison](https://github.com/OpenMaker-Dev/openmaker/issues/1011#issuecomment-7204904879)
+
+FileMaker Pro also combined the indexed Position and replacing UUID
+key with a value-indexed Number using the nonreplacing
+`If ( IsEmpty ( Self ) ; 0 ; Self )` (`0x80000008`). The first related
+write showed Position 1 and Number 0, and setting the Number to 25
+showed and stored 25. An intermediate Commit did not change either
+result. Exact Finds after reopen returned the new row from both indexes.
+The closed indexes already contained the new entries before the Finds.
+[Combined comparison](https://github.com/OpenMaker-Dev/openmaker/issues/1011#issuecomment-7205174459)
+
+With those two indexed Number fields, the replacing UUID key also kept
+its copied value when the key validated Always, Not empty and Unique
+with override disabled (validation word `0x0000041c`). Both a fresh UUID
+and distinct plain text worked as the copied key. Position 1 and Amount 0
+were visible at creation, and assigning 25 persisted. The UUID tests with
+and without an intermediate Commit both returned 0 and gave the same
+exact Find results after reopen. The comparison did not time validation
+on a duplicate edit.
+[Validated-key comparison](https://github.com/OpenMaker-Dev/openmaker/issues/1011#issuecomment-7205531644)
+
 ## Serial numbers
 
 Option `0x2` generates a serial number when the record is created, `0x200`
@@ -663,6 +1039,107 @@ its serial back, whether an existing record whose on-commit field is
 empty gets a serial when it is next committed, which value a record keeps
 when a script or the user sets the field before an on-commit serial is
 generated, text without digits, and increments below 1.
+
+## Auto-entry into global storage
+
+Disabling replacing calculated auto-entry on a global Text field can
+retain the replacement bit `0x80` and the inactive calculation. FileMaker
+Pro 26.1.1 saved that definition as `0x00010080` after disabling the
+calculation either before or after enabling global storage. In both
+cases the local single-repetition field had no validation. New Record,
+an ordinary field edit and an explicit global assignment behaved like
+the plain `0x00010000` control. A second New Record kept the explicitly
+assigned global.
+[Native comparison](https://github.com/OpenMaker-Dev/openmaker/issues/1137#issuecomment-7204267381)
+
+FileMaker Pro 26.1.1 kept a Text field's Auto-Enter setting when its
+storage changed to global. In each disposable file the option word gained
+only `0x10000`. The constant-data member `0d`, calculation member `05`,
+or next-serial member `0c` remained, according to the option used.
+With the global initially empty, New Record set it to `X` for the
+constant and calculation cases, and to `1` for the serial case. Editing
+another field and committing kept that value. Set Field on the global
+then replaced it with `Y`, which survived a local reopen. All scripted
+steps returned 0 and continued without alerts. The hosted constant
+case on FileMaker Server 26.0.3 followed the same sequence in the open
+session. After reopening, the hosted global was empty again.
+[O, disposable FileMaker Pro runs](https://github.com/OpenMaker-Dev/openmaker/issues/987#issuecomment-7183655256).
+
+A second local run started each variant with an empty global, created
+and committed a record, set the global to `Y`, then created and committed
+another record. The second New Record entered `X` for a constant or a
+replacing calculation, retained `Y` for a calculation with replacement
+off, and entered `2` for the creation serial with an increment of 1.
+All steps returned 0 and the resulting globals survived a local reopen.
+[O, second New Record](https://github.com/OpenMaker-Dev/openmaker/issues/987#issuecomment-7184310177).
+
+Closed copies read back the serial's next-value member `0c` as `1`
+before creation, `2` after one creation, and `3` after two. The resulting
+records had no cell for the global field. This measures the counter
+persisted at close. The timing of the counter write before close and
+the result of reverting a newly created record were not measured.
+[O, closed-file readback](https://github.com/OpenMaker-Dev/openmaker/issues/987#issuecomment-7185027447).
+
+### A global calculation discarding an Evaluate result
+
+FileMaker Pro 26.1.1 tested a local global Text field with the rule
+`Let ( result = Evaluate ( ExpressionText ) ; "" )` and option words
+`0x00010088` (replace) and `0x00010008` (keep). An unrelated field
+edit leaves the global and file variables alone. On New Record with
+no input default, the replacing rule clears a prior global and the
+keeping rule preserves it. Neither changes the trace variable.
+
+With a valid input default or a scripted assignment to the input,
+the trace changed immediately when the rule ran, even though the
+outer calculation returned empty text. Keeping a nonempty global
+suppressed the side effect. A malformed default persisted as text
+without a trace change or an error. The trial's scripted global
+assignments did not survive reopen, unlike the separate global-input
+trial below. The cause was not measured.
+[Native comparison](https://github.com/OpenMaker-Dev/openmaker/issues/1057#issuecomment-7209580006)
+
+With plain global Text input (`0x00010000`), an explicit Set Field
+recalculates immediately with RecordOpenState 0, even when assigned the
+same text. Ordinary New Record uses the current global input. An unrelated
+edit does neither. A valid expression set the trace when replacement was
+enabled or the output was empty. A nonempty keep-existing output suppressed
+the trace. On a clear or malformed input, Replace cleared the output and
+Keep preserved it, with no trace change. These runs returned 0. Nonempty
+input and output globals persisted across reopen.
+[Global-input comparison](https://github.com/OpenMaker-Dev/openmaker/issues/1057#issuecomment-7209893983)
+
+### A calculated global reading another global
+
+FileMaker Pro 26.1.1 on a local file measured global Text `Input` with
+option word `0x00010000` and replacing calculated global Text `Output`
+with word `0x00010088`. Both had one repetition and no validation.
+The calculation read `Input` into one `Let` binding, then returned the
+binding or an empty Text literal.
+
+Set Field on Input updates Output at once, including a same-value
+assignment or a clear. The record stays closed. An edit to a separate
+ordinary field opens the record and keeps both globals. Ordinary unsorted
+New Record re-evaluates Output from the current Input before commit.
+The input stays as it was. The global values appear in the file-global
+cells on close, and an empty output has no stored cell. No row contains
+either global. Each tested step returned 0 with no alert.
+[Native comparison](https://github.com/OpenMaker-Dev/openmaker/issues/1138#issuecomment-7204722907)
+
+### Self in a calculated global Text auto-entry
+
+[O, FileMaker Pro 26.1.1] A local single-repetition global Text field
+stores option `0x00010088` for a replacing calculation and `0x00010008`
+with replacement off. The measured formulas were
+`If ( IsEmpty ( Self ) ; "Initial" ; Self )` and the same formula with
+`Self & "!"` as the final branch. The empty-input control was left on.
+New Record sees the current global through Self. Set Field sees its
+proposed text through Self. With replacement off, a nonempty value
+survives either operation. Clearing the field re-enters the default.
+Writing an unrelated field leaves the global unchanged.
+These scripts all continued with LastError 0. The local global persisted
+across reopen. Hosted files, Browse typing, Duplicate Record and portal
+creation were not tested.
+[Native comparison](https://github.com/OpenMaker-Dev/openmaker/issues/1095#issuecomment-7191245589)
 
 ## A stored calculation before the commit
 

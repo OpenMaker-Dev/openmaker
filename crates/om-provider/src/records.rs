@@ -4,15 +4,52 @@
 
 use super::*;
 use om_data::rules::{
-    error, Entry, RecordEnvironment, RecordPlan, WriteContext, WriteLayout, WriteMode, Written,
+    error, Entry, RecordEnvironment, RecordNumber, RecordPlan, Serial, WriteContext, WriteLayout,
+    WriteMode, WriteSequence, Written,
 };
-use om_data::FieldChanges;
+use om_data::{FieldChanges, RecordCreation};
 use om_hbam::{Cell, OwnedNode};
 use om_protocol::write::{self, Conflict, LockReply};
 use om_query::keys::{record_value_keys, TextKeys};
 
 /// Field values a write stores: masked text by field id, `None` to remove.
 type EncodedChanges = BTreeMap<u64, Option<Vec<u8>>>;
+
+/// Auto-entered values for global storage, collected outside record cells.
+#[derive(Default)]
+pub(super) struct NewGlobals {
+    values: om_data::GlobalChanges,
+    serials: Vec<Serial>,
+}
+
+impl NewGlobals {
+    pub(super) fn reserve(
+        &mut self,
+        provider: &mut NativeProvider,
+        table: u64,
+    ) -> Result<(), DataError> {
+        if !self.serials.is_empty() {
+            self.values.extend(
+                provider
+                    .reserve_serials(table, std::mem::take(&mut self.serials))?
+                    .into_iter()
+                    .map(|(field, value)| ((field, 1), value)),
+            );
+        }
+        Ok(())
+    }
+
+    pub(super) fn publish(
+        self,
+        provider: &mut NativeProvider,
+        table: u64,
+    ) -> Result<(), DataError> {
+        if !self.values.is_empty() {
+            provider.keep_globals(table, self.values)?;
+        }
+        Ok(())
+    }
+}
 
 /// Field `fc` of a record: its modification count (write-path.md 5.4).
 pub(crate) const MOD_COUNT: u64 = 0xfc;
@@ -509,13 +546,22 @@ impl NativeProvider {
             self.open_rule_files(table, tree)?;
         }
         let file = self.plan_schema()?;
+        let local = self.plans_local_record_positions();
         match tree {
-            Some(tree) => RecordPlan::from_file_schema(table, tree, &file),
+            Some(tree) => RecordPlan::from_desktop_file_schema(table, tree, &file, local),
             None => {
                 let tree = download_tree(&self.schema_downloads)?;
-                RecordPlan::from_file_schema(table, &tree, &file)
+                RecordPlan::from_desktop_file_schema(table, &tree, &file, local)
             }
         }
+    }
+
+    /// Stored record positions are measured only in an ordinary local
+    /// desktop window of the file that owns the table.
+    pub(super) fn plans_local_record_positions(&self) -> bool {
+        !cfg!(any(target_os = "ios", target_os = "android"))
+            && self.local.is_some()
+            && self.routed_plan.is_none()
     }
 
     /// The schema this file's records are planned over: its calculation
@@ -820,7 +866,25 @@ impl NativeProvider {
     ) -> Result<WriteContext, DataError> {
         use om_data::host::session::selector;
         let reads = plan.context_reads();
-        let mut context = WriteContext::default();
+        let mut context = WriteContext {
+            other_globals: plan.read_other_globals(|table| {
+                self.read_calc_data(&[om_data::host::CalcNeed::Globals { table }])
+                    .ok()?
+                    .globals
+                    .get(&table)
+                    .cloned()
+            }),
+            ..Default::default()
+        };
+        if self.local.is_some() && reads.contains(&selector::CURRENT_TIME_UTC_MILLISECONDS) {
+            context.creation_utc_clock = Some(Default::default());
+        }
+        if layout.is_some() && self.local.is_some() {
+            context.sequence = WriteSequence::Local;
+        }
+        if self.local.is_some() && plan.reads_auto_entry_file_variables() {
+            context.file_variables = Some(self.external.file_variables());
+        }
         if let Some(layout) = layout.filter(|_| reads.contains(&selector::LAYOUT_NUMBER)) {
             context.layout = self.layout_number(layout)?;
         }
@@ -857,6 +921,10 @@ impl NativeProvider {
         }
         let mut context = self.write_context(plan, origin.layout, origin.set)?;
         context.record_number = origin.record_number;
+        context.assignments = origin.assignments;
+        if origin.single_field_step && context.sequence == WriteSequence::Local {
+            context.sequence = WriteSequence::SingleLocalFieldStep;
+        }
         Ok(context)
     }
 
@@ -893,6 +961,32 @@ impl NativeProvider {
                  No values were changed.",
             )
         })
+    }
+
+    pub(super) fn new_record_defaults(
+        &mut self,
+        plan: &RecordPlan,
+        entry: Entry,
+        environment: &RecordEnvironment,
+        creation: RecordCreation,
+        cells: &BTreeMap<u64, Option<String>>,
+    ) -> Result<NewGlobals, DataError> {
+        plan.check_global_evaluate_inputs(cells.keys().copied())?;
+        if !plan.has_global_auto_entry(entry) {
+            return Ok(NewGlobals::default());
+        }
+        let table = plan.table();
+        let data = self.read_calc_data(&[om_data::host::CalcNeed::Globals { table }])?;
+        let globals = data.globals.get(&table).ok_or_else(|| {
+            DataError::with_code(
+                error::UNAVAILABLE,
+                "The table's global values could not be read.",
+            )
+        })?;
+        let allow_nonempty = creation == RecordCreation::NewRecord && self.local_path().is_some();
+        let (values, serials) =
+            plan.new_record_globals(entry, globals, environment, allow_nonempty)?;
+        Ok(NewGlobals { values, serials })
     }
 
     /// The record `[T, 05, R]` as the server holds it now, `None` when there
@@ -1556,7 +1650,7 @@ impl NativeProvider {
         let (table, plan) = self.record_plan(layout_id)?;
         let changes = Self::writable_values(&table, &plan, &values)?;
         let context = self.write_context(&plan, Some(layout_id), CurrentSet::Account)?;
-        self.insert_table_record(&table, &plan, &changes, context)
+        self.insert_table_record(&table, &plan, &changes, context, RecordCreation::NewRecord)
     }
 
     /// The shared ordinary creation engine, with an explicitly owning
@@ -1567,39 +1661,33 @@ impl NativeProvider {
         plan: &RecordPlan,
         changes: &BTreeMap<u64, Option<String>>,
         context: WriteContext,
+        creation: RecordCreation,
     ) -> Result<Record, DataError> {
         let environment = self.rule_environment(table.id, plan, context)?;
+        let entry = Entry::default();
+        let globals = self.new_record_defaults(plan, entry, &environment, creation, changes)?;
         // Compute and check every value before reserving a record id.
         let prepared = self.prepare_record(
             plan,
-            (WriteMode::Create, Entry::default(), Written::New(None)),
+            (WriteMode::Create, entry, Written::New(None)),
             &BTreeMap::new(),
             changes,
             &environment,
         )?;
         let txn = self.new_transaction();
-        let result = self.create(table, plan, prepared.values, txn);
+        let result = self.create_with(
+            table,
+            plan,
+            prepared.values,
+            txn,
+            (entry, None, &BTreeSet::new()),
+            globals,
+        );
         self.end_transaction(txn);
         result
     }
 
-    fn create(
-        &mut self,
-        table: &Table,
-        plan: &RecordPlan,
-        values: EncodedChanges,
-        txn: u32,
-    ) -> Result<Record, DataError> {
-        self.create_with(
-            table,
-            plan,
-            values,
-            txn,
-            (Entry::default(), None, &BTreeSet::new()),
-        )
-    }
-
-    /// [`Self::create`] of a write by `entry`: its unique, existing and
+    /// Create a record by `entry`: its unique, existing and
     /// value list rules are the ones `entry` checks. An import's cells
     /// (repetitions too) are checked cell by cell when read back.
     /// `prepared`: the preview the record is written from (preview.rs),
@@ -1611,6 +1699,7 @@ impl NativeProvider {
         values: EncodedChanges,
         txn: u32,
         (entry, prepared, typed): (Entry, Option<om_data::PreparedId>, &BTreeSet<u64>),
+        mut globals: NewGlobals,
     ) -> Result<Record, DataError> {
         self.refuse_related_lists(table, plan, entry, entered(&values))?;
         // Before a record is reserved: a new record's list does not hold it
@@ -1653,6 +1742,7 @@ impl NativeProvider {
         // code, not a record created and unverified.
         self.check_unique(table, plan.unique_fields_for(entry), &values, record, txn)?;
         self.check_lookups(table, plan, entry, &values, record)?;
+        globals.reserve(self, table.id)?;
         (|| {
             // A new record has no modification count (write-path.md 5.4).
             let mut node = OwnedNode::list(serial::encode(record), Vec::new());
@@ -1660,6 +1750,7 @@ impl NativeProvider {
             let commit = OwnedNode::leaf(serial::encode(record), vec![write::COMMIT_NEW]);
             self.store_pending_assets(table, &text_values(&stored_record(record, &node)), None);
             self.commit_record(table.id, node, commit, txn)?;
+            globals.publish(self, table.id)?;
             // A record the set may not view comes back as its id and
             // modification count only: FileMaker Pro 26.0.3 creates it all
             // the same (#137's reading).
@@ -1879,6 +1970,12 @@ impl NativeProvider {
         }
         let (table, plan) = self.table_plan(table)?;
         let entry = Entry::import(auto_enter);
+        if record.is_none() && plan.has_global_auto_entry(entry) {
+            return Err(DataError::with_code(
+                error::UNAVAILABLE,
+                "Auto-entry into a global during import is unsupported.",
+            ));
+        }
         // An import may be a script's step: its set is not known.
         let context = self.write_context(&plan, layout, CurrentSet::Step(None))?;
         let environment = self.rule_environment(table.id, &plan, context)?;
@@ -1894,7 +1991,14 @@ impl NativeProvider {
                 )
                 .and_then(|ready| {
                     let none = BTreeSet::new();
-                    self.create_with(&table, &plan, ready.values, txn, (entry, None, &none))
+                    self.create_with(
+                        &table,
+                        &plan,
+                        ready.values,
+                        txn,
+                        (entry, None, &none),
+                        NewGlobals::default(),
+                    )
                 })
                 .and_then(|r| u64::try_from(r.id).map_err(|_| DataError::new("Invalid record ID.")))
             }
@@ -1932,9 +2036,8 @@ impl NativeProvider {
             return self.hold_script(table, record, (cells, typed), origin);
         }
         let (table, plan) = self.table_plan(table)?;
-        let prepared = origin.prepared;
+        let write = (record, origin.prepared, origin.creation);
         let context = self.origin_context(&plan, origin)?;
-        let write = (record, prepared);
         let cells = (cells, typed);
         self.script_table_record(&table, &plan, write, cells, skip_validation, context)
     }
@@ -1947,7 +2050,7 @@ impl NativeProvider {
         &mut self,
         table: &Table,
         plan: &RecordPlan,
-        (record, prepared): (Option<i64>, Option<om_data::PreparedId>),
+        (record, prepared, creation): (Option<i64>, Option<om_data::PreparedId>, RecordCreation),
         (cells, typed): (&BTreeMap<u64, Option<String>>, &BTreeSet<u64>),
         skip_validation: bool,
         context: WriteContext,
@@ -1955,6 +2058,12 @@ impl NativeProvider {
         let entry = script_entry(skip_validation, record.is_none());
         let mut environment = self.rule_environment(table.id, plan, context)?;
         if let Some(id) = prepared {
+            if plan.has_global_auto_entry(entry) {
+                return Err(DataError::with_code(
+                    error::UNAVAILABLE,
+                    "Creating a record from a preview with global auto-entry is unsupported.",
+                ));
+            }
             let on_creation = plan
                 .serials_for(WriteMode::Create, entry)
                 .into_iter()
@@ -1966,9 +2075,11 @@ impl NativeProvider {
             reuse.stamp.apply(&mut environment);
         }
         let txn = self.new_transaction();
-        let result = match record {
-            None => self
-                .prepare_record(
+        let result = (|| match record {
+            None => {
+                let globals =
+                    self.new_record_defaults(plan, entry, &environment, creation, cells)?;
+                self.prepare_record(
                     plan,
                     (WriteMode::Create, entry, Written::New(None)),
                     &BTreeMap::new(),
@@ -1976,13 +2087,21 @@ impl NativeProvider {
                     &environment,
                 )
                 .and_then(|ready| {
-                    self.create_with(table, plan, ready.values, txn, (entry, prepared, typed))
-                }),
+                    self.create_with(
+                        table,
+                        plan,
+                        ready.values,
+                        txn,
+                        (entry, prepared, typed),
+                        globals,
+                    )
+                })
+            }
             Some(id) => {
                 let id = u64::try_from(id).map_err(|_| DataError::new("Invalid record ID."))?;
                 self.edit_with(table, plan, id, cells, &environment, txn, (entry, typed))
             }
-        };
+        })();
         self.end_transaction(txn);
         result
     }
@@ -2527,11 +2646,18 @@ pub(crate) struct Origin {
     /// The written record's `Get ( RecordNumber )` in that window
     /// (`ScriptWrite::record_number`, #1038), the same in the file a
     /// routed write reaches.
-    pub record_number: Option<u64>,
+    pub record_number: Option<RecordNumber>,
     /// The preview of the new record the write creates
     /// (`ScriptWrite::prepared`, preview.rs): its context, serial numbers,
     /// clock and UUID are the write's.
     pub prepared: Option<om_data::PreparedId>,
+    /// The operation that created the new record, if this is a creation.
+    pub creation: RecordCreation,
+    /// The window proved a single field-setting step, with no other
+    /// staged edits to the record.
+    pub single_field_step: bool,
+    /// Ordered Set Field assignments from an ordinary local record draft.
+    pub assignments: Option<om_data::ScriptAssignments>,
 }
 
 /// Whose privilege set a write's formulas read as current

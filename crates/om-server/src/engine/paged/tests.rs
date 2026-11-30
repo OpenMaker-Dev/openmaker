@@ -683,10 +683,13 @@ fn the_store_engine_refuses_an_entry_at_the_first_node_past_either_counter() {
     ] {
         counting.reads.set(0);
         assert!(refused(spent), "{spent:?}");
-        assert_eq!(counting.reads.get(), seek, "{spent:?}");
+        // No more: from the place the last read left, none at all (#767).
+        assert!(counting.reads.get() <= seek, "{spent:?}");
     }
+    // Read whole by a view that holds no place yet.
+    let fresh = PagedView::open(&counting, imported.root).unwrap();
     counting.reads.set(0);
-    assert!(view.subtree_within(&path, exact).unwrap().is_some());
+    assert!(fresh.subtree_within(&path, exact).unwrap().is_some());
     assert!(
         counting.reads.get() > seek,
         "the entry spans pages past the seek"
@@ -758,6 +761,71 @@ fn the_file_engine_lends_an_entry_and_both_engines_answer_the_reader_alike() {
             assert_eq!((file, store), (outcome, outcome), "test view, {work:?}");
         }
     }
+}
+
+/// An index entry read at a key a listing has just given is sought from the
+/// listing's place, and the listing's next page from where the last
+/// entry's walk ended (#767): listing an index of 3,000 keys in pages of
+/// eight and reading each key's entry, as a find's listed index reads them,
+/// reads each page of the index at most twice, once as the listing looks
+/// past a page of keys and once as the entries' walks reach it, where
+/// seeking every entry from the root read a way down the tree for each
+/// key; and it gives what the file engine gives.
+#[test]
+fn a_listing_and_the_entries_it_gives_read_about_the_pages_of_one_walk() {
+    use om_hbam::RidList;
+    use om_query::program::Size;
+    let mut root = fixture::tree(&[], true);
+    let index: [&[u8]; 4] = [&[0x80, 0x01], &[1], &[1], &[0]];
+    let keys: Vec<Vec<u8>> = (0..3_000u32)
+        .map(|n| format!("\x01name {n:05}").into_bytes())
+        .collect();
+    for (n, key) in (1u64..).zip(&keys) {
+        let mut at = index.to_vec();
+        at.push(key);
+        let posting: RidList = [n, n + 3_000].into_iter().collect();
+        root.put(&at, posting.to_node(Vec::new()));
+    }
+    let (memory, imported) = import_into_memory(&written(&root), SMALL);
+    let counting = CountingReads {
+        inner: &memory,
+        reads: Cell::new(0),
+    };
+    let height = Tree::open(&memory, imported.root).unwrap().height();
+    let read = |view: &dyn View| -> Vec<OwnedNode> {
+        let mut entries = Vec::new();
+        let mut after: Option<Vec<u8>> = None;
+        loop {
+            let mut page = Vec::new();
+            let from = after.as_deref().map_or(Bound::Unbounded, Bound::Excluded);
+            let more = view
+                .children_page(&index, from, Direction::Forward, 8, &mut page)
+                .unwrap();
+            for child in &page {
+                let mut at = index.to_vec();
+                at.push(&child.segment);
+                let entry = view.subtree_within(&at, Size::UNLIMITED).unwrap();
+                entries.push(entry.unwrap().into_owned());
+            }
+            after = page.last().map(|child| child.segment.to_vec());
+            if !more || after.is_none() {
+                return entries;
+            }
+        }
+    };
+    let listed = read(&PagedView::open(&counting, imported.root).unwrap());
+    let reads = counting.reads.replace(0);
+    assert_eq!(listed.len(), keys.len());
+    assert_eq!(listed, read(&crate::engine::TreeView::new(&root, 1)));
+    let view = PagedView::open(&counting, imported.root).unwrap();
+    counting.reads.set(0);
+    view.subtree(&index, NO_LIMIT).unwrap().unwrap();
+    let walk = counting.reads.get();
+    assert!(walk > 10, "{walk} pages: the index should span many leaves");
+    assert!(
+        reads <= 2 * walk + height,
+        "{reads} pages read; a walk {walk}, height {height}"
+    );
 }
 
 /// Two engines, one answer (docs/server-storage.md 12, "Both engines
@@ -996,17 +1064,17 @@ fn the_page_file_keeps_an_import_and_fails_the_reads_a_damaged_page_reaches() {
         matches!(failed, Some(ReadError::Unreadable { .. })),
         "{failed:?}"
     );
+    assert!(read < walked.len(), "{read} of {}", walked.len());
+    // The walk gave whole pages before the one that reaches the damaged
+    // page and nothing of that one: a node it did not give is on the
+    // damaged page.
+    let reached = walked[read..]
+        .iter()
+        .find(|path| matches!(dynamic.node(&refs(path)), Err(ReadError::Unreadable { .. })));
     assert!(
-        read > 1 && read < walked.len(),
-        "{read} of {}",
-        walked.len()
+        reached.is_some(),
+        "no node after the {read} given is unreadable"
     );
-    // The first node the walk did not reach is on the damaged page.
-    let reached = refs(&walked[read]);
-    assert!(matches!(
-        dynamic.node(&reached),
-        Err(ReadError::Unreadable { .. })
-    ));
     assert!(dynamic.subtree(&[], NO_LIMIT).is_err());
     assert!(dynamic.node(&refs(&walked[1])).unwrap().is_some());
     assert!(dynamic
@@ -1362,92 +1430,356 @@ fn a_batch_keeps_within_its_limits() {
     assert_eq!(units.batches, vec![(2, 10), (2, 10), (1, 5)]);
 }
 
-/// A read that fails partway through a call gives what came before it and
-/// "more", and the next call fails: here the read that fails is the
-/// look-ahead at the last child, whose value is on an overflow page that
-/// does not check.
+/// A listing of children in pages, each from just past the last child the
+/// page before gave, as a client pages them: the segments given, and the
+/// error that ended it, if one did. `page` reads one page from a bound
+/// onto its segments. A page that gives nothing and says more follow fails
+/// the test: a reader ends there, and what follows is lost.
+fn in_pages(
+    mut page: impl FnMut(Bound<&[u8]>, &mut Vec<Vec<u8>>) -> Result<bool, ReadError>,
+) -> (Vec<Vec<u8>>, Option<ReadError>) {
+    let mut given: Vec<Vec<u8>> = Vec::new();
+    loop {
+        let mut got = Vec::new();
+        let from = given
+            .last()
+            .map_or(Bound::Unbounded, |s| Bound::Excluded(s.as_slice()));
+        match page(from, &mut got) {
+            Err(e) => return (given, Some(e)),
+            Ok(more) => {
+                assert!(
+                    !(more && got.is_empty()),
+                    "an empty page said more follow after {given:02x?}"
+                );
+                given.extend(got);
+                assert!(given.len() <= 100, "a listing that does not end");
+                if !more {
+                    return (given, None);
+                }
+            }
+        }
+    }
+}
+
+/// [`in_pages`] through [`View::children_page`], pages of `max`.
+fn children_in_pages(
+    view: &dyn View,
+    path: &[&[u8]],
+    max: usize,
+) -> (Vec<Vec<u8>>, Option<ReadError>) {
+    in_pages(|from, out| {
+        let mut page = Vec::new();
+        let more = view.children_page(path, from, Direction::Forward, max, &mut page)?;
+        out.extend(page.iter().map(|child| child.segment.to_vec()));
+        Ok(more)
+    })
+}
+
+/// [`in_pages`] through [`View::subtrees_page`], pages of `max`.
+fn subtrees_in_pages(
+    view: &dyn View,
+    path: &[&[u8]],
+    max: usize,
+) -> (Vec<Vec<u8>>, Option<ReadError>) {
+    in_pages(|from, out| {
+        let mut page = Vec::new();
+        let more = view.subtrees_page(path, from, Direction::Forward, max, NO_LIMIT, &mut page)?;
+        out.extend(page.iter().map(|node| node.segment.clone()));
+        Ok(more)
+    })
+}
+
+/// The look past a full page asks only whether more follow, and reads no
+/// child's value (the module doc, "A read that fails partway"; #1200):
+/// here the next child's value is on an overflow page that does not check.
+/// An exact lookup of the key before it, a page of one from that key as a
+/// find reads a field's index (`om_query`'s `listed_get`, through the
+/// server's `ViewListing`), answers that key. Listed in pages of one,
+/// children or subtrees, the child before it comes and the page says more
+/// follow, and the next page, which reads the value, fails: nothing given
+/// twice, nothing left out without an error. A page that holds the child
+/// fails, the child before it in the page with it: that child was asked
+/// for. And a read of the value that fails once fails the page that gives
+/// the child, not the look, which does not read it. Backward the look finds
+/// the next child from the last node under it, and does not seek the
+/// child's own node, which the child's read seeks from there: with a node
+/// under `a`, and `a`'s own value on an overflow page whose read fails
+/// once, a page of one from the end gives `b` and says more follow, the
+/// next page fails at `a`'s value, and the page after it gives `a`.
 #[test]
-fn a_failed_look_ahead_answers_more_and_the_next_page_fails() {
-    let store = MemStore::new(Numbering::Sequential);
+fn a_look_ahead_reads_no_value_and_the_page_that_gives_it_fails() {
     let list = vec![b"l".to_vec()];
-    let child = |segment: &[u8]| vec![b"l".to_vec(), segment.to_vec()];
-    let root = apply_unit(
-        &store,
-        &tree_name(),
-        None,
-        1,
-        &[
-            Edit::list(list.clone()),
-            Edit::leaf(child(b"a"), b"a".to_vec()),
-            Edit::leaf(child(b"b"), long_value(6000)),
-        ],
-    )
-    .unwrap();
-    let overflow: Vec<u64> = om_store::tree::check(&store, root)
-        .unwrap()
-        .pages
-        .iter()
-        .filter(|(n, h)| store.read(*n, h).unwrap().kind() == PageKind::Overflow)
-        .map(|(n, _)| *n)
-        .collect();
-    assert!(!overflow.is_empty());
+    let at = refs(&list);
+    let under = |segments: &[&[u8]]| -> Vec<Vec<u8>> {
+        list.iter()
+            .cloned()
+            .chain(segments.iter().map(|s| s.to_vec()))
+            .collect()
+    };
+    // The list `l` and the nodes `edits` put under it; the store, the root
+    // and the tree's overflow pages.
+    let tree = |edits: &[Edit]| {
+        let store = MemStore::new(Numbering::Sequential);
+        let mut unit = vec![Edit::list(list.clone())];
+        unit.extend_from_slice(edits);
+        let root = apply_unit(&store, &tree_name(), None, 1, &unit).unwrap();
+        let overflow: Vec<u64> = om_store::tree::check(&store, root)
+            .unwrap()
+            .pages
+            .iter()
+            .filter(|(n, h)| store.read(*n, h).unwrap().kind() == PageKind::Overflow)
+            .map(|(n, _)| *n)
+            .collect();
+        assert!(!overflow.is_empty());
+        (store, root, overflow)
+    };
+    // The children `a` and `b`, `b`'s value on overflow pages.
+    let b_spills = [
+        Edit::leaf(under(&[b"a"]), b"a".to_vec()),
+        Edit::leaf(under(&[b"b"]), long_value(6000)),
+    ];
+    let failed = |read: &Option<ReadError>| matches!(read, Some(ReadError::Unreadable { .. }));
+    let (store, root, overflow) = tree(&b_spills);
+    for &page in &overflow {
+        store.fail_reads(page, 1);
+    }
+    let view = PagedView::open(&store, root).unwrap();
+    let (given, error) = children_in_pages(&view, &at, 1);
+    assert_eq!(given, [b"a".to_vec()]);
+    assert!(failed(&error), "{error:?}");
+    let (store, root, overflow) = tree(&b_spills);
     for page in overflow {
         assert!(store.damage(page, 100, 0xff));
     }
     let view = PagedView::open(&store, root).unwrap();
-    let at = refs(&list);
-    let mut out = Vec::new();
-    assert_eq!(
-        view.children_page(&at, Bound::Unbounded, Direction::Forward, 1, &mut out),
-        Ok(true)
+    let Some(om_query::Children::Listed(listing)) =
+        crate::connection::ViewListing::of(&view, &at).unwrap()
+    else {
+        panic!("a view's node is listed");
+    };
+    let mut keys = Vec::new();
+    let looked_up = listing.keys(
+        Bound::Included(b"a"),
+        om_query::Direction::Forward,
+        1,
+        &mut keys,
     );
-    assert_eq!(out.len(), 1);
-    let mut next = Vec::new();
-    assert!(matches!(
-        view.children_page(&at, Bound::Excluded(b"a"), Direction::Forward, 1, &mut next),
-        Err(ReadError::Unreadable { .. })
-    ));
-    let mut whole = Vec::new();
-    assert_eq!(
-        view.subtrees_page(
-            &at,
-            Bound::Unbounded,
-            Direction::Forward,
-            1,
-            NO_LIMIT,
-            &mut whole
-        ),
-        Ok(true)
-    );
-    assert_eq!(whole.len(), 1);
-    // Asked for both, the listing gives `a` and "more", where the next
-    // page fails.
+    assert_eq!(looked_up.ok(), Some(true));
+    assert_eq!(keys, [&b"a"[..]]);
+    let (given, error) = children_in_pages(&view, &at, 1);
+    assert_eq!(given, [b"a".to_vec()]);
+    assert!(failed(&error), "{error:?}");
+    let (given, error) = subtrees_in_pages(&view, &at, 1);
+    assert_eq!(given, [b"a".to_vec()]);
+    assert!(failed(&error), "{error:?}");
     let mut both = Vec::new();
-    assert_eq!(
-        view.children_page(&at, Bound::Unbounded, Direction::Forward, 5, &mut both),
-        Ok(true)
+    let page = view.children_page(&at, Bound::Unbounded, Direction::Forward, 5, &mut both);
+    assert!(
+        matches!(page, Err(ReadError::Unreadable { .. })),
+        "{page:?}"
     );
-    assert_eq!(both.len(), 1);
-    let mut steps = Vec::new();
-    assert_eq!(
-        view.walk_page(&at, None, 5, &mut steps),
-        Ok(Some(vec![b"a".to_vec()]))
+    let mut whole = Vec::new();
+    let page = view.subtrees_page(
+        &at,
+        Bound::Unbounded,
+        Direction::Forward,
+        5,
+        NO_LIMIT,
+        &mut whole,
     );
-    assert_eq!(steps.len(), 2);
-    // Through the iterators the error comes after what was given.
-    let dynamic: &dyn View = &view;
-    let listed: Vec<_> = dynamic
-        .children(&at, Bound::Unbounded, Direction::Forward)
-        .collect();
-    assert!(matches!(
-        listed[..],
-        [Ok(_), Err(ReadError::Unreadable { .. })]
-    ));
-    let walked: Vec<_> = dynamic.walk(&at).collect();
-    assert!(matches!(
-        walked[..],
-        [Ok(_), Ok(_), Err(ReadError::Unreadable { .. })]
-    ));
+    assert!(
+        matches!(page, Err(ReadError::Unreadable { .. })),
+        "{page:?}"
+    );
+    // Backward: `a` with its value on an overflow page and the node `x`
+    // under it, then `b`; the overflow page's next read fails, once.
+    let (store, root, overflow) = tree(&[
+        Edit::leaf(under(&[b"a"]), long_value(6000)),
+        Edit::leaf(under(&[b"a", b"x"]), b"x".to_vec()),
+        Edit::leaf(under(&[b"b"]), b"b".to_vec()),
+    ]);
+    let [page] = overflow[..] else {
+        panic!("`a`'s value on one overflow page: {overflow:?}");
+    };
+    store.fail_reads(page, 1);
+    let view = PagedView::open(&store, root).unwrap();
+    let backward = |from: Bound<&[u8]>| {
+        let mut page = Vec::new();
+        let more = view.children_page(&at, from, Direction::Backward, 1, &mut page);
+        let given: Vec<Vec<u8>> = page.iter().map(|child| child.segment.to_vec()).collect();
+        (given, more)
+    };
+    // The look past `b` finds `a` through `x` and reads neither `a`'s node
+    // nor its value: the failing read is left.
+    assert_eq!(backward(Bound::Unbounded), (vec![b"b".to_vec()], Ok(true)));
+    // The next page seeks `a`'s own node from `x` and reads its value.
+    let (given, more) = backward(Bound::Excluded(b"b"));
+    assert!(
+        matches!(&more, Err(ReadError::Unreadable { why, .. }) if why.contains("unreadable")),
+        "{given:02x?}, {more:?}"
+    );
+    // The read failed once: the page after it gives `a`, and nothing
+    // follows.
+    assert_eq!(
+        backward(Bound::Excluded(b"b")),
+        (vec![b"a".to_vec()], Ok(false))
+    );
+}
+
+/// A look past a full page that cannot read a page leaves the failure to
+/// the next page (#1200; `met_again`), for each way a page fails to read:
+/// damaged (its checksum), missing, unreadable (an I/O error that stays),
+/// misplaced (another page's bytes at its number) and stale (another
+/// version of it). The page is the leaf past the last child given, which
+/// holds the next child; the overflow page of the next child's key, which
+/// spills and shares its first 1,024 bytes with the bound the look seeks;
+/// or the overflow page of a spilled separator before the next leaf, which
+/// the look's seek does not need to route (the bytes in the page decide
+/// it) and reads only to check that leaf's range on entering it (#1180).
+/// Listed in pages, the children before it come whole, and the
+/// next page fails before it gives anything: no page is empty with more
+/// to follow, no child given twice or left out. An I/O error that fails
+/// the look's read alone leaves the next page to give the child the look
+/// went for, and the rest.
+#[test]
+fn a_look_ahead_that_cannot_read_a_page_leaves_it_to_the_next_page() {
+    use om_store::tree::{built, key};
+    /// The page that fails: the leaf of the next child, the overflow page
+    /// of its key, or that of the separator before its leaf.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Site {
+        Leaf,
+        Key,
+        Separator,
+    }
+    #[derive(Clone, Copy, Debug)]
+    enum Fails {
+        Damaged,
+        Missing,
+        Io,
+        Misplaced,
+        Stale,
+        IoOnce,
+    }
+    let item = |key: Vec<u8>, value: &[u8]| (built::KIND_VALUE, key, value.to_vec());
+    let one = |segment: &[u8]| key::encode(&[segment]);
+    let long = vec![b'p'; 5000];
+    let under = |segment: &[u8]| key::encode(&[long.as_slice(), segment]);
+    // The tree, with `value` for the children past the page given; its
+    // root, the page the look reads, and another page of it.
+    let build = |site: Site, store: &MemStore, value: &[u8]| {
+        if site == Site::Separator {
+            // The root's child `a` in one leaf, `P a` and `P z` in the next
+            // (`P` 4,200 bytes `p`), under the separator `P a`, which spills
+            // (another separator, `P A`, for the other version of its page):
+            // the look past `a` routes by its first 1,024 bytes, unlike `a`,
+            // and reads its overflow page only to show that `P a` is not
+            // below it, on entering the second leaf.
+            let p = |tail: u8| [vec![b'p'; 4200], vec![tail]].concat();
+            let tail = if value == b"v" { b'a' } else { b'A' };
+            let shape = built::Shape::Index(
+                vec![
+                    built::Shape::Leaf(vec![item(one(b"a"), b"v")]),
+                    built::Shape::Leaf(vec![
+                        item(one(&p(b'a')), value),
+                        item(one(&p(b'z')), value),
+                    ]),
+                ],
+                vec![one(&p(tail))],
+            );
+            let root = built::shaped(store, &shape);
+            let top = store.read(root.page, &root.hash).unwrap();
+            let references = top.references();
+            assert_eq!(references.len(), 3, "two children and the separator's page");
+            (root, references[2].0, root.page)
+        } else if site == Site::Key {
+            // One leaf: `long`, and its children `a` and `b`, every key
+            // spilled to one overflow page.
+            let leaves = [vec![
+                item(one(long.as_slice()), b"p"),
+                item(under(b"a"), b"a"),
+                item(under(b"b"), value),
+            ]];
+            let built = built::tree(store, &leaves, &[]);
+            assert!(built.overflow.iter().all(|pages| pages.len() == 1));
+            (built.root, built.overflow[2][0], built.overflow[1][0])
+        } else {
+            // The root's children `a`, `b` in one leaf, `c`, `d` in the
+            // next.
+            let leaves = [
+                vec![item(one(b"a"), b"v"), item(one(b"b"), b"v")],
+                vec![item(one(b"c"), value), item(one(b"d"), value)],
+            ];
+            let built = built::tree(store, &leaves, &[one(b"c").as_slice()]);
+            let top = store.read(built.root.page, &built.root.hash).unwrap();
+            (built.root, top.references()[1].0, built.root.page)
+        }
+    };
+    let all = |names: &[&[u8]]| names.iter().map(|n| n.to_vec()).collect::<Vec<_>>();
+    let spilled_children = all(&[
+        b"a",
+        &[vec![b'p'; 4200], b"a".to_vec()].concat(),
+        &[vec![b'p'; 4200], b"z".to_vec()].concat(),
+    ]);
+    for (site, path, max, children, before) in [
+        (Site::Leaf, vec![], 2, all(&[b"a", b"b", b"c", b"d"]), 2),
+        (Site::Key, vec![long.clone()], 1, all(&[b"a", b"b"]), 1),
+        (Site::Separator, vec![], 1, spilled_children, 1),
+    ] {
+        for fails in [
+            Fails::Damaged,
+            Fails::Missing,
+            Fails::Io,
+            Fails::Misplaced,
+            Fails::Stale,
+            Fails::IoOnce,
+        ] {
+            let case = format!("{fails:?}, {site:?}");
+            let store = MemStore::new(Numbering::Sequential);
+            let (root, page, other) = build(site, &store, b"v");
+            let why = match fails {
+                Fails::Damaged => {
+                    assert!(store.damage(page, 100, 0xff));
+                    "damaged"
+                }
+                Fails::Missing => {
+                    assert!(store.remove(page));
+                    "missing"
+                }
+                Fails::Io => {
+                    store.fail_reads(page, u32::MAX);
+                    "unreadable"
+                }
+                Fails::IoOnce => {
+                    store.fail_reads(page, 1);
+                    "unreadable"
+                }
+                Fails::Misplaced => {
+                    store.put_bytes(page, &store.bytes(other).unwrap());
+                    "misplaced"
+                }
+                Fails::Stale => {
+                    let again = MemStore::new(Numbering::Sequential);
+                    let (_, same, _) = build(site, &again, b"w");
+                    assert_eq!(same, page, "{case}");
+                    store.put_bytes(page, &again.bytes(page).unwrap());
+                    "stale"
+                }
+            };
+            let view = PagedView::open(&store, root).unwrap();
+            let (given, error) = children_in_pages(&view, &refs(&path), max);
+            if let Fails::IoOnce = fails {
+                assert_eq!(given, children, "{case}");
+                assert!(error.is_none(), "{case}: {error:?}");
+                continue;
+            }
+            assert_eq!(given, children[..before], "{case}");
+            assert!(
+                matches!(&error, Some(ReadError::Unreadable { why: w, .. }) if w.contains(why)),
+                "{case}: {error:?}"
+            );
+        }
+    }
 }
 
 /// On the page file, an import refused after it committed batches (and
@@ -1533,8 +1865,11 @@ fn a_refused_import_leaves_no_page_in_use_on_the_page_file() {
 
 /// A tree of random shape: lists empty and full, values empty, short and
 /// long (which the writer writes in pieces), segments with zero and `ff`
-/// bytes, as the writer writes them.
-fn random_tree(rng: &mut Rng, depth: usize) -> Vec<OwnedNode> {
+/// bytes, as the writer writes them. With `long`, one segment in five is
+/// 4,200 bytes `p` and one more, which no `.fmp12` holds: in the store
+/// engine's tree its keys and the separators between them spill, sharing
+/// their first 1,024 bytes, so that pages cannot prove their order.
+fn random_tree(rng: &mut Rng, depth: usize, long: bool) -> Vec<OwnedNode> {
     let mut segments = std::collections::BTreeSet::new();
     let width = match rng.below(8) {
         0 => 0,
@@ -1542,6 +1877,12 @@ fn random_tree(rng: &mut Rng, depth: usize) -> Vec<OwnedNode> {
         _ => 1 + rng.below(6),
     };
     for _ in 0..width {
+        if long && rng.below(5) == 0 {
+            let mut segment = vec![b'p'; 4200];
+            segment.push(rng.next() as u8);
+            segments.insert(segment);
+            continue;
+        }
         let len = 1 + rng.below(4);
         let segment: Vec<u8> = (0..len)
             .map(|_| match rng.below(4) {
@@ -1556,7 +1897,7 @@ fn random_tree(rng: &mut Rng, depth: usize) -> Vec<OwnedNode> {
         .into_iter()
         .map(|segment| {
             if depth < 5 && rng.below(3) == 0 {
-                OwnedNode::list(segment, random_tree(rng, depth + 1))
+                OwnedNode::list(segment, random_tree(rng, depth + 1, long))
             } else {
                 let len = match rng.below(6) {
                     0 => 0,
@@ -1582,7 +1923,7 @@ fn an_export_of_what_import_accepts_imports_to_the_same_root_hash() {
     let mut nodes = 0;
     for seed in 1..=40u64 {
         let mut rng = Rng(seed * 0x9e37_79b9);
-        let root = OwnedNode::list(Vec::new(), random_tree(&mut rng, 0));
+        let root = OwnedNode::list(Vec::new(), random_tree(&mut rng, 0, false));
         let bytes =
             om_hbam::writer::rebuild(&root, &om_hbam::new_superblock("Random").unwrap()).unwrap();
         let batch = Batch {
@@ -1827,6 +2168,51 @@ fn filemakers_templates_through_the_store_engine() {
     );
 }
 
+/// The reads of the `index-reads` step of [`paged_measurement`] over the
+/// index at `index`, timed: its keys listed, its entries read by key, the
+/// upkeep's check through a find's listing, and one walk of it.
+#[cfg(target_os = "linux")]
+fn index_reads(view: &dyn View, index: &[&[u8]]) -> String {
+    use std::collections::BTreeMap;
+    use std::time::Instant;
+
+    use om_hbam::RidList;
+    let ms = |started: Instant| started.elapsed().as_secs_f64() * 1e3;
+    let started = Instant::now();
+    let keys: Vec<Vec<u8>> = view
+        .children(index, Bound::Unbounded, Direction::Forward)
+        .map(|child| child.unwrap().segment.into_owned())
+        .collect();
+    let listed = ms(started);
+    let started = Instant::now();
+    let mut built = BTreeMap::new();
+    for key in &keys {
+        let mut path = index.to_vec();
+        path.push(key);
+        let entry = view.subtree(&path, NO_LIMIT).unwrap().unwrap();
+        built.insert(key.clone(), RidList::from_owned(&entry).unwrap());
+    }
+    let read = ms(started);
+    let Some(om_query::Children::Listed(listing)) =
+        crate::connection::ViewListing::of(view, index).unwrap()
+    else {
+        panic!("a view lists an index");
+    };
+    let started = Instant::now();
+    let agrees =
+        om_query::upkeep::holds_exactly(listing.as_ref(), &built, |n| RidList::from_owned(n).ok());
+    assert!(agrees.unwrap());
+    let checked = ms(started);
+    let started = Instant::now();
+    let walked = view.walk(index).map(Result::unwrap).count();
+    let walk = ms(started);
+    format!(
+        "{} keys listed {listed:.0} ms, their entries read by key {read:.0} ms, the check \
+         through the listing {checked:.0} ms, a walk of the index {walk:.0} ms ({walked} nodes)",
+        keys.len()
+    )
+}
+
 /// A measurement, not a test: the store engine's import, export and reads
 /// of a generated file against the file engine's, one step per process so
 /// that each peak is its own. The file is one `export_measurement`
@@ -1852,7 +2238,14 @@ fn filemakers_templates_through_the_store_engine() {
 /// page's hash on its first read) or with `OM_PAGED_TRUSTING=1` through
 /// `MemStore::trusting` (which checks none); `file-reads`, the file
 /// engine's load and the same reads and listing through its view; `file-export`, the
-/// file engine's load and its written export of the same file.
+/// file engine's load and its written export of the same file;
+/// `index-reads`, the opened view's reads of Name's value index, twice:
+/// every key listed (heads only, a page at a time), every entry read by
+/// its key (as a find reads the entries it takes), the upkeep's check of
+/// the index through a find's listing (`om_query::upkeep::holds_exactly`:
+/// both), and one walk of the whole index (what a reader that kept its
+/// place would read); `file-index-reads`, the same through the file
+/// engine's view.
 #[cfg(target_os = "linux")]
 #[test]
 #[ignore = "a measurement for release builds; set OM_PAGED_FILE, OM_PAGED_STORE and OM_PAGED_STEP"]
@@ -2013,6 +2406,35 @@ fn paged_measurement() {
                 )
             }
         }
+        "index-reads" | "file-index-reads" => {
+            let index = [
+                om_hbam::slot::uint_segment(fixture::TABLE),
+                vec![1],
+                om_hbam::slot::uint_segment(fixture::NAME),
+                vec![0],
+            ];
+            let index: Vec<&[u8]> = refs(&index);
+            let passes = |view: &dyn View| {
+                (0..2)
+                    .map(|_| index_reads(view, &index))
+                    .collect::<Vec<_>>()
+                    .join("; again: ")
+            };
+            if step == "index-reads" {
+                let fs = OsFs::new(&folder);
+                let lock = fs.lock().unwrap();
+                let (pf, _) = PageFile::open(&fs, &lock, config).unwrap();
+                let pin = pf.pin(pf.checkpoint_entry().1.index).unwrap();
+                let view = PagedView::open(&pf, pin.roots()[0].1).unwrap();
+                format!("cache {cache_mib} MiB: {}", passes(&view))
+            } else {
+                let hbam = HbamFile::open(&file).unwrap();
+                let store = Store::load(&hbam, "Measured.fmp12").unwrap();
+                drop(hbam);
+                let report = passes(&store.tree_view());
+                report
+            }
+        }
         "decode" => {
             // What import does before it writes: the stream read and each
             // node's checks, with nothing applied.
@@ -2095,4 +2517,258 @@ fn paged_measurement() {
         started.elapsed().as_secs_f64() * 1e3,
         status("VmHWM:") - base,
     );
+}
+
+/// The leaves `a, d` and `b, c` under the separator `separator`, written
+/// page by page: with `b`, the reviewer's tree of #1166 (#1180's), whose
+/// first leaf holds `d` past its separator; with `x`, #998's, whose second
+/// leaf begins below its separator.
+fn crossed(store: &MemStore, separator: &[u8]) -> Root {
+    use om_store::tree::{built, key};
+    let item = |s: &[u8]| (built::KIND_VALUE, key::encode(&[s]), b"v".to_vec());
+    let separator = key::encode(&[separator]);
+    let leaves = [vec![item(b"a"), item(b"d")], vec![item(b"b"), item(b"c")]];
+    built::tree(store, &leaves, &[separator.as_slice()]).root
+}
+
+/// Review of #1166 (P1): a paged read that meets a fault fails the call,
+/// whatever it gave before it, rather than answer those as a page after
+/// which the next call starts past them (the module doc, "A read that
+/// fails partway"). On #998's tree (`crossed` with `x`), a walk of the
+/// root in one page with room for every node, through the view's own
+/// walk, and in pages of two, fails where the cursor steps from `d` into
+/// the leaf that begins before it (since #1180, where it enters that
+/// leaf, whose first key lies below its separator). On the reviewer's tree
+/// (`crossed` with `b`) a continuation answered there was followed by a
+/// page, sought past `d`, that found nothing beyond it, and the walk ended
+/// without `b` and `c`; that tree now fails every read before `a`
+/// (`an_item_outside_its_leafs_range_fails_every_paged_read_before_it`).
+/// And on #998's tree a page of children that meets the child that comes
+/// back fails, rather than answer the children before it and "more"; so
+/// does a full page of two, `a` and `d`, whose look past `d` comes back to
+/// `b`, though that look asks only whether more follow (#1200).
+#[test]
+fn a_paged_read_fails_at_a_fault_rather_than_end_on_the_next_page() {
+    let store = MemStore::new(Numbering::Sequential);
+    let root_path: [&[u8]; 0] = [];
+    let failed = |read: &Result<Option<Vec<Vec<u8>>>, ReadError>| {
+        matches!(read, Err(ReadError::Unreadable { .. }))
+    };
+    let view = PagedView::open(&store, crossed(&store, b"x")).unwrap();
+    let mut whole = Vec::new();
+    let one_page = view.walk_page(&root_path, None, 100, &mut whole);
+    assert!(failed(&one_page), "{one_page:?}");
+    let walked: Result<Vec<Step>, ReadError> = (&view as &dyn View).walk(&root_path).collect();
+    assert!(walked.is_err(), "{walked:?}");
+    let mut first = Vec::new();
+    let resume = view.walk_page(&root_path, None, 2, &mut first).unwrap();
+    assert_eq!(resume, Some(vec![b"a".to_vec()]));
+    let mut second = Vec::new();
+    let next = view.walk_page(&root_path, resume.as_deref(), 2, &mut second);
+    assert!(failed(&next), "{next:?}");
+    let mut children = Vec::new();
+    let listed = view.children_page(
+        &root_path,
+        Bound::Unbounded,
+        Direction::Forward,
+        10,
+        &mut children,
+    );
+    assert!(
+        matches!(listed, Err(ReadError::Unreadable { .. })),
+        "{listed:?}"
+    );
+    let mut two = Vec::new();
+    let looked = view.children_page(
+        &root_path,
+        Bound::Unbounded,
+        Direction::Forward,
+        2,
+        &mut two,
+    );
+    assert!(
+        matches!(looked, Err(ReadError::Unreadable { .. })),
+        "{looked:?}"
+    );
+}
+
+/// [`in_pages`] for a walk of the root through [`View::walk_page`], pages
+/// of `max`, each resumed where the one before ended, as a client's
+/// download in pages (op90) resumes: the paths given, and the error that
+/// ended it, if one did.
+fn walk_in_pages(view: &dyn View, max: usize) -> (Vec<Vec<Vec<u8>>>, Option<ReadError>) {
+    let root_path: [&[u8]; 0] = [];
+    let (mut given, mut after) = (Vec::new(), None::<Vec<Vec<u8>>>);
+    loop {
+        let mut page = Vec::new();
+        match view.walk_page(&root_path, after.as_deref(), max, &mut page) {
+            Err(e) => return (given, Some(e)),
+            Ok(resume) => {
+                given.extend(paths_of(&page));
+                assert!(given.len() <= 100, "a walk that does not end");
+                match resume {
+                    Some(resume) => after = Some(resume),
+                    None => return (given, None),
+                }
+            }
+        }
+    }
+}
+
+/// #1180: on the reviewer's tree of #1166 (`crossed` with `b`: leaves
+/// `a, d` and `b, c` under the separator `b`), `d` lies in the first leaf
+/// although the separator gives that leaf only keys before `b`. A seek
+/// past `d` is routed, rightly by the separator, to the second leaf, finds
+/// nothing beyond `d` there and ends, and no step of a cursor crosses the
+/// fault, so a walk in pages of three gave the root, `a` and `d` and ended,
+/// and a listing of the root's children in pages of two, three or a
+/// hundred gave `a` and `d` and ended, `b` and `c` left out without an
+/// error. Now every read, in pages of any size, children, subtrees or a
+/// walk, fails on entering the first leaf, before it gives `a`: the leaf's
+/// last key lies at or past the separator after it.
+#[test]
+fn an_item_outside_its_leafs_range_fails_every_paged_read_before_it() {
+    let store = MemStore::new(Numbering::Sequential);
+    let view = PagedView::open(&store, crossed(&store, b"b")).unwrap();
+    let root_path: [&[u8]; 0] = [];
+    let outside = |error: &Option<ReadError>| {
+        matches!(error, Some(ReadError::Unreadable { why, .. })
+            if why.contains("malformed: a key outside its separators"))
+    };
+    // Every read's result, to be shown together where one is wrong: what
+    // it gave, and the error that ended it.
+    let mut reads = Vec::new();
+    for max in [1, 2, 3, 100] {
+        let (given, error) = walk_in_pages(&view, max);
+        reads.push((
+            format!("a walk in pages of {max}"),
+            format!("{given:02x?}"),
+            error,
+        ));
+        let (given, error) = children_in_pages(&view, &root_path, max);
+        reads.push((
+            format!("children in pages of {max}"),
+            format!("{given:02x?}"),
+            error,
+        ));
+        let (given, error) = subtrees_in_pages(&view, &root_path, max);
+        reads.push((
+            format!("subtrees in pages of {max}"),
+            format!("{given:02x?}"),
+            error,
+        ));
+    }
+    let walked: Result<Vec<Step>, ReadError> = (&view as &dyn View).walk(&root_path).collect();
+    let (given, error) = match walked {
+        Ok(steps) => (format!("{:02x?}", paths_of(&steps)), None),
+        Err(e) => ("[]".to_string(), Some(e)),
+    };
+    reads.push(("the view's walk".to_string(), given, error));
+    let wrong: Vec<String> = reads
+        .iter()
+        .filter(|(_, given, error)| given != "[]" || !outside(error))
+        .map(|(read, given, error)| format!("{read}: {given}, then {error:?}"))
+        .collect();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Every node of `node`'s subtree below it, parents first, with its path.
+fn nodes_of<'n>(
+    node: &'n OwnedNode,
+    path: &mut Vec<Vec<u8>>,
+    out: &mut Vec<(Vec<Vec<u8>>, &'n OwnedNode)>,
+) {
+    for child in &node.children {
+        path.push(child.segment.clone());
+        out.push((path.clone(), child));
+        nodes_of(child, path, out);
+        path.pop();
+    }
+}
+
+/// #1180's check never fails a read of a tree the writer built, through the
+/// paged readers: for random trees (`random_tree`, with long segments)
+/// put node by node through `om_store::tree::apply` in entries of random
+/// size, then a third of their nodes deleted again in entries, each read
+/// the [`seeded_reads`] make, children, subtrees and walks in pages of
+/// random size from random bounds both ways, is answered by the store
+/// engine's view as by the file engine's view of the same tree (which
+/// fails no read), after the puts and after the deletes.
+#[test]
+fn two_engines_answer_alike_on_trees_the_writer_built_and_deleted_from() {
+    let (mut calls, mut nodes, mut leaves, mut tall, mut spilled) = (0, 0, 0, 0, 0);
+    for seed in 1..=12u64 {
+        let mut rng = Rng(seed * 0x2545_f491);
+        let mut root = OwnedNode::list(Vec::new(), random_tree(&mut rng, 0, true));
+        // The root as a file's tree holds it, which no list opens.
+        root.push = false;
+        let mut all = Vec::new();
+        nodes_of(&root, &mut Vec::new(), &mut all);
+        let puts: Vec<Edit> = all
+            .iter()
+            .map(|(path, node)| match node.push {
+                true => Edit::list(path.clone()),
+                false => Edit::leaf(path.clone(), node.value.clone().unwrap_or_default()),
+            })
+            .collect();
+        let mut deletes: Vec<Vec<Vec<u8>>> = all
+            .iter()
+            .filter(|_| rng.below(3) == 0)
+            .map(|(path, _)| path.clone())
+            .collect();
+        for i in (1..deletes.len()).rev() {
+            deletes.swap(i, rng.below(i + 1));
+        }
+        let store = MemStore::new(Numbering::Sequential);
+        let (mut at, mut entry) = (None, 1);
+        let mut apply = |edits: &[Edit]| {
+            let mut unit = store.begin().unwrap();
+            let new = tree::apply(&store, &mut unit, at, entry, edits).unwrap();
+            unit.commit().unwrap();
+            (at, entry) = (Some(new), entry + 1);
+            new
+        };
+        let mut compare = |root: &OwnedNode, tree: Root| {
+            let report = tree::check(&store, tree).unwrap();
+            nodes += report.items;
+            leaves += report.leaves;
+            tall += usize::from(report.height >= 3);
+            spilled += report.spilled_separators;
+            // A clone holds its lists at their lengths, as a loaded file
+            // does: a subtree's limit counts capacity, which `remove` left.
+            let root = root.clone();
+            let file = crate::engine::TreeView::new(&root, 1);
+            let paged = PagedView::open(&store, tree).unwrap();
+            let both = Both::new(&file, &paged);
+            let steps: Vec<Step> = (&both as &dyn View)
+                .walk(&[])
+                .collect::<Result<_, _>>()
+                .expect("the walk reads");
+            seeded_reads(&both, &paths_of(&steps), seed, 400);
+            calls += both.calls.get();
+        };
+        let mut tree_root = None;
+        for chunk in puts.chunks(1 + rng.below(300)) {
+            tree_root = Some(apply(chunk));
+        }
+        let Some(written) = tree_root else { continue };
+        compare(&root, written);
+        let edits: Vec<Edit> = deletes
+            .iter()
+            .map(|path| {
+                root.remove(&refs(path));
+                Edit::delete(path.clone())
+            })
+            .collect();
+        for chunk in edits.chunks(1 + rng.below(100)) {
+            tree_root = Some(apply(chunk));
+        }
+        compare(&root, tree_root.expect("a tree"));
+    }
+    println!(
+        "24 versions: {nodes} items, {leaves} leaves, {tall} of three levels or more, \
+         {spilled} spilled separators, {calls} calls compared"
+    );
+    assert!(tall >= 2, "{tall} versions of three levels");
+    assert!(spilled >= 20, "{spilled} spilled separators");
 }

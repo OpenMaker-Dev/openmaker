@@ -613,10 +613,18 @@ list shows them.
   client disconnected with notice that has closed its files is not listed,
   as FileMaker Server lists it no more.
 
-A snapshot takes only the registry's lock, and sizes come from the file
-system, so it never waits for a file that a request is using. The `appType`
-byte is passed on as it is; the console maps FileMaker's application types
-(re/calc-functions.md 6) to the client families of re 7.
+A snapshot takes the client registry's lock once and each file's slot
+lock briefly, and sizes come from the file system, so it never waits for a
+file that a request is using. A row reads its file's size from the file
+system with nothing of the file held, before it looks at the file's slot,
+and the look keeps nothing of the file, so a size read from a mount that
+does not answer keeps no close from finishing (`CLOSED` waits until
+nothing holds the file, below). A row shows the size only if the slot
+served the same load of the file before and after the read: a file whose
+close finished, or that was opened again, during the read has no size in
+that snapshot. The `appType` byte is passed on as it is; the console maps
+FileMaker's application types (re/calc-functions.md 6) to the client
+families of re 7.
 
 **Disconnect.** `ServerHandle::disconnect_client` marks the connection and
 returns at once. The mark is checked at every read of the client's socket,
@@ -678,11 +686,9 @@ open file is closed; the message, grace time and unknown files are checked
 as for a disconnect, and a file in another state fails with
 `FileError::NotAllowed` (the Admin API's 1709). The file is `CLOSING`, and
 an Open of it is refused with status 4, OpenMaker's earlier choice for a
-file it does not serve (a name it does not host gets `0x4fb5`,
-`kFileNotFound`, as FileMaker Server answers it; what FileMaker Server
-answers for a closing file is unmeasured,
-[#939](https://github.com/OpenMaker-Dev/openmaker/issues/939)). Each connection that has the file open takes the steps for its
-client within its read poll:
+file it does not serve (what FileMaker Server answers for a closing file
+is unmeasured, re/network-protocol.md 5.5, [#992](https://github.com/OpenMaker-Dev/openmaker/issues/992)). Each connection that has the
+file open takes the steps for its client within its read poll:
 
 1. The request to close the file (`0x0040`, its countdown 30), naming it by
    the id the client registered it with in op63; a client that never
@@ -703,12 +709,17 @@ is answered as for a file not open (100, inf), and a schedule fails as for
 a file the server does not host (802). Clients, scripts and schedules are
 given the file under its own lock, the one that finishes the close, so
 once the file is `CLOSED` nothing holds its old store: an old save can
-never land on a file opened again. A grace time of 0 sends the forced
+never land on a file opened again. An Open of a `CLOSED` file is answered
+`0x4fb5`, `kFileNotFound`, as for a name the server does not host:
+FileMaker Server answers both so, and FileMaker Pro shows Not Found for
+both (re/network-protocol.md 5.5). A grace time of 0 sends the forced
 notice at once (inf).
 
 `ServerHandle::open_file(id)` opens a closed file again: `OPENING` while it
 loads from disk, with the checks the server makes at startup (the
-administrator may have replaced it), then `NORMAL`. A file still closing
+administrator may have replaced it), then `NORMAL`. An Open of it while it
+is `OPENING` is refused with status 4, as while it is closing (unmeasured
+for FileMaker Server). A file still closing
 cannot be opened (`FileError::NotAllowed`). One that fails to load stays
 `CLOSED` with the reason, in `FileInfo::error` and in `FileError::Load`.
 
@@ -1089,6 +1100,37 @@ tools carry over. Points marked (inf) are OpenMaker's decisions. Code:
   readable `backup.config` are deleted, never through a link, and never one
   that holds a hosted file or its container data. Files they share with
   newer backups by hard links stay with those backups.
+  - Nor is one deleted that is the newest backup of the schedule holding a
+    hosted file that no newer backup that stays holds, so that a run that
+    left a file out (one closed when it ran) never retires the last backup
+    of that file. After retention, every hosted file that some backup of
+    the schedule held still has one. The process log says so, naming the
+    file: `Schedule "S": the old backup ... is kept: it is the newest that
+    holds ["F"]`.
+  - A hosted file is one with a slot: open, paused, closing or closed, one
+    whose opening again failed included. A file that failed to open at
+    startup has none and is not counted; its data stays protected as
+    below.
+  - Whether a backup holds a file is read from the backup's folder: a
+    regular file under `Databases/` at the file's place in the layout (its
+    folder's place below the database root, and its file name, the names
+    a run links an unchanged file through), looked up without following a
+    link. `backup.config` lists no files. A backup made under another
+    layout (the hosted files' common folder was different then) is not
+    recognised as holding the file, and is deleted as before.
+  - The rule only keeps what the keep count would delete; it never deletes
+    anything the keep count alone would not have deleted. It looks at
+    names, not at whether a file can be restored: a planted or damaged
+    file at a hosted file's place in a newer backup counts as holding that
+    file, and so takes the rule's protection away from an older backup,
+    which then goes at the keep count as it would have without the rule.
+    Preserved backups are untouched, as before, and count as holding what
+    they hold.
+  - OpenMaker's choice: whether FileMaker Server's backups copy closed
+    files is unmeasured
+    ([#1115](https://github.com/OpenMaker-Dev/openmaker/issues/1115)). If
+    they do, a run leaves no hosted file out and the rule never keeps
+    anything.
 - **Folder handles.** Every operation resolves its target folder once
   (the administrator's links followed) and opens it a name at a time from
   the root without following a link (inf). Listing, the final rename,
@@ -1287,15 +1329,33 @@ tools carry over. Points marked (inf) are OpenMaker's decisions. Code:
   while that folder is being deleted can go with it. Nothing can rule that
   out.
 - **Backups and the hosted files' states.** A backup copies the files that
-  are open or paused when it starts, taken as a client's session takes
-  them; one closing or closed is left out. It holds what it copies until
-  it ends, so a file's close waits for a backup under way: the close does
-  not cancel it (inf). Every file the server was given stays protected
-  from deletion, closed or not, and so does what can be found of one that
-  failed to open at startup; while such a file cannot be found, backups
-  are still made but none is deleted (retention, Delete, or the cleanup of
-  an earlier run's unfinished folder), since where its data lies is
-  unknown. The backups' layout follows every hosted file, open or not.
+  are open or paused when it starts, taken as a client's session takes them;
+  one closing or closed is left out. It holds what it copies until the
+  backup is written, so a file's close waits for a backup under way: the
+  close does not cancel it (inf). It lets go before retention, which
+  resolves the hosted files' paths and deletes old backups, so a close does
+  not wait for those. A run whose hosted files' common folder changed while
+  its backup was written deletes no old backup, and the next run decides
+  again (inf). A backup of one folder resolves every hosted file's folder
+  before it takes any file, so a path on a mount that does not answer keeps
+  no file it chose from closing. As a backup of one folder begins to choose
+  its files, it reads each hosted file's status once, in one pass without
+  any file-system call. The files it must copy are those being served (open
+  or paused) at that read and lying in the folder; if one of them can no
+  longer be taken, the run fails, naming the file, and copies nothing (nor
+  removes an old backup). A file whose close had begun when its status was
+  read is left out, as one closed before the run, and so is one opened after
+  that read. OpenMaker's choice, so that an incomplete set never counts as a
+  backup; what FileMaker Server's backup does with a file that closes under
+  it is unmeasured. A run that waits for another backup to finish copying
+  already holds its files, so a close of one waits for both
+  ([#1079](https://github.com/OpenMaker-Dev/openmaker/issues/1079)). Every
+  file the server was given stays protected from deletion, closed or not,
+  and so does what can be found of one that failed to open at startup; while
+  such a file cannot be found, backups are still made but none is deleted
+  (retention, Delete, or the cleanup of an earlier run's unfinished folder),
+  since where its data lies is unknown. The backups' layout follows every
+  hosted file, open or not.
 - **Backups in the event log.** A backup schedule gets the scheduler's
   lines (run now, enabled or disabled, skipped, its next run, a run that
   could not start), but its runs write no line of their own: FileMaker

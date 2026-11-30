@@ -213,6 +213,30 @@ key, not its big-endian reading (docs/scripting.md open item).
   path selection and the listed files' current availability were not
   measured [O: stored paths and OpenMaker report; U: native resolution].
 
+  A local FileMaker Pro 26.1.1 check on disposable files measured a source
+  whose only path is a global variable ([#988](https://github.com/OpenMaker-Dev/openmaker/issues/988#issuecomment-7183655010)).
+  A follow-up in FileMaker Pro 26.1.1 kept the peer closed with no alerts
+  during scripted Go to Layout from a local Home layout to a local layout
+  with a related field and back. Both steps returned 0. The field could
+  be visible or hidden, and the window on-screen or off-screen. A manual
+  switch to the visible field raised the missing-file alert and locate
+  dialog. Skipping resolution and delaying it until the next read were
+  not distinguished.
+  [Native comparison](https://github.com/OpenMaker-Dev/openmaker/issues/988)
+  Opening on a layout that reads only local fields showed no alert even
+  with the variable unset. Switching to a layout that read the source
+  then showed a Not Found alert naming the variable and a file chooser
+  in the opening file's folder. Cancel left the related field showing
+  `<File Missing>`.
+  A startup script with error capture on ran hidden Open File on this
+  source with four values: relative `file:Peer.fmp12` and absolute
+  `filemac:` each opened the peer with error 0, unset returned 802, and
+  a missing sibling returned 100. Each continued without an alert or
+  chooser. A related read after setting the variable also opened the peer;
+  assigning another path and rereading still used the first peer in this
+  session [O, one sequence]. The closed source copies were byte-identical
+  to the original [O].
+
 ### 1.2 Field annotation and display names [O, 2026-11-11]
 
 FileMaker 26's Advanced Options for a field ("Add annotation in Data
@@ -807,6 +831,17 @@ key string. And `07`, an empty leaf per member. Members `[21, 5, V]`:
 | `05` | a value-list calculation (`KItemsCalc`, read by `DBValueList::GetValuesCalculation`); see type 3 |
 | `10` | name |
 | `d8`, `d9`, `fc`… | as for every catalog member |
+
+A local scalar Text field with option word `0`, validation word
+`0x00000100` and no member `07` accepted both tested values in Browse
+without a dialog in FileMaker Pro 26.1.1. Both values also saved through
+Set Field. The field definition survived open, writes and Recover
+unchanged. The comparison's dangling-reference control used validation
+word `0x00000104` and rejected both nonempty values in Browse with the
+same dialog as a nonmember of a working list. The run measured clearing
+through Set Field. Clearing in Browse remains unmeasured. The two
+controls differ in both reference presence and the user-override bit.
+[Absent-reference comparison](https://github.com/OpenMaker-Dev/openmaker/issues/1136#issuecomment-7214224232)
 
 ### 6.2 Definition [O code, 343 corpus + 4 probe definitions]
 

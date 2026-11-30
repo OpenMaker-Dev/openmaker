@@ -7,7 +7,7 @@
 //! or Edit > Clear deletes it ([`DeletedObjects`]); only Save Layout stores
 //! them.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::f32::consts::FRAC_PI_2;
 
 use egui::emath::{GuiRounding as _, TSTransform};
@@ -16,15 +16,24 @@ use egui::scroll_area::{DragScroll, ScrollSource};
 use egui::{
     pos2, vec2, Align2, CornerRadius, Pos2, Rect, Role, Sense, Stroke, StrokeKind, Ui, WidgetInfo,
 };
-use om_data::{GeomRect, LayoutGeometry, ObjectGeom, PartGeom};
+use om_data::{layout_move, GeomRect, LayoutGeometry, ObjectGeom, PartGeom};
 
 use crate::app::LayoutTool;
 use crate::document::{zoom, DocumentState};
 use crate::session::{Geometry, Session};
 use crate::theme;
 
+use om_data::layout_selection::{
+    self, Coverage, MarqueeFrame, SelectAll, Target as SelectionTarget,
+};
+
+mod history;
+pub(crate) use history::DraftEdit;
+
 const PART_STRIP_WIDTH: f32 = 22.0;
 const PASTEBOARD_MARGIN: f32 = 48.0;
+// Approximate the contrast of Run C's blue rectangle on the right pasteboard.
+const PASTEBOARD_ARTWORK_OPACITY: f32 = 0.55;
 
 const CANNOT_MOVE_SELECTION: &str = "This selection includes an object OpenMaker cannot move. \
     No objects were moved.";
@@ -92,6 +101,25 @@ impl NewField {
         (width >= MIN_LABEL_WIDTH)
             .then(|| frame(self.left - LABEL_GAP - width, self.top, width, self.height))
     }
+}
+
+/// The edit box Insert > Field... puts on the layout: as wide as FileMaker
+/// Pro 26.1.1's (253 points, on two layouts), and as high as a field
+/// dragged from the Fields pane (OpenMaker's choice: Pro's was 31 points on
+/// an Apex Blue layout and 44 on another, so it follows the theme, which
+/// OpenMaker does not read yet). Re/client-ui.md, "Layout mode's Insert
+/// menu".
+const INSERTED_FIELD: (f64, f64) = (253.0, 44.0);
+
+/// Where Insert > Field... centers its edit box: the layout point last
+/// pressed on the editable canvas, until a field is put there or the
+/// canvas's history is cleared (another mode, Revert Layout, the layout
+/// read again or another layout); else the middle of the canvas the window
+/// showed when last drawn. Both in layout coordinates.
+#[derive(Clone, Copy, Debug, Default)]
+struct InsertAt {
+    point: Option<Pos2>,
+    shown: Option<Rect>,
 }
 
 /// A text being placed with the Text tool: its frame, dragged on the
@@ -163,6 +191,28 @@ pub(crate) struct NewPortal {
     pub height: f64,
     pub setup: Option<crate::portal_setup::PortalChoice>,
     pub revision: Option<om_data::layout_placement::Revision>,
+}
+
+/// A web viewer being placed with the Web Viewer tool: its frame, dragged
+/// on the canvas, what Web Viewer Setup set for it (`None` until it has),
+/// and the revision of the layout it was drawn on. Nothing is stored until
+/// Save Layout places it (`DataProvider::place_layout_web_viewer`,
+/// authoring operation 28).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct NewWebViewer {
+    /// The frame in layout coordinates, whole points.
+    pub left: f64,
+    pub top: f64,
+    pub width: f64,
+    pub height: f64,
+    pub setup: Option<crate::web_viewer_setup::WebViewerChoice>,
+    pub revision: Option<om_data::layout_placement::Revision>,
+}
+
+impl NewWebViewer {
+    pub(crate) fn frame(&self) -> om_layout::Rect {
+        frame(self.left, self.top, self.width, self.height)
+    }
 }
 
 impl NewPortal {
@@ -272,28 +322,23 @@ struct Edges {
     bottom: bool,
 }
 
-#[cfg(test)]
-const MOVE: Edges = Edges {
-    left: true,
-    top: true,
-    right: true,
-    bottom: true,
-};
-
-/// A Selection tool drag in progress: the object (its key), what it does,
-/// where the pointer was pressed and the frame it started from, in layout
-/// points.
+/// A selection handle drag in progress, in layout points.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Drag {
     key: u64,
     edges: Edges,
-    resize: bool,
     from: Pos2,
     start: GeomRect,
 }
 
 #[derive(Default)]
-struct Selection(BTreeSet<usize>, Option<&'static str>);
+struct Selection(BTreeSet<usize>, Option<&'static str>, SelectionOverlay);
+
+#[derive(Default)]
+struct SelectionOverlay {
+    aggregate: bool,
+    tab_controls: BTreeMap<u64, usize>,
+}
 
 impl Selection {
     fn single(&self) -> Option<usize> {
@@ -305,9 +350,23 @@ impl Selection {
     }
 
     fn set(&mut self, index: Option<usize>) {
+        self.replace(index);
+    }
+
+    fn replace(&mut self, indices: impl IntoIterator<Item = usize>) {
         self.1 = None;
+        self.2 = SelectionOverlay::default();
         self.0.clear();
-        self.0.extend(index);
+        self.0.extend(indices);
+    }
+
+    fn replace_with_overlay(
+        &mut self,
+        indices: impl IntoIterator<Item = usize>,
+        overlay: SelectionOverlay,
+    ) {
+        self.replace(indices);
+        self.2 = overlay;
     }
 
     fn start_drag(&mut self, index: usize, shift: bool) {
@@ -315,6 +374,7 @@ impl Selection {
             if shift {
                 self.0.insert(index);
                 self.1 = None;
+                self.2 = SelectionOverlay::default();
             } else {
                 self.set(Some(index));
             }
@@ -323,6 +383,7 @@ impl Selection {
 
     fn click(&mut self, index: Option<usize>, shift: bool) {
         self.1 = None;
+        self.2 = SelectionOverlay::default();
         if let Some(index) = index.filter(|_| shift) {
             if !self.0.remove(&index) {
                 self.0.insert(index);
@@ -355,6 +416,12 @@ pub(crate) struct NewWidth {
 pub(crate) struct CanvasState {
     identity: Option<(String, String, Option<u32>)>,
     geometry: Option<LayoutGeometry>,
+    history: history::History,
+    front_panels: BTreeMap<u64, u64>,
+    /// Popovers left visible by a blank click that cleared their selection.
+    deselected_popovers: BTreeSet<u64>,
+    panel_generation: u64,
+    new_text_editor: Option<egui::Id>,
     selected: Selection,
     scroll_to_selected: bool,
     shown_zoom: zoom::Zoom,
@@ -367,6 +434,8 @@ pub(crate) struct CanvasState {
     new_text: Option<NewText>,
     /// The Portal tool's new portal.
     new_portal: Option<NewPortal>,
+    /// The Web Viewer tool's new web viewer.
+    new_web_viewer: Option<NewWebViewer>,
     /// Where a Field or Button tool drag began, in layout coordinates.
     drag_from: Option<Pos2>,
     /// The Button tool finished drawing, or the new button was double
@@ -375,6 +444,9 @@ pub(crate) struct CanvasState {
     /// The Portal tool finished drawing, or the new portal was double
     /// clicked: Portal Setup opens.
     portal_setup: bool,
+    /// The Web Viewer tool finished drawing, or the new viewer was double
+    /// clicked: Web Viewer Setup opens.
+    web_viewer_setup: bool,
     moved: MovedObjects,
     deleted: DeletedObjects,
     controls: ControlChanges,
@@ -382,18 +454,31 @@ pub(crate) struct CanvasState {
     retyping: Option<Retyping>,
     drag: Option<Drag>,
     selection_drag: Option<SelectionDrag>,
+    /// Where the Selection tool's box began, in layout coordinates.
+    box_from: Option<Pos2>,
     width: Option<NewWidth>,
     /// A part's lower boundary being dragged with the Selection tool, and a
     /// height dragged to, for the window to send.
     part_drag: Option<PartDrag>,
     part_resize: Option<PartResize>,
+    /// The Part tool was used on the layout, at this layout point's y (in
+    /// points): Part Definition opens.
+    part_tool: Option<f64>,
+    /// Where Insert > Field... puts its edit box.
+    insert_at: InsertAt,
+    /// A layout read again no longer has objects that unsaved control or
+    /// text changes were made to; the changes are kept.
+    orphaned_drafts: bool,
+    /// The objects of the layout as last read (kept while it is read
+    /// again): an object is deleted when a read lacks one of them, not when
+    /// a read is older than an object just placed.
+    known_keys: BTreeSet<u64>,
 }
 
-/// A part boundary being dragged: the part's place in the layout's parts
-/// and the height the pointer is at.
+/// The stored part whose boundary began the drag, and the current height.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct PartDrag {
-    index: usize,
+    part: om_data::PartIdentity,
     height: f64,
 }
 
@@ -408,19 +493,37 @@ pub(crate) struct PartResize {
     pub revision: Option<om_data::layout_placement::Revision>,
 }
 
-/// What the part boundaries need: each part's key and type, in the order of
-/// the geometry's parts, whether they may be dragged, and the drag.
+/// Whether part boundaries may be dragged, and the active and finished
+/// drag; and whether the Part tool was used.
 struct PartEdges<'a> {
-    keys: &'a [(u64, i32)],
     enabled: bool,
     drag: &'a mut Option<PartDrag>,
     resize: &'a mut Option<PartResize>,
+    tool: &'a mut Option<f64>,
 }
+
+/// The Part tool's button dragged from the status toolbar: dropped on the
+/// layout, it adds a part as a click with the tool does.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PartToolDrag;
 
 impl CanvasState {
     /// A part's height dragged to, since the last call.
     pub(crate) fn take_part_resize(&mut self) -> Option<PartResize> {
         self.part_resize.take()
+    }
+
+    /// Whether a read found unsaved changes to objects the layout no longer
+    /// has since the last call (another client deleted the objects).
+    pub(crate) fn take_orphaned_drafts(&mut self) -> bool {
+        std::mem::take(&mut self.orphaned_drafts)
+    }
+
+    /// Where the Part tool was used on the layout since the last call (a
+    /// click with it, or its button dropped there): the layout point's y,
+    /// in points.
+    pub(crate) fn take_part_tool(&mut self) -> Option<f64> {
+        self.part_tool.take()
     }
 
     /// Whether the layout holds changes not saved yet: a part boundary is
@@ -437,6 +540,7 @@ impl CanvasState {
             || self.new_button.is_some()
             || self.new_text.is_some()
             || self.new_portal.is_some()
+            || self.new_web_viewer.is_some()
     }
 
     /// The layout's new width, not saved yet.
@@ -471,6 +575,86 @@ impl CanvasState {
 
     pub(crate) fn fields(&self) -> &[NewField] {
         &self.new_fields
+    }
+
+    /// Whether Insert > Field... can add an edit box: the layout read with
+    /// a body part, where fields are placed, and no button, text or portal
+    /// being placed, as a field dragged from the Fields pane is refused
+    /// then.
+    pub(crate) fn can_insert_field(&self) -> bool {
+        self.insert_area().is_some()
+            && self.new_button.is_none()
+            && self.new_text.is_none()
+            && self.new_portal.is_none()
+    }
+
+    /// Insert > Field...: an edit box with no field chosen yet, its label
+    /// on, staged and selected as a drawn one is (the Inspector chooses its
+    /// field). As FileMaker Pro 26.1.1 put its edit box, it is centered on
+    /// the layout point last clicked, or where a drag on the layout began,
+    /// its edges rounded down and its left kept at the layout's left edge;
+    /// the point is used once. Without one, it is centered on the canvas the
+    /// window shows, which fits where Pro put it on two layouts (inferred;
+    /// Pro's rule is not measured). It is kept within the layout's width
+    /// and in its body part, where Save Layout places fields (Pro kept its
+    /// box's bottom at a short layout's bottom, and put a box in whatever
+    /// part its top was in), narrower or lower than its size where they are.
+    /// False when nothing was added.
+    pub(crate) fn insert_field(&mut self, session: &Session) -> bool {
+        self.synchronize(session);
+        if !self.can_insert_field() {
+            return false;
+        }
+        let Some((layout_width, body_top, body_height)) = self.insert_area() else {
+            return false;
+        };
+        let revision = self.geometry.as_ref().and_then(|g| g.revision);
+        let width = INSERTED_FIELD.0.min(layout_width);
+        let height = INSERTED_FIELD.1.min(body_height);
+        let center = self
+            .insert_at
+            .point
+            .take()
+            .or_else(|| self.insert_at.shown.map(|shown| shown.center()))
+            .map_or(
+                (layout_width / 2.0, body_top + body_height / 2.0),
+                |point| (f64::from(point.x), f64::from(point.y)),
+            );
+        // The edge centering it, rounded down, kept in `from..from + extent`.
+        let place = |center: f64, size: f64, from: f64, extent: f64| {
+            let edge = (center - size / 2.0).floor();
+            if edge.is_finite() {
+                edge.min(from + extent - size).max(from)
+            } else {
+                from
+            }
+        };
+        let field = NewField {
+            left: place(center.0, width, 0.0, layout_width),
+            top: place(center.1, height, body_top, body_height),
+            width,
+            height,
+            field: None,
+            label: true,
+            control: 0,
+            value_list: None,
+            revision,
+        };
+        self.stage_field(session, field);
+        true
+    }
+
+    /// Where Insert > Field... may put its box, in whole points inside the
+    /// stored bounds: the layout's width, and the body part's top and
+    /// height. `None` without a body at least a point high.
+    fn insert_area(&self) -> Option<(f64, f64, f64)> {
+        let geometry = self.geometry.as_ref()?;
+        let body = body_of(geometry)?;
+        let width = self.width.map_or(geometry.width, |w| w.width);
+        let layout_width = width.is_finite().then(|| width.floor())?;
+        let body_top = body.top.ceil();
+        let body_height = (body.top + body.height).floor() - body_top;
+        (layout_width >= 1.0 && body_height >= 1.0).then_some((layout_width, body_top, body_height))
     }
 
     pub(crate) fn take_field_finished(&mut self) -> bool {
@@ -508,6 +692,19 @@ impl CanvasState {
         self.new_portal.as_mut()
     }
 
+    pub(crate) fn new_web_viewer(&self) -> Option<&NewWebViewer> {
+        self.new_web_viewer.as_ref()
+    }
+
+    pub(crate) fn new_web_viewer_mut(&mut self) -> Option<&mut NewWebViewer> {
+        self.new_web_viewer.as_mut()
+    }
+
+    /// Whether Web Viewer Setup was asked for since the last call.
+    pub(crate) fn take_web_viewer_setup(&mut self) -> bool {
+        std::mem::take(&mut self.web_viewer_setup) && self.new_web_viewer.is_some()
+    }
+
     /// Whether Portal Setup was asked for since the last call.
     pub(crate) fn take_portal_setup(&mut self) -> bool {
         std::mem::take(&mut self.portal_setup) && self.new_portal.is_some()
@@ -527,9 +724,11 @@ impl CanvasState {
         self.new_button = None;
         self.new_text = None;
         self.new_portal = None;
+        self.new_web_viewer = None;
         self.drag_from = None;
         self.button_setup = false;
         self.portal_setup = false;
+        self.web_viewer_setup = false;
     }
 
     /// Open Button Setup for the new button.
@@ -695,6 +894,7 @@ impl CanvasState {
         from: om_data::layout_placement::Revision,
         to: om_data::layout_placement::Revision,
     ) {
+        self.clear_history();
         let rebase = |revision: &mut Option<om_data::layout_placement::Revision>| {
             if *revision == Some(from) {
                 *revision = Some(to);
@@ -722,6 +922,9 @@ impl CanvasState {
         if let Some(portal) = self.new_portal.as_mut() {
             rebase(&mut portal.revision);
         }
+        if let Some(viewer) = self.new_web_viewer.as_mut() {
+            rebase(&mut viewer.revision);
+        }
     }
 
     #[cfg(test)]
@@ -733,19 +936,98 @@ impl CanvasState {
     /// canvas. Invalid indices leave the canvas without a selection.
     pub(crate) fn select_object(&mut self, session: &Session, index: usize, shift: bool) {
         self.synchronize(session);
+        self.dismiss_deselected_popovers();
         let index = self
             .geometry
             .as_ref()
             .filter(|geometry| index < geometry.objects.len() + self.new_fields.len())
             .map(|_| index);
+        if let Some((contents, object)) = session
+            .panel_contents()
+            .zip(index.and_then(|index| self.geometry.as_ref()?.objects.get(index)))
+        {
+            contents.reveal(object.key, &mut self.front_panels);
+        }
         self.selected.click(index, shift);
         self.scroll_to_selected = !self.selected.0.is_empty();
     }
 
     pub(crate) fn clear_selection(&mut self) {
+        self.dismiss_deselected_popovers();
         self.selected.set(None);
         self.selection_drag = None;
+        self.box_from = None;
         self.drag = None;
+    }
+
+    pub(crate) fn dismiss_deselected_popovers(&mut self) {
+        self.deselected_popovers.clear();
+    }
+
+    /// Replace the window's selection using the active tool's selection rule.
+    pub(crate) fn select_all(&mut self, session: &Session, filter: SelectAll) {
+        self.synchronize(session);
+        let Some(geometry) = &self.geometry else {
+            return;
+        };
+        let shown = |object: &ObjectGeom| {
+            filter
+                .includes(object.selection)
+                .then(|| shown_frame(object, &self.moved, &self.deleted))
+                .flatten()
+        };
+        let fields = if filter.includes(SelectionTarget::Object(om_layout::ObjectKind::Field)) {
+            self.new_fields.as_slice()
+        } else {
+            &[]
+        };
+        self.selected.replace_with_overlay(
+            selectable_frames(geometry, fields, shown).map(|(index, _)| index),
+            SelectionOverlay {
+                aggregate: true,
+                ..Default::default()
+            },
+        );
+        self.scroll_to_selected = false;
+        self.dismiss_deselected_popovers();
+    }
+
+    /// Stage one arrow-key move on the current layout. Like a drag, this
+    /// refuses the whole selection if any member cannot be moved.
+    pub(crate) fn nudge_selection(&mut self, session: &Session, delta: layout_move::Delta) -> bool {
+        if self.selection_count(session) == 0
+            || self.drag.is_some()
+            || self.selection_drag.is_some()
+            || self.box_from.is_some()
+        {
+            return false;
+        }
+        let geometry = self.geometry.as_ref().expect("checked selection");
+        let Some(frames) = movable_frames(
+            &self.selected,
+            geometry,
+            &self.new_fields,
+            &self.moved,
+            &self.deleted,
+        ) else {
+            self.selected.1 = Some(CANNOT_MOVE_SELECTION);
+            return false;
+        };
+        let Ok(plan) = layout_move::plan(frames.iter().map(|(_, frame)| *frame), delta) else {
+            self.selected.1 = Some(CANNOT_MOVE_SELECTION);
+            return false;
+        };
+        self.selected.1 = None;
+        if plan.delta == layout_move::Delta::default() {
+            return false;
+        }
+        stage_selection_frames(
+            frames.iter().map(|(index, _)| *index).zip(plan.frames),
+            geometry,
+            &mut self.new_fields,
+            &mut self.moved,
+        );
+        true
     }
 
     pub(crate) fn selection_notice(&self) -> Option<&'static str> {
@@ -760,7 +1042,7 @@ impl CanvasState {
         let Geometry::Loaded(geometry) = &session.geometry else {
             return 0;
         };
-        if !self.matches(session) || self.geometry.as_ref() != Some(geometry) {
+        if !self.selection_matches(session, geometry) {
             return 0;
         }
         self.selected.0.len()
@@ -898,7 +1180,7 @@ impl CanvasState {
         let Geometry::Loaded(geometry) = &session.geometry else {
             return None;
         };
-        if !self.matches(session) || self.geometry.as_ref() != Some(geometry) {
+        if !self.selection_matches(session, geometry) {
             return None;
         }
         geometry.objects.get(self.selected.single()?)
@@ -912,13 +1194,31 @@ impl CanvasState {
         })
     }
 
-    fn synchronize(&mut self, session: &Session) {
+    fn selection_matches(&self, session: &Session, geometry: &LayoutGeometry) -> bool {
+        self.matches(session)
+            && self.panel_generation == session.layout_generation
+            && self.geometry.as_ref() == Some(geometry)
+    }
+
+    pub(crate) fn synchronize(&mut self, session: &Session) {
         let geometry = match &session.geometry {
             Geometry::Loaded(geometry) => Some(geometry),
             Geometry::Loading | Geometry::Unavailable => None,
         };
         let moved = !self.matches(session);
-        if moved || self.geometry.as_ref() != geometry {
+        let revisited = self.panel_generation != session.layout_generation;
+        let geometry_changed = self.geometry.as_ref() != geometry;
+        if moved || revisited {
+            self.front_panels.clear();
+            self.panel_generation = session.layout_generation;
+        }
+        if moved || geometry_changed {
+            self.clear_history();
+            self.drag = None;
+            self.field_drag = None;
+            self.drag_from = None;
+            self.part_drag = None;
+            self.part_resize = None;
             // A new field or button and moved objects belong to their
             // layout; another layout or file drops them.
             if moved {
@@ -928,6 +1228,8 @@ impl CanvasState {
                 self.drop_controls();
                 self.drop_words();
                 self.drop_width();
+                self.known_keys.clear();
+                self.insert_at = InsertAt::default();
             }
             self.identity = Some((
                 session.target.host.clone(),
@@ -935,37 +1237,26 @@ impl CanvasState {
                 session.layout,
             ));
             self.geometry = geometry.cloned();
-            // A control change for an object the layout no longer has (another
-            // window deleted it) could never be saved: it goes.
+            // Changes to objects the layout no longer has (another window
+            // or client deleted them) cannot be saved, but they are the
+            // user's: they stay, so Save Layout reports them, Revert Layout
+            // discards them, and closing or quitting waits for one or the
+            // other. A text being typed in such an object is kept as its
+            // change if the words changed, and its editor closes. The window
+            // is told (`take_orphaned_drafts`).
             if let Some(geometry) = &self.geometry {
-                let gone = |key: &u64| !geometry.objects.iter().any(|o| o.key == *key);
-                let controls: Vec<u64> = self
-                    .controls
-                    .objects
-                    .keys()
-                    .filter(|k| gone(k))
-                    .copied()
-                    .collect();
-                let words: Vec<u64> = self
-                    .words
-                    .objects
-                    .keys()
-                    .filter(|k| gone(k))
-                    .copied()
-                    .collect();
-                let retyped = self.retyping.as_ref().is_some_and(|r| gone(&r.key));
-                for key in controls {
-                    self.control_sent(key);
+                let present: BTreeSet<u64> = geometry.objects.iter().map(|o| o.key).collect();
+                let known = std::mem::replace(&mut self.known_keys, present);
+                let gone = |key: &u64| known.contains(key) && !self.known_keys.contains(key);
+                if let Some(done) = self.retyping.take_if(|r| gone(&r.key)) {
+                    keep_words(&mut self.words, done);
                 }
-                for key in words {
-                    self.words_sent(key);
-                }
-                if retyped {
-                    self.retyping = None;
-                }
+                self.orphaned_drafts |=
+                    self.controls.objects.keys().any(gone) || self.words.objects.keys().any(gone);
             }
-            self.selected.set(None);
-            self.selection_drag = None;
+        }
+        if moved || geometry_changed || revisited {
+            self.clear_selection();
             self.scroll_to_selected = false;
         }
     }
@@ -978,14 +1269,14 @@ pub(crate) fn show(
     ui: &mut Ui,
     session: &Session,
     tool: LayoutTool,
-    fields: &[FieldChoice],
+    (fields, schema): (&[FieldChoice], Option<&om_data::host::CalcSchema>),
     state: &mut CanvasState,
     frozen: bool,
     document: &mut DocumentState,
 ) {
-    state.synchronize(session);
     let incoming = egui::DragAndDrop::payload::<crate::layout_objects::FieldDrag>(ui.ctx())
         .filter(|drag| drag.matches(session, fields));
+    let contents = session.panel_contents();
     ui.painter()
         .rect_filled(ui.max_rect(), CornerRadius::ZERO, theme::PASTEBOARD);
 
@@ -1009,9 +1300,45 @@ pub(crate) fn show(
                 }
             }
             let factor = state.shown_zoom.factor();
+            let (design, scroll) = document.design_surface(session, schema);
             zoom::show(ui, ui.available_size() / factor, factor, |ui| {
                 let unsaved = state.unsaved();
-                let dropped = draw(
+                let selected_popovers =
+                    contents
+                        .map(|panels| {
+                            panels.containing_popovers(
+                                state.selected.0.iter().filter_map(|&index| {
+                                    geometry.objects.get(index).map(|o| o.key)
+                                }),
+                            )
+                        })
+                        .unwrap_or_default();
+                let had_selection = !state.selected.0.is_empty();
+                let previewed_popovers = if had_selection {
+                    &selected_popovers
+                } else {
+                    &state.deselected_popovers
+                };
+                let visible = |key| {
+                    contents.is_none_or(|panels| {
+                        panels.visible(key, &state.front_panels, previewed_popovers)
+                    })
+                };
+                let stack = contents
+                    .filter(|_| !previewed_popovers.is_empty())
+                    .map(|panels| {
+                        let (mut layout, popovers): (Vec<_>, Vec<_>) = (0..geometry.objects.len())
+                            .partition(|&index| {
+                                !panels.in_previewed_popover(
+                                    geometry.objects[index].key,
+                                    previewed_popovers,
+                                )
+                            });
+                        let first_popover = layout.len();
+                        layout.extend(popovers);
+                        (layout, first_popover)
+                    });
+                let (dropped, clicked_blank) = draw(
                     ui,
                     geometry,
                     tool,
@@ -1024,16 +1351,20 @@ pub(crate) fn show(
                         field_finished: &mut state.field_finished,
                         button: &mut state.new_button,
                         text: &mut state.new_text,
+                        text_editor: &mut state.new_text_editor,
                         portal: &mut state.new_portal,
+                        web_viewer: &mut state.new_web_viewer,
                         drag_from: &mut state.drag_from,
                         setup: &mut state.button_setup,
                         portal_setup: &mut state.portal_setup,
+                        web_viewer_setup: &mut state.web_viewer_setup,
                     },
                     (
                         &mut state.moved,
                         &state.deleted,
                         &mut state.drag,
                         &mut state.selection_drag,
+                        &mut state.box_from,
                         &state.controls,
                     ),
                     Texts {
@@ -1043,15 +1374,27 @@ pub(crate) fn show(
                     },
                     &mut state.width,
                     PartEdges {
-                        keys: &part_keys(session),
-                        enabled: !unsaved,
+                        enabled: !unsaved && geometry.revision.is_some(),
                         drag: &mut state.part_drag,
                         resize: &mut state.part_resize,
+                        tool: &mut state.part_tool,
                     },
                     // Frozen, the canvas still paints but takes no drag or click.
                     !frozen,
-                    &mut document.scroll,
+                    &visible,
+                    stack
+                        .as_ref()
+                        .map(|(order, first)| (order.as_slice(), *first)),
+                    design.as_ref(),
+                    scroll,
+                    &mut state.insert_at,
                 );
+                if clicked_blank && had_selection && state.selected.0.is_empty() {
+                    state.deselected_popovers = selected_popovers;
+                } else if !state.selected.0.is_empty() && !state.deselected_popovers.is_empty() {
+                    state.dismiss_deselected_popovers();
+                    ui.request_repaint();
+                }
                 if let Some(field) = dropped {
                     state.stage_field(session, field);
                 }
@@ -1075,14 +1418,18 @@ pub(crate) fn show(
                     field_finished: &mut false,
                     button: &mut None,
                     text: &mut None,
+                    text_editor: &mut None,
                     portal: &mut None,
                     drag_from: &mut None,
                     setup: &mut false,
                     portal_setup: &mut false,
+                    web_viewer: &mut None,
+                    web_viewer_setup: &mut false,
                 },
                 (
                     &mut MovedObjects::default(),
                     &DeletedObjects::default(),
+                    &mut None,
                     &mut None,
                     &mut None,
                     &ControlChanges::default(),
@@ -1094,27 +1441,20 @@ pub(crate) fn show(
                 },
                 &mut None,
                 PartEdges {
-                    keys: &[],
                     enabled: false,
                     drag: &mut None,
                     resize: &mut None,
+                    tool: &mut None,
                 },
                 false,
+                &|_| true,
+                None,
+                None,
                 &mut document.scroll,
+                &mut InsertAt::default(),
             );
         }
     }
-}
-
-/// The layout's parts' keys and types, top to bottom, as the decoded layout
-/// stores them; empty while it is not decoded.
-fn part_keys(session: &Session) -> Vec<(u64, i32)> {
-    let crate::session::RenderState::Loaded(document) = &session.render else {
-        return Vec::new();
-    };
-    let mut parts: Vec<_> = document.layout.parts.iter().collect();
-    parts.sort_by(|a, b| a.top.total_cmp(&b.top));
-    parts.iter().map(|p| (p.id, p.part_type)).collect()
 }
 
 /// The words a stored text object shows, when they are plain words
@@ -1144,18 +1484,35 @@ struct Texts<'a> {
     stored: &'a dyn Fn(u64) -> Option<String>,
 }
 
-/// What the Field, Button, Text and Portal tools draw: one new object at a
-/// time.
+/// What the Field, Button, Text, Portal and Web Viewer tools draw: one new
+/// object at a time.
 struct New<'a> {
     fields: &'a mut Vec<NewField>,
     field_drag: &'a mut Option<usize>,
     field_finished: &'a mut bool,
     button: &'a mut Option<NewButton>,
     text: &'a mut Option<NewText>,
+    text_editor: &'a mut Option<egui::Id>,
     portal: &'a mut Option<NewPortal>,
+    web_viewer: &'a mut Option<NewWebViewer>,
     drag_from: &'a mut Option<Pos2>,
     setup: &'a mut bool,
     portal_setup: &'a mut bool,
+    web_viewer_setup: &'a mut bool,
+}
+
+impl New<'_> {
+    fn covers(&self, point: Pos2) -> bool {
+        [
+            self.button.as_ref().map(NewButton::frame),
+            self.text.as_ref().map(NewText::frame),
+            self.portal.as_ref().map(NewPortal::frame),
+            self.web_viewer.as_ref().map(NewWebViewer::frame),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|rect| object_rect(Pos2::ZERO, &geom_rect(rect)).contains(point))
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1167,20 +1524,27 @@ fn draw(
     selected: &mut Selection,
     scroll_to_selected: &mut bool,
     new: New<'_>,
-    (moved, deleted, drag, selection_drag, controls): (
+    (moved, deleted, drag, selection_drag, box_from, controls): (
         &mut MovedObjects,
         &DeletedObjects,
         &mut Option<Drag>,
         &mut Option<SelectionDrag>,
+        &mut Option<Pos2>,
         &ControlChanges,
     ),
     texts: Texts<'_>,
     new_width: &mut Option<NewWidth>,
     edges: PartEdges<'_>,
     selectable: bool,
+    visible: &dyn Fn(u64) -> bool,
+    stack: Option<(&[usize], usize)>,
+    design: Option<&crate::document::design::Surface<'_>>,
     scroll_state: &mut crate::document::scroll::Scroll,
-) -> Option<NewField> {
+    insert_at: &mut InsertAt,
+) -> (Option<NewField>, bool) {
+    let order = stack.map(|(order, _)| order);
     let mut dropped = None;
+    let mut clicked_blank = false;
     let width = finite_extent(new_width.map_or(geometry.width, |w| w.width));
     let height = finite_extent(geometry.height);
     let frame = scroll_state.begin(ui, "layout_canvas", None);
@@ -1208,22 +1572,20 @@ fn draw(
             );
             // Fields accumulate in the draft; other tools keep their existing
             // single unfinished-object setup until Save Layout.
+            // The tool draws when no other tool's new object waits.
+            let waiting = [
+                (LayoutTool::Field, !new.fields.is_empty()),
+                (LayoutTool::Button, new.button.is_some()),
+                (LayoutTool::Text, new.text.is_some()),
+                (LayoutTool::Portal, new.portal.is_some()),
+                (LayoutTool::WebViewer, new.web_viewer.is_some()),
+            ];
             let drawing = selectable
-                && match tool {
-                    LayoutTool::Field => {
-                        new.button.is_none() && new.text.is_none() && new.portal.is_none()
-                    }
-                    LayoutTool::Button => {
-                        new.fields.is_empty() && new.text.is_none() && new.portal.is_none()
-                    }
-                    LayoutTool::Text => {
-                        new.fields.is_empty() && new.button.is_none() && new.portal.is_none()
-                    }
-                    LayoutTool::Portal => {
-                        new.fields.is_empty() && new.button.is_none() && new.text.is_none()
-                    }
-                    _ => false,
-                };
+                && waiting.iter().any(|(drawer, _)| *drawer == tool)
+                && !waiting
+                    .iter()
+                    .any(|(drawer, waits)| *drawer != tool && *waits);
+            let selection_tool = selectable && tool == LayoutTool::Selection;
             let (area, background) = ui.allocate_exact_size(
                 size,
                 if drawing {
@@ -1248,7 +1610,57 @@ fn draw(
             let press = ui
                 .input(|input| input.pointer.press_origin())
                 .map(|point| from_global * point);
-            if selectable && new.button.is_none() && new.text.is_none() && new.portal.is_none() {
+            // Insert > Field...'s point: a press on the editable layout with
+            // any tool, whether it selects, clicks blank space or begins a
+            // drag, as FileMaker Pro 26.1.1's followed a click on a field
+            // and one on blank space; not one on a menu or dialog over the
+            // canvas. Taken from the press itself, which a release in the
+            // same frame does not clear.
+            // The latest such press of the frame's events, checked outside
+            // `input`, which holds the context.
+            let presses: Vec<Pos2> = ui.input(|input| {
+                input
+                    .events
+                    .iter()
+                    .filter_map(|event| match event {
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed: true,
+                            ..
+                        } => Some(*pos),
+                        _ => None,
+                    })
+                    .collect()
+            });
+            let pressed = presses
+                .into_iter()
+                .rev()
+                .filter(|_| selectable)
+                .find_map(|global| {
+                    let point = from_global * global;
+                    (surface.contains(point) && ui.ctx().layer_id_at(global) == Some(ui.layer_id()))
+                        .then_some(point)
+                });
+            if let Some(point) = pressed {
+                insert_at.point = Some(point - origin.to_vec2());
+            }
+            insert_at.shown = Some(ui.clip_rect().translate(-origin.to_vec2()));
+            // The pasteboard keeps ScrollArea's drag behavior. Only the
+            // layout surface owns a Selection tool box gesture.
+            let box_response = (selection_tool && incoming.is_none()).then(|| {
+                ui.interact(
+                    surface,
+                    background.id.with("selection_box"),
+                    Sense::click_and_drag(),
+                )
+            });
+            if selectable
+                && new.button.is_none()
+                && new.text.is_none()
+                && new.portal.is_none()
+                && new.web_viewer.is_none()
+            {
                 if let Some(payload) = incoming {
                     if let Some(pointer) = pointer
                         .filter(|point| surface.contains(*point) && ui.clip_rect().contains(*point))
@@ -1273,14 +1685,35 @@ fn draw(
                     }
                 }
             }
+            // The Part tool's button dropped on the layout, as Claris
+            // documents it ("drag the Part tool ... to the layout"), or a
+            // click on the layout with the tool chosen (OpenMaker's): Part
+            // Definition opens for the point, which may be below the parts,
+            // where FileMaker Pro 26.1.1 adds a part reaching down to it.
+            // Also on a frozen canvas, where the window refuses it with the
+            // reason.
+            let on_layout = pointer.filter(|point| {
+                surface.x_range().contains(point.x)
+                    && area.contains(*point)
+                    && ui.clip_rect().contains(*point)
+            });
+            let dropped_tool = background.dnd_release_payload::<PartToolDrag>().is_some();
+            if let Some(point) = on_layout {
+                if dropped_tool || (tool == LayoutTool::Part && background.clicked()) {
+                    *edges.tool = Some(f64::from(point.y - origin.y));
+                }
+            }
             let painter = ui.painter().clone();
-            painter.rect_filled(surface, CornerRadius::ZERO, theme::CONTENT_BG);
-            painter.vline(
-                surface.right() - 0.5,
-                surface.y_range(),
-                Stroke::new(1.0, theme::DIVIDER),
+            painter.rect_filled(
+                surface,
+                CornerRadius::ZERO,
+                design
+                    .and_then(|design| design.background())
+                    .unwrap_or(theme::CONTENT_BG),
             );
-
+            if let Some(design) = design {
+                design.paint_parts(ui, surface);
+            }
             let strip = Rect::from_min_max(area.min, pos2(origin.x, area.bottom()));
             painter.rect_filled(strip, CornerRadius::ZERO, theme::BAR_BG);
             painter.vline(
@@ -1291,17 +1724,18 @@ fn draw(
             for part in &geometry.parts {
                 draw_part(ui, origin, width, part);
             }
+            let mut part_guide = None;
             // A part's lower boundary: the Selection tool drags it to set the
             // part's height, in whole points, down to the lowest object in
             // it; the window sends it when the drag ends.
-            if selectable
-                && edges.enabled
-                && tool == LayoutTool::Selection
-                && edges.keys.len() == geometry.parts.len()
-            {
-                for (index, (part, &(key, part_type))) in
-                    geometry.parts.iter().zip(edges.keys).enumerate()
-                {
+            if selection_tool && edges.enabled {
+                // A frame can end one drag and begin another. Finish the
+                // former from its own state regardless of part draw order.
+                let previous_drag = *edges.drag;
+                for part in &geometry.parts {
+                    let Some(identity) = part.identity else {
+                        continue;
+                    };
                     let bottom = origin.y + (part.top + part.height) as f32;
                     let band = Rect::from_x_y_ranges(
                         origin.x - PART_STRIP_WIDTH..=origin.x + width,
@@ -1310,7 +1744,9 @@ fn draw(
                     if !band.is_finite() {
                         continue;
                     }
-                    let id = ui.scope_id().with(("part_edge", index));
+                    let id = ui
+                        .scope_id()
+                        .with(("part_edge", identity.key, identity.part_type));
                     let response = ui
                         .interact(band, id, Sense::drag())
                         .on_hover_cursor(egui::CursorIcon::ResizeVertical);
@@ -1330,41 +1766,41 @@ fn draw(
                     // The parts together stay within the coordinate range.
                     let others = geometry.parts.iter().map(|p| p.height).sum::<f64>() - part.height;
                     let max = (om_data::layout_placement::MAX_COORDINATE - others).max(min);
-                    if let Some(pointer) = response
-                        .interact_pointer_pos()
-                        .filter(|_| response.dragged())
-                    {
-                        let height = (f64::from(pointer.y - origin.y) - part.top)
+                    // A geometry refresh clears the gesture. Egui can keep
+                    // reporting a held drag, so only its start may bind a part.
+                    if response.drag_started() {
+                        *edges.drag = Some(PartDrag {
+                            part: identity,
+                            height: part.height,
+                        });
+                    }
+                    let active = edges.drag.as_mut().filter(|drag| drag.part == identity);
+                    if let Some((drag, pointer)) = active.zip(
+                        response
+                            .interact_pointer_pos()
+                            .filter(|_| response.dragged()),
+                    ) {
+                        drag.height = (f64::from(pointer.y - origin.y) - part.top)
                             .round()
                             .clamp(min, max);
-                        *edges.drag = Some(PartDrag { index, height });
                     }
                     if response.drag_stopped() {
-                        let dragged = edges.drag.take().filter(|d| d.index == index);
+                        if edges.drag.is_some_and(|d| d.part == identity) {
+                            *edges.drag = None;
+                        }
+                        let dragged = previous_drag.filter(|d| d.part == identity);
                         if let Some(drag) = dragged.filter(|d| d.height != part.height) {
                             *edges.resize = Some(PartResize {
-                                part: key,
-                                part_type,
+                                part: identity.key,
+                                part_type: identity.part_type,
                                 size: drag.height,
                                 revision: geometry.revision,
                             });
                         }
                     }
-                    if let Some(drag) = edges.drag.filter(|d| d.index == index) {
+                    if let Some(drag) = edges.drag.filter(|d| d.part == identity) {
                         let y = origin.y + (part.top + drag.height) as f32;
-                        let painter = ui.painter();
-                        painter.hline(
-                            origin.x..=origin.x + width,
-                            y,
-                            Stroke::new(1.0, theme::SELECTED),
-                        );
-                        painter.text(
-                            pos2(origin.x + 4.0, y - 2.0),
-                            Align2::LEFT_BOTTOM,
-                            format!("{} {} pt", part.kind_name, drag.height),
-                            theme::small(),
-                            theme::SELECTED,
-                        );
+                        part_guide = Some((y, part.kind_name.as_str(), drag.height));
                     }
                 }
             }
@@ -1435,6 +1871,16 @@ fn draw(
                                     revision,
                                     focus: true,
                                 });
+                            } else if tool == LayoutTool::WebViewer {
+                                let setup = new.web_viewer.take().and_then(|v| v.setup);
+                                *new.web_viewer = Some(NewWebViewer {
+                                    left,
+                                    top,
+                                    width,
+                                    height,
+                                    setup,
+                                    revision,
+                                });
                             } else if tool == LayoutTool::Portal {
                                 let setup = new.portal.take().and_then(|p| p.setup);
                                 *new.portal = Some(NewPortal {
@@ -1496,6 +1942,13 @@ fn draw(
                     if drawn && tool == LayoutTool::Portal {
                         *new.portal_setup = true;
                     }
+                    // Also when the drag ended on an empty frame after drawing
+                    // one: the viewer drawn last waits for its setup.
+                    if tool == LayoutTool::WebViewer
+                        && (drawn || new.web_viewer.as_ref().is_some_and(|v| v.setup.is_none()))
+                    {
+                        *new.web_viewer_setup = true;
+                    }
                 }
                 // A click with the Text tool starts a text where it is.
                 if tool == LayoutTool::Text && background.clicked() {
@@ -1514,8 +1967,6 @@ fn draw(
                     }
                 }
             }
-
-            let selection_tool = selectable && tool == LayoutTool::Selection;
 
             // Where the pointer is, in whole layout points.
             let at = |pos: Pos2| pos2((pos.x - origin.x).round(), (pos.y - origin.y).round());
@@ -1549,33 +2000,109 @@ fn draw(
             }
             if let Some(active) = selection_drag.as_ref() {
                 if let Some(pointer) = pointer.map(at) {
-                    move_selection(active, pointer, geometry, new.fields, moved);
+                    drag_selection(active, pointer, geometry, new.fields, moved);
                 }
                 if !ui.input(|i| i.pointer.any_down()) {
                     *selection_drag = None;
                 }
             }
-            let shown = |object: &ObjectGeom| -> Option<GeomRect> {
-                if object.key != 0 && deleted.keys.contains(&object.key) {
+            let present = |object: &ObjectGeom| shown_frame(object, moved, deleted);
+            let shown = |object: &ObjectGeom| {
+                if !visible(object.key) {
                     return None;
                 }
-                Some(
-                    moved
-                        .frames
-                        .get(&object.key)
-                        .copied()
-                        .filter(|_| object.key != 0)
-                        .unwrap_or(object.rect),
-                )
+                present(object)
             };
-            if background.clicked() && selection_tool {
-                let index = background
+            let mut marquee = None;
+            if let Some(response) = &box_response {
+                let primary = egui::PointerButton::Primary;
+                if response.drag_started_by(primary) {
+                    // A click-only widget can be above a draggable background.
+                    // The box must still start on empty layout surface.
+                    *box_from = press
+                        .filter(|&point| surface.contains(point))
+                        .map(|point| point - origin.to_vec2())
+                        .filter(|&point| {
+                            hit_test(geometry, order, shown, point).is_none() && !new.covers(point)
+                        });
+                }
+                if let Some(from) = *box_from {
+                    let box_rect = response
+                        .interact_pointer_pos()
+                        .map(|pointer| Rect::from_two_pos(from + origin.to_vec2(), pointer));
+                    if response.drag_stopped_by(primary) {
+                        if let Some(rect) = box_rect {
+                            let contained = ui.input(|input| {
+                                input
+                                    .events
+                                    .iter()
+                                    .rev()
+                                    .find_map(|event| match event {
+                                        egui::Event::PointerButton {
+                                            button: egui::PointerButton::Primary,
+                                            pressed: false,
+                                            modifiers,
+                                            ..
+                                        } => Some(modifiers.command),
+                                        _ => None,
+                                    })
+                                    .unwrap_or(input.modifiers.command)
+                            });
+                            let bounds = rect.translate(-origin.to_vec2());
+                            let bounds = geometry_frame(bounds);
+                            let coverage = if contained {
+                                Coverage::Contains
+                            } else {
+                                Coverage::Intersects
+                            };
+                            let selected_frames = layout_selection::marquee(
+                                bounds,
+                                coverage,
+                                &marquee_frames(geometry, new.fields, present, visible),
+                            );
+                            selected.replace_with_overlay(
+                                selected_frames.indices,
+                                SelectionOverlay {
+                                    aggregate: selected_frames.aggregate,
+                                    tab_controls: selected_frames.tab_controls,
+                                },
+                            );
+                            *scroll_to_selected = false;
+                        }
+                        *box_from = None;
+                    } else if response.dragged_by(primary) {
+                        marquee = box_rect;
+                    } else {
+                        *box_from = None;
+                    }
+                }
+            } else {
+                *box_from = None;
+            }
+            let clicked = box_response
+                .as_ref()
+                .filter(|response| response.clicked())
+                .or_else(|| background.clicked().then_some(&background));
+            if let Some(response) = clicked.filter(|_| selection_tool) {
+                let index = response
                     .interact_pointer_pos()
-                    .and_then(|point| hit_test(geometry, shown, point - origin.to_vec2()));
+                    .and_then(|point| hit_test(geometry, order, shown, point - origin.to_vec2()));
+                clicked_blank = index.is_none();
                 selected.click(index, ui.input(|i| i.modifiers.shift));
             }
 
-            for (index, object) in geometry.objects.iter().enumerate() {
+            let right_pasteboard =
+                Rect::from_min_max(surface.right_top(), pos2(area.right(), surface.bottom()));
+            let artwork_bounds = surface.union(right_pasteboard);
+            let mut artwork = ui.new_child(
+                egui::UiBuilder::new()
+                    .id_salt("design_artwork")
+                    .max_rect(artwork_bounds),
+            );
+            artwork.set_clip_rect(ui.clip_rect().intersect(artwork_bounds));
+            let mut tabs = crate::document::design::TabArtwork::default();
+            for (rank, index) in stacking_order(geometry.objects.len(), order).enumerate() {
+                let object = &geometry.objects[index];
                 let Some(frame) = shown(object) else {
                     continue;
                 };
@@ -1591,26 +2118,38 @@ fn draw(
                 } else {
                     Stroke::new(1.0, theme::BUTTON_BORDER)
                 };
-                if rect.width() < 1.0 || rect.height() < 1.0 {
-                    painter.line_segment([rect.min, rect.max], outline);
-                } else {
-                    painter.rect_stroke(rect, CornerRadius::ZERO, outline, StrokeKind::Inside);
-                    // A text shows its words, as typed if not saved yet.
-                    let words = (object.key != 0)
-                        .then(|| {
-                            (texts.words.objects.get(&object.key).cloned())
-                                .or_else(|| (texts.stored)(object.key))
-                        })
+                let field_caption = object
+                    .field_name
+                    .as_deref()
+                    .map(|name| name.find("::").map_or(name, |at| &name[at..]))
+                    .unwrap_or(&object.kind_name);
+                let draft_words = texts.words.objects.get(&object.key).map(String::as_str);
+                let tab_selected = selected.2.tab_controls.contains_key(&object.key);
+                let painted = artwork_bounds.intersects(rect)
+                    && design.is_some_and(|design| {
+                        design.paint_object(
+                            &mut artwork,
+                            object.key,
+                            rect,
+                            field_caption,
+                            draft_words,
+                            (visible, &mut tabs, tab_selected),
+                        )
+                    });
+                if !painted || changed || !artwork_bounds.contains_rect(rect) {
+                    if rect.width() < 1.0 || rect.height() < 1.0 {
+                        painter.line_segment([rect.min, rect.max], outline);
+                    } else {
+                        painter.rect_stroke(rect, CornerRadius::ZERO, outline, StrokeKind::Inside);
+                    }
+                }
+                if !painted && rect.width() >= 1.0 && rect.height() >= 1.0 {
+                    let stored_words = (!texts.words.objects.contains_key(&object.key))
+                        .then(|| (texts.stored)(object.key))
                         .flatten();
-                    // A field of another occurrence reads `::Field`, as in
-                    // FileMaker Pro's Layout mode.
-                    let caption = words
-                        .as_deref()
-                        .or(object
-                            .field_name
-                            .as_deref()
-                            .map(|name| name.find("::").map_or(name, |at| &name[at..])))
-                        .unwrap_or(&object.kind_name);
+                    let caption = draft_words
+                        .or(stored_words.as_deref())
+                        .unwrap_or(field_caption);
                     painter
                         .with_clip_rect(rect.shrink(3.0).intersect(ui.clip_rect()))
                         .text(
@@ -1626,10 +2165,14 @@ fn draw(
                 // receives pointer input where objects overlap.
                 let hit = hit_rect(rect);
                 let movable = selection_tool && object.movable && object.key != 0;
+                let raised = stack.is_some_and(|(_, first_popover)| rank >= first_popover);
+                // A click-only object can pass drags through to a widget
+                // underneath it on the same layer.
                 let response = ui.interact(
                     hit,
                     ui.scope_id().with(("layout_object", index)),
-                    if movable || (selection_tool && selected.0.len() > 1) {
+                    if (raised && selectable) || movable || (selection_tool && selected.0.len() > 1)
+                    {
                         Sense::click_and_drag()
                     } else if selection_tool {
                         Sense::click()
@@ -1639,6 +2182,7 @@ fn draw(
                 );
                 // Dragging a movable object moves it.
                 if selection_tool
+                    && (!raised || movable)
                     && response.drag_started()
                     && drag.is_none()
                     && selection_drag.is_none()
@@ -1666,7 +2210,9 @@ fn draw(
                 if response.clicked() && selection_tool {
                     let index = response
                         .interact_pointer_pos()
-                        .and_then(|point| hit_test(geometry, shown, point - origin.to_vec2()))
+                        .and_then(|point| {
+                            hit_test(geometry, order, shown, point - origin.to_vec2())
+                        })
                         .or(Some(index));
                     selected.click(index, ui.input(|i| i.modifiers.shift));
                 }
@@ -1687,6 +2233,15 @@ fn draw(
                         });
                     }
                 }
+            }
+            if design.is_some() && right_pasteboard.is_positive() {
+                // Fade the finished artwork in one pass. Crossing objects
+                // keep one stacking position, text label and hit target.
+                painter.rect_filled(
+                    right_pasteboard,
+                    CornerRadius::ZERO,
+                    theme::PASTEBOARD.gamma_multiply(1.0 - PASTEBOARD_ARTWORK_OPACITY),
+                );
             }
             let retyped = texts.retyping.as_ref().and_then(|r| {
                 let object = geometry.objects.iter().find(|o| o.key == r.key)?;
@@ -1728,7 +2283,7 @@ fn draw(
                 }
             }
             if let Some(text) = new.text.as_mut() {
-                draw_new_text(ui, &painter, origin, text, selectable);
+                *new.text_editor = draw_new_text(ui, &painter, origin, text, selectable);
             }
             if let Some(button) = new.button.as_ref() {
                 if draw_new_button(ui, &painter, origin, button, selectable) {
@@ -1740,23 +2295,135 @@ fn draw(
                     *new.portal_setup = true;
                 }
             }
+            if let Some(viewer) = new.web_viewer.as_ref() {
+                if draw_new_web_viewer(ui, &painter, origin, viewer, selectable) {
+                    *new.web_viewer_setup = true;
+                }
+            }
 
-            if selected.0.len() > 1 {
-                for index in &selected.0 {
-                    if let Some(frame) = geometry.objects.get(*index).and_then(shown) {
-                        draw_selection(&painter, object_rect(origin, &frame));
+            // Guides stay visible over both stored and draft artwork.
+            painter.vline(
+                surface.right() - 0.5,
+                surface.y_range(),
+                Stroke::new(1.0, theme::DIVIDER),
+            );
+            if let Some((y, name, height)) = part_guide {
+                painter.hline(
+                    origin.x..=origin.x + width,
+                    y,
+                    Stroke::new(1.0, theme::SELECTED),
+                );
+                painter.text(
+                    pos2(origin.x + 4.0, y - 2.0),
+                    Align2::LEFT_BOTTOM,
+                    format!("{name} {height} pt"),
+                    theme::small(),
+                    theme::SELECTED,
+                );
+            }
+            if let Some(rect) = marquee {
+                painter.rect_stroke(
+                    rect,
+                    CornerRadius::ZERO,
+                    Stroke::new(1.0, theme::SELECTED),
+                    StrokeKind::Inside,
+                );
+            }
+
+            let aggregate_selection = selected.2.aggregate;
+            let selection_frame = |object: &ObjectGeom| {
+                if aggregate_selection {
+                    present(object)
+                } else {
+                    shown(object)
+                }
+            };
+            if selected.0.len() > 1 || !selected.2.tab_controls.is_empty() {
+                let mut bounds = Rect::NOTHING;
+                let mut unlocked = false;
+                for &index in selected.2.tab_controls.values() {
+                    let Some((object, frame)) = geometry
+                        .objects
+                        .get(index)
+                        .and_then(|object| Some((object, shown(object)?)))
+                    else {
+                        continue;
+                    };
+                    let rect = object_rect(origin, &frame);
+                    if rect.is_finite() {
+                        draw_selection_outline(&painter, rect, object.locked);
+                        bounds = bounds.union(rect);
+                        unlocked |= !object.locked;
                     }
+                }
+                if !selected.2.tab_controls.is_empty() {
+                    for rect in tabs.selected_labels {
+                        if rect.is_positive() {
+                            painter.rect_stroke(
+                                rect,
+                                CornerRadius::ZERO,
+                                Stroke::new(1.0, theme::TEXT),
+                                StrokeKind::Inside,
+                            );
+                        }
+                    }
+                }
+                for &index in &selected.0 {
+                    let Some(object) = geometry.objects.get(index) else {
+                        if let Some(field) = new
+                            .fields
+                            .get(index - geometry.objects.len())
+                            .filter(|_| aggregate_selection)
+                        {
+                            let rect = object_rect(origin, &geom_rect(field.frame()));
+                            if rect.is_finite() {
+                                bounds = bounds.union(rect);
+                                unlocked = true;
+                            }
+                        }
+                        continue;
+                    };
+                    let Some(frame) = selection_frame(object) else {
+                        continue;
+                    };
+                    let rect = object_rect(origin, &frame);
+                    if !rect.is_finite() {
+                        continue;
+                    }
+                    draw_selection_outline(&painter, rect, object.locked);
+                    if aggregate_selection {
+                        // Inactive children have outlines but do not extend
+                        // the handles around the objects on screen.
+                        if visible(object.key) {
+                            bounds = bounds.union(rect);
+                            unlocked |= !object.locked;
+                        }
+                    } else if !object.locked {
+                        draw_selection_handles(&painter, rect);
+                    }
+                }
+                if unlocked && bounds.is_finite() {
+                    draw_selection_handles(&painter, bounds);
                 }
             }
             if let Some((object, frame)) = selected
                 .single()
+                .filter(|_| selected.2.tab_controls.is_empty())
                 .and_then(|index| geometry.objects.get(index))
-                .and_then(|object| Some((object, shown(object)?)))
+                .and_then(|object| Some((object, selection_frame(object)?)))
             {
                 let rect = object_rect(origin, &frame);
-                draw_selection(&painter, rect);
+                draw_selection_outline(&painter, rect, object.locked);
+                if !object.locked && rect.is_finite() {
+                    draw_selection_handles(&painter, rect);
+                }
                 // A movable object's handles resize it.
-                if selection_tool && object.movable && object.key != 0 && rect.is_finite() {
+                if selection_tool
+                    && visible(object.key)
+                    && object.movable
+                    && object.key != 0
+                    && rect.is_finite()
+                {
                     for (name, position, edges) in handles(rect) {
                         let handle = ui.interact(
                             Rect::from_center_size(position, vec2(9.0, 9.0)),
@@ -1772,7 +2439,6 @@ fn draw(
                                 *drag = Some(Drag {
                                     key: object.key,
                                     edges,
-                                    resize: true,
                                     from,
                                     start: frame,
                                 });
@@ -1803,7 +2469,7 @@ fn draw(
             frame.hold(ui);
         });
     scroll_state.finish(frame, &output);
-    dropped
+    (dropped, clicked_blank)
 }
 
 /// A frame in layout points as `om_layout` holds one.
@@ -1817,6 +2483,100 @@ fn layout_rect(frame: GeomRect) -> om_layout::Rect {
     }
 }
 
+fn geom_rect(frame: om_layout::Rect) -> GeomRect {
+    GeomRect {
+        top: frame.top,
+        left: frame.left,
+        bottom: frame.bottom,
+        right: frame.right,
+    }
+}
+
+fn shown_frame(
+    object: &ObjectGeom,
+    moved: &MovedObjects,
+    deleted: &DeletedObjects,
+) -> Option<GeomRect> {
+    if object.key == 0 {
+        return Some(object.rect);
+    }
+    (!deleted.keys.contains(&object.key)).then(|| {
+        moved
+            .frames
+            .get(&object.key)
+            .copied()
+            .unwrap_or(object.rect)
+    })
+}
+
+/// The same stored objects and field drafts that the canvas lets a user
+/// select individually, in the frames currently shown.
+fn selectable_frames<'a>(
+    geometry: &'a LayoutGeometry,
+    fields: &'a [NewField],
+    shown: impl Fn(&ObjectGeom) -> Option<GeomRect> + 'a,
+) -> impl Iterator<Item = (usize, Rect)> + 'a {
+    let drawn = |frame| object_rect(Pos2::ZERO, &frame);
+    geometry
+        .objects
+        .iter()
+        .enumerate()
+        .filter_map(move |(index, object)| Some((index, drawn(shown(object)?))))
+        .chain(fields.iter().enumerate().map(move |(index, field)| {
+            (
+                geometry.objects.len() + index,
+                drawn(geom_rect(field.frame())),
+            )
+        }))
+        .filter(|(_, frame)| frame.is_finite())
+}
+
+fn marquee_frames<'a>(
+    geometry: &'a LayoutGeometry,
+    fields: &[NewField],
+    present: impl Fn(&ObjectGeom) -> Option<GeomRect>,
+    visible: impl Fn(u64) -> bool,
+) -> Vec<MarqueeFrame<'a>> {
+    geometry
+        .objects
+        .iter()
+        .enumerate()
+        .filter_map(|(index, object)| {
+            Some(MarqueeFrame {
+                index,
+                object: Some(object),
+                rect: present(object)?,
+                visible: visible(object.key),
+            })
+        })
+        .chain(
+            fields
+                .iter()
+                .enumerate()
+                .map(|(index, field)| MarqueeFrame {
+                    index: geometry.objects.len() + index,
+                    object: None,
+                    rect: geom_rect(field.frame()),
+                    visible: true,
+                }),
+        )
+        .filter_map(|mut entry| {
+            let shown = object_rect(Pos2::ZERO, &entry.rect);
+            entry.rect = geometry_frame(shown);
+            shown.is_finite().then_some(entry)
+        })
+        .collect()
+}
+
+fn geometry_frame(rect: Rect) -> GeomRect {
+    GeomRect {
+        left: f64::from(rect.left()),
+        top: f64::from(rect.top()),
+        right: f64::from(rect.right()),
+        bottom: f64::from(rect.bottom()),
+    }
+}
+
 fn begin_selection_drag(
     selected: &Selection,
     geometry: &LayoutGeometry,
@@ -1825,31 +2585,29 @@ fn begin_selection_drag(
     deleted: &DeletedObjects,
     from: Pos2,
 ) -> Option<SelectionDrag> {
+    let frames = movable_frames(selected, geometry, fields, moved, deleted)?;
+    Some(SelectionDrag { from, frames })
+}
+
+fn movable_frames(
+    selected: &Selection,
+    geometry: &LayoutGeometry,
+    fields: &[NewField],
+    moved: &MovedObjects,
+    deleted: &DeletedObjects,
+) -> Option<Vec<(usize, GeomRect)>> {
     let frames = selected
         .0
         .iter()
         .map(|index| {
             let frame = if let Some(object) = geometry.objects.get(*index) {
-                if !object.movable
-                    || object.key == 0
-                    || geometry.revision.is_none()
-                    || deleted.keys.contains(&object.key)
-                {
+                if !object.movable || object.key == 0 || geometry.revision.is_none() {
                     return None;
                 }
-                moved
-                    .frames
-                    .get(&object.key)
-                    .copied()
-                    .unwrap_or(object.rect)
+                shown_frame(object, moved, deleted)?
             } else {
                 let field = fields.get(index.checked_sub(geometry.objects.len())?)?;
-                GeomRect {
-                    left: field.left,
-                    top: field.top,
-                    right: field.left + field.width,
-                    bottom: field.top + field.height,
-                }
+                geom_rect(field.frame())
             };
             [frame.left, frame.top, frame.right, frame.bottom]
                 .iter()
@@ -1857,44 +2615,50 @@ fn begin_selection_drag(
                 .then_some((*index, frame))
         })
         .collect::<Option<Vec<_>>>()?;
-    (!frames.is_empty()).then_some(SelectionDrag { from, frames })
+    (!frames.is_empty()).then_some(frames)
 }
 
-fn move_selection(
+fn drag_selection(
     active: &SelectionDrag,
     pointer: Pos2,
     geometry: &LayoutGeometry,
     fields: &mut [NewField],
     moved: &mut MovedObjects,
 ) {
-    let min_left = active
-        .frames
-        .iter()
-        .map(|(_, f)| f.left.round())
-        .fold(f64::INFINITY, f64::min);
-    let min_top = active
-        .frames
-        .iter()
-        .map(|(_, f)| f.top.round())
-        .fold(f64::INFINITY, f64::min);
-    let dx = f64::from(pointer.x - active.from.x).round().max(-min_left);
-    let dy = f64::from(pointer.y - active.from.y).round().max(-min_top);
-    for (index, start) in &active.frames {
-        // Stored frames can start at fractional points; the object index
-        // requires whole-point origins. Keep each member's size while
-        // snapping origins, including at a clamped top/left boundary.
-        let left = (start.left + dx).round().max(0.0);
-        let top = (start.top + dy).round().max(0.0);
-        let frame = GeomRect {
-            left,
-            right: left + start.width(),
-            top,
-            bottom: top + start.height(),
-        };
-        if let Some(object) = geometry.objects.get(*index) {
-            if moved.frames.is_empty() {
-                moved.revision = geometry.revision;
-            }
+    let delta = pointer - active.from;
+    let requested = layout_move::Delta {
+        dx: f64::from(delta.x),
+        dy: f64::from(delta.y),
+    };
+    if let Ok(plan) = layout_move::plan(active.frames.iter().map(|(_, frame)| *frame), requested) {
+        stage_selection_frames(
+            active
+                .frames
+                .iter()
+                .map(|(index, _)| *index)
+                .zip(plan.frames),
+            geometry,
+            fields,
+            moved,
+        );
+    }
+}
+
+fn stage_selection_frames(
+    frames: impl Iterator<Item = (usize, GeomRect)>,
+    geometry: &LayoutGeometry,
+    fields: &mut [NewField],
+    moved: &mut MovedObjects,
+) {
+    // If the first member goes back to its stored frame but another moves,
+    // the batch stays on the original revision of the pending frames.
+    let revision = if moved.frames.is_empty() {
+        geometry.revision
+    } else {
+        moved.revision
+    };
+    for (index, frame) in frames {
+        if let Some(object) = geometry.objects.get(index) {
             if frame == object.rect {
                 moved.frames.remove(&object.key);
             } else {
@@ -1908,31 +2672,19 @@ fn move_selection(
             field.top = frame.top;
         }
     }
-    if moved.frames.is_empty() {
-        moved.revision = None;
-    }
+    moved.revision = if moved.frames.is_empty() {
+        None
+    } else {
+        revision
+    };
 }
 
-/// The frame a drag gives its object after the pointer moved by `delta`
-/// layout points: moved, its top and left at whole points (the object index
-/// holds whole points) and its size kept, or with the handle's edges moved,
-/// a moved top or left at a whole point, at least one point wide and high
-/// where it can be (a line keeps its empty side).
+/// Resize the handle's edges with a moved top or left at a whole point and
+/// at least one point of width and height (a line keeps its empty side).
 fn dragged(drag: Drag, delta: egui::Vec2) -> GeomRect {
     let (dx, dy) = (f64::from(delta.x).round(), f64::from(delta.y).round());
     let start = drag.start;
     let (width, height) = (start.width(), start.height());
-    if !drag.resize {
-        // Not past the layout's top or left.
-        let left = (start.left + dx).round().max(0.0);
-        let top = (start.top + dy).round().max(0.0);
-        return GeomRect {
-            top,
-            left,
-            bottom: top + height,
-            right: left + width,
-        };
-    }
     let mut frame = start;
     let wide = width > 0.0;
     let high = height > 0.0;
@@ -1982,6 +2734,14 @@ fn handles(rect: Rect) -> [(&'static str, Pos2, Edges); 8] {
         ),
         ("left", rect.left_center(), e(true, false, false, false)),
     ]
+}
+
+/// The layout's body part, where Save Layout places new objects.
+fn body_of(geometry: &LayoutGeometry) -> Option<&PartGeom> {
+    geometry
+        .parts
+        .iter()
+        .find(|p| p.identity.is_some_and(|i| i.part_type == 4))
 }
 
 fn finite_extent(value: f64) -> f32 {
@@ -2148,10 +2908,14 @@ fn retype(
     painter.rect_filled(rect, CornerRadius::ZERO, theme::CURRENT_ROW);
     draw_dashed(painter, rect);
     // At the caption's inset, so the words stay where they were drawn.
+    let id = ui.scope_id().with(("retype", editing.key));
+    if editing.focus {
+        egui::TextEdit::store_state(ui.ctx(), id, egui::text_edit::TextEditState::default());
+    }
     let edit = ui.put(
         rect.shrink2(vec2(5.0, 1.0)),
         egui::TextEdit::singleline(&mut editing.text)
-            .id(ui.scope_id().with(("retype", editing.key)))
+            .id(id)
             .frame(egui::Frame::NONE)
             .char_limit(om_data::layout_placement::MAX_TEXT_CHARS)
             .font(theme::small()),
@@ -2196,20 +2960,24 @@ fn draw_new_text(
     origin: Pos2,
     text: &mut NewText,
     editable: bool,
-) {
+) -> Option<egui::Id> {
     let rect = Rect::from_min_size(
         origin + vec2(text.left as f32, text.top as f32),
         vec2(text.width as f32, text.height as f32),
     );
     if !rect.is_finite() || !rect.is_positive() {
-        return;
+        return None;
     }
     painter.rect_filled(rect, CornerRadius::ZERO, theme::CURRENT_ROW);
     draw_dashed(painter, rect);
+    let id = ui.scope_id().with("new_text");
+    if text.focus {
+        egui::TextEdit::store_state(ui.ctx(), id, egui::text_edit::TextEditState::default());
+    }
     let edit = ui.put(
         rect.shrink2(vec2(3.0, 1.0)),
         egui::TextEdit::singleline(&mut text.text)
-            .id(ui.scope_id().with("new_text"))
+            .id(id)
             .frame(egui::Frame::NONE)
             .interactive(editable)
             .char_limit(om_data::layout_placement::MAX_LABEL_CHARS)
@@ -2220,6 +2988,7 @@ fn draw_new_text(
     if std::mem::take(&mut text.focus) && editable {
         edit.request_focus();
     }
+    Some(edit.id)
 }
 
 /// The new button: a rounded frame with its label, dashed as the new
@@ -2348,6 +3117,51 @@ fn draw_new_portal(
     setup && response.double_clicked()
 }
 
+/// A new web viewer: its frame, dashed, with its web address once Web
+/// Viewer Setup has set one. A double click opens Web Viewer Setup again.
+fn draw_new_web_viewer(
+    ui: &Ui,
+    painter: &egui::Painter,
+    origin: Pos2,
+    viewer: &NewWebViewer,
+    setup: bool,
+) -> bool {
+    let rect = Rect::from_min_size(
+        origin + vec2(viewer.left as f32, viewer.top as f32),
+        vec2(viewer.width as f32, viewer.height as f32),
+    );
+    if !rect.is_finite() || !rect.is_positive() {
+        return false;
+    }
+    painter.rect_filled(rect, CornerRadius::ZERO, theme::CURRENT_ROW);
+    draw_dashed(painter, rect);
+    let address = viewer.setup.as_ref().map(|choice| choice.address.as_str());
+    painter
+        .with_clip_rect(rect.shrink(2.0).intersect(ui.clip_rect()))
+        .text(
+            rect.left_top() + vec2(5.0, 4.0),
+            Align2::LEFT_TOP,
+            address.unwrap_or("Web Viewer"),
+            theme::small(),
+            theme::SELECTED,
+        );
+    let label = match address {
+        Some(address) => format!("New web viewer {address}"),
+        None => "New web viewer".to_owned(),
+    };
+    let response = ui.interact(
+        rect,
+        ui.scope_id().with("new_web_viewer"),
+        if setup {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, setup, &label));
+    setup && response.double_clicked()
+}
+
 fn object_rect(origin: Pos2, rect: &GeomRect) -> Rect {
     Rect::from_two_pos(
         origin + vec2(rect.left as f32, rect.top as f32),
@@ -2367,18 +3181,24 @@ fn hit_rect(rect: Rect) -> Rect {
 /// not at all once deleted).
 fn hit_test(
     geometry: &LayoutGeometry,
+    stack: Option<&[usize]>,
     shown: impl Fn(&ObjectGeom) -> Option<GeomRect>,
     position: Pos2,
 ) -> Option<usize> {
-    geometry
-        .objects
-        .iter()
-        .enumerate()
+    stacking_order(geometry.objects.len(), stack)
         .rev()
-        .find_map(|(index, object)| {
-            let rect = object_rect(Pos2::ZERO, &shown(object)?);
+        .find_map(|index| {
+            let rect = object_rect(Pos2::ZERO, &shown(&geometry.objects[index])?);
             (rect.is_finite() && hit_rect(rect).contains(position)).then_some(index)
         })
+}
+
+/// Keep geometry indices stable when a popover is painted above the layout.
+fn stacking_order(
+    len: usize,
+    raised: Option<&[usize]>,
+) -> impl DoubleEndedIterator<Item = usize> + '_ {
+    (0..len).map(move |index| raised.map_or(index, |stack| stack[index]))
 }
 
 fn object_label(index: usize, object: &ObjectGeom) -> String {
@@ -2388,16 +3208,26 @@ fn object_label(index: usize, object: &ObjectGeom) -> String {
     }
 }
 
-fn draw_selection(painter: &egui::Painter, rect: Rect) {
+fn draw_selection_outline(painter: &egui::Painter, rect: Rect, locked: bool) {
     if !rect.is_finite() {
         return;
     }
     painter.rect_stroke(
         rect,
         CornerRadius::ZERO,
-        Stroke::new(1.0, theme::SELECTED),
+        Stroke::new(
+            1.0,
+            if locked {
+                theme::SELECTED.gamma_multiply(0.5)
+            } else {
+                theme::SELECTED
+            },
+        ),
         StrokeKind::Middle,
     );
+}
+
+fn draw_selection_handles(painter: &egui::Painter, rect: Rect) {
     for position in [
         rect.left_top(),
         rect.center_top(),
@@ -2445,6 +3275,7 @@ fn fallback_geometry(session: &Session) -> LayoutGeometry {
         width: 560.0,
         height,
         parts: vec![PartGeom {
+            identity: None,
             kind_name: "Body".into(),
             top: 0.0,
             height,
@@ -2459,10 +3290,9 @@ mod tests {
 
     #[test]
     fn drags_snap_origins_and_never_invert_a_frame() {
-        let drag = |start: GeomRect, resize: bool, edges: Edges| Drag {
+        let drag = |start: GeomRect, edges: Edges| Drag {
             key: 1,
             edges,
-            resize,
             from: Pos2::ZERO,
             start,
         };
@@ -2480,17 +3310,9 @@ mod tests {
             bottom: false,
         };
         for dx in [-5.0, 5.0] {
-            let f = dragged(drag(r(0.0, 0.0, 0.5, 10.0), true, left), vec2(dx, 0.0));
+            let f = dragged(drag(r(0.0, 0.0, 0.5, 10.0), left), vec2(dx, 0.0));
             assert!(f.left >= 0.0 && f.left <= f.right, "{f:?}");
         }
-        // A text at half points moves to whole points, keeping its size.
-        assert_eq!(
-            dragged(
-                drag(r(10.5, 20.5, 60.5, 40.5), false, MOVE),
-                vec2(10.0, 10.0)
-            ),
-            r(21.0, 31.0, 71.0, 51.0)
-        );
         let mut geometry = LayoutGeometry::default();
         let mut stored = object([0.5, 10.5, 50.5, 30.5]);
         stored.key = 7;
@@ -2514,12 +3336,13 @@ mod tests {
             ],
         };
         let mut moved = MovedObjects::default();
-        for pointer in [pos2(10.0, 10.0), pos2(-20.0, -40.0)] {
-            move_selection(&active, pointer, &geometry, &mut fields, &mut moved);
-            let frame = moved.frames[&7];
-            assert_eq!((frame.left.fract(), frame.top.fract()), (0.0, 0.0));
-            assert_eq!((fields[0].left.fract(), fields[0].top.fract()), (0.0, 0.0));
-            assert_eq!((frame.width(), frame.height()), (50.0, 20.0));
+        for (pointer, expected, draft_origin) in [
+            (pos2(10.0, 10.0), r(11.0, 21.0, 61.0, 41.0), (20.0, 50.0)),
+            (pos2(-20.0, -40.0), r(0.0, 0.0, 50.0, 20.0), (9.0, 29.0)),
+        ] {
+            drag_selection(&active, pointer, &geometry, &mut fields, &mut moved);
+            assert_eq!(moved.frames[&7], expected);
+            assert_eq!((fields[0].left, fields[0].top), draft_origin);
         }
     }
     use crate::session::Target;
@@ -2620,6 +3443,73 @@ mod tests {
         assert_eq!(state.new_field().unwrap().revision, Some(saved));
     }
 
+    /// Unsaved text and control changes to an object another client
+    /// deleted are kept when the layout is read again without it, so
+    /// closing waits for Save or Revert Layout, and the window is told; an
+    /// editor opened on such an object and left unchanged is no change
+    /// (#1048's re-checks).
+    #[test]
+    fn changes_to_objects_deleted_elsewhere_are_kept_and_reported() {
+        let mut session = Session::new(
+            Target {
+                host: "test".into(),
+                file: "test.fmp12".into(),
+                local: None,
+            },
+            25,
+        );
+        session.layout = Some(1);
+        let with = |keys: &[u64]| {
+            Geometry::Loaded(LayoutGeometry {
+                objects: keys
+                    .iter()
+                    .map(|&key| ObjectGeom {
+                        key,
+                        ..object([0.0, 0.0, 10.0, 10.0])
+                    })
+                    .collect(),
+                ..LayoutGeometry::default()
+            })
+        };
+        session.geometry = with(&[7, 8, 9]);
+        let mut state = CanvasState::default();
+        state.synchronize(&session);
+        state.words.objects.insert(7, "Retyped".into());
+        state.controls.objects.insert(8, (2, None));
+        // An editor open on object 9 with its words untouched.
+        state.retyping = Some(Retyping {
+            key: 9,
+            text: "Name".into(),
+            stored: "Name".into(),
+            revision: None,
+            focus: false,
+        });
+        session.geometry = with(&[9]);
+        state.synchronize(&session);
+        assert_eq!(
+            state.words().objects.get(&7).map(String::as_str),
+            Some("Retyped")
+        );
+        assert!(state.controls().objects.contains_key(&8));
+        assert!(state.take_orphaned_drafts());
+        assert!(!state.take_orphaned_drafts());
+        // The untouched editor's object goes: no change, nothing reported.
+        let mut untouched = CanvasState::default();
+        session.geometry = with(&[9]);
+        untouched.synchronize(&session);
+        untouched.retyping = Some(Retyping {
+            key: 9,
+            text: "Name".into(),
+            stored: "Name".into(),
+            revision: None,
+            focus: false,
+        });
+        session.geometry = with(&[]);
+        untouched.synchronize(&session);
+        assert!(untouched.retyping.is_none() && untouched.words().objects.is_empty());
+        assert!(!untouched.take_orphaned_drafts());
+    }
+
     #[test]
     fn overlapping_objects_select_the_topmost_and_lines_have_a_hit_target() {
         let geometry = LayoutGeometry {
@@ -2631,15 +3521,558 @@ mod tests {
             ..LayoutGeometry::default()
         };
         let stored = |o: &ObjectGeom| Some(o.rect);
-        assert_eq!(hit_test(&geometry, stored, pos2(20.0, 20.0)), Some(1));
-        assert_eq!(hit_test(&geometry, stored, pos2(52.0, 10.0)), Some(2));
-        assert_eq!(hit_test(&geometry, stored, pos2(200.0, 200.0)), None);
+        assert_eq!(hit_test(&geometry, None, stored, pos2(20.0, 20.0)), Some(1));
+        assert_eq!(hit_test(&geometry, None, stored, pos2(52.0, 10.0)), Some(2));
+        assert_eq!(hit_test(&geometry, None, stored, pos2(200.0, 200.0)), None);
+        // A raised surface wins over a layout object stored after it.
+        assert_eq!(
+            hit_test(&geometry, Some(&[1, 2, 0]), stored, pos2(20.0, 20.0)),
+            Some(0)
+        );
         // A deleted object is not hit: the one under it is.
         let without_second = |o: &ObjectGeom| (o.rect.left != 10.0).then_some(o.rect);
         assert_eq!(
-            hit_test(&geometry, without_second, pos2(20.0, 20.0)),
+            hit_test(&geometry, None, without_second, pos2(20.0, 20.0)),
             Some(0)
         );
+    }
+
+    #[test]
+    fn a_raised_popover_blocks_drags_and_stays_open_on_blank_click() {
+        use egui_kittest::kittest::Queryable;
+        use om_layout::{Layout, LayoutObject, ObjectStore};
+
+        let mut session = Session::new(
+            Target {
+                host: "test".into(),
+                file: "test.fmp12".into(),
+                local: None,
+            },
+            25,
+        );
+        session.layout = Some(1);
+        session.geometry = Geometry::Loaded(LayoutGeometry {
+            width: 250.0,
+            height: 140.0,
+            revision: Some([1; 32]),
+            objects: vec![
+                ObjectGeom {
+                    key: 1,
+                    kind_name: "Popover".into(),
+                    ..object([20.0, 20.0, 130.0, 80.0])
+                },
+                ObjectGeom {
+                    key: 2,
+                    kind_name: "Rectangle".into(),
+                    movable: true,
+                    ..object([20.0, 20.0, 205.0, 80.0])
+                },
+            ],
+            ..Default::default()
+        });
+        session
+            .accept_render_layout(
+                1,
+                Ok(Some(om_data::RenderLayout {
+                    layout: Layout {
+                        id: 1,
+                        objects: ObjectStore {
+                            objects: vec![LayoutObject {
+                                id: 1,
+                                object_type: 15,
+                                ..Default::default()
+                            }],
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                })),
+            )
+            .unwrap();
+        let mut canvas = CanvasState::default();
+        canvas.select_object(&session, 0, false);
+        let mut app = egui_kittest::Harness::builder()
+            .with_size(vec2(350.0, 200.0))
+            .with_context_setup(crate::theme::install)
+            .build_ui_state(
+                |ui, (state, document)| {
+                    show(
+                        ui,
+                        &session,
+                        LayoutTool::Selection,
+                        (&[], None),
+                        state,
+                        false,
+                        document,
+                    );
+                },
+                (canvas, DocumentState::default()),
+            );
+        let start = app.get_by_label("Popover (object 1)").rect().center();
+        app.event(egui::Event::PointerMoved(start));
+        app.event(egui::Event::PointerButton {
+            pos: start,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        app.step();
+        app.event(egui::Event::PointerMoved(start + vec2(15.0, 0.0)));
+        app.step();
+        assert_eq!(app.state().0.selected_index(), Some(0));
+        assert!(app.state().0.selection_drag.is_none());
+
+        app.event(egui::Event::PointerButton {
+            pos: start + vec2(15.0, 0.0),
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        app.step();
+        let click = |app: &mut egui_kittest::Harness<'_, (CanvasState, DocumentState)>, pos| {
+            app.event(egui::Event::PointerMoved(pos));
+            for pressed in [true, false] {
+                app.event(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                });
+                app.step();
+            }
+            app.run_steps(2);
+        };
+        let blank = start + vec2(120.0, 50.0);
+        let popover = "Popover (object 1)";
+        for _ in 0..2 {
+            click(&mut app, blank);
+            assert!(app.state().0.selected.0.is_empty());
+            assert!(app.query_by_label(popover).is_some());
+        }
+        click(&mut app, start);
+        assert_eq!(app.state().0.selected_index(), Some(0));
+
+        click(&mut app, blank);
+        click(&mut app, start + vec2(90.0, 0.0));
+        assert_eq!(app.state().0.selected_index(), Some(1));
+        assert!(app.query_by_label(popover).is_none());
+    }
+
+    #[test]
+    fn a_nudge_blocked_at_the_layout_edge_keeps_fractional_frames() {
+        let mut session = Session::new(
+            Target {
+                host: "test".into(),
+                file: "test.fmp12".into(),
+                local: None,
+            },
+            25,
+        );
+        session.layout = Some(1);
+        session.geometry = Geometry::Loaded(LayoutGeometry {
+            revision: Some([1; 32]),
+            objects: vec![ObjectGeom {
+                key: 1,
+                movable: true,
+                ..object([0.0, 16.5, 0.0, 36.5])
+            }],
+            ..Default::default()
+        });
+        let mut state = CanvasState::default();
+        state.select_all(&session, SelectAll::Layout);
+        state.nudge_selection(&session, layout_move::Delta { dx: -1.0, dy: 0.0 });
+        assert!(state.moved().frames.is_empty());
+    }
+
+    #[test]
+    fn box_selection_uses_displayed_frames_and_does_not_move_objects() {
+        let mut session = Session::new(
+            Target {
+                host: "test".into(),
+                file: "test.fmp12".into(),
+                local: None,
+            },
+            25,
+        );
+        session.layout = Some(1);
+        session.geometry = Geometry::Loaded(LayoutGeometry {
+            width: 180.0,
+            height: 100.0,
+            revision: Some([1; 32]),
+            objects: vec![
+                ObjectGeom {
+                    key: 1,
+                    movable: true,
+                    ..object([110.0, 25.0, 140.0, 45.0])
+                },
+                ObjectGeom {
+                    key: 2,
+                    // Stored endpoints can be reversed. Marquee uses the
+                    // frame the canvas draws, including for containment.
+                    ..object([90.0, 25.0, 70.0, 45.0])
+                },
+                ObjectGeom {
+                    key: 3,
+                    ..object([30.0, 25.0, 40.0, 45.0])
+                },
+            ],
+            ..Default::default()
+        });
+        let mut state = CanvasState::default();
+        state.synchronize(&session);
+        state.set_frame(
+            1,
+            object([50.0, 25.0, 60.0, 45.0]).rect,
+            object([110.0, 25.0, 140.0, 45.0]).rect,
+            Some([1; 32]),
+        );
+        state.delete_object(3, Some([1; 32]));
+        let moves = state.moved().clone();
+        let capture = std::env::var_os("OM_LAYOUT_BOX_ARTIFACT_DIR").map(std::path::PathBuf::from);
+        let mut builder = egui_kittest::Harness::builder().with_size(vec2(300.0, 200.0));
+        if capture.is_some() {
+            builder = builder.renderer(crate::test_renderer::renderer());
+        }
+        let mut app = builder.build_ui_state(
+            |ui, (state, document)| {
+                show(
+                    ui,
+                    &session,
+                    LayoutTool::Selection,
+                    (&[], None),
+                    state,
+                    false,
+                    document,
+                )
+            },
+            (state, DocumentState::default()),
+        );
+        let capture_frame = |app: &mut egui_kittest::Harness<'_, _>, name| {
+            if let Some(dir) = &capture {
+                std::fs::create_dir_all(dir).unwrap();
+                app.set_render_cursor(false);
+                app.render().unwrap().save(dir.join(name)).unwrap();
+            }
+        };
+        capture_frame(&mut app, "before.png");
+        for (modifiers, expected) in [
+            (egui::Modifiers::NONE, vec![0, 1]),
+            (egui::Modifiers::COMMAND, vec![0]),
+        ] {
+            let start = pos2(PART_STRIP_WIDTH + 20.0, 15.0);
+            let end = pos2(PART_STRIP_WIDTH + 80.0, 55.0);
+            app.event(egui::Event::ModifiersChanged(modifiers));
+            app.event(egui::Event::PointerMoved(start));
+            app.step();
+            app.event(egui::Event::PointerButton {
+                pos: start,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers,
+            });
+            app.step();
+            app.event(egui::Event::PointerMoved(end));
+            app.step();
+            assert!(
+                app.state().0.box_from.is_some(),
+                "drag began on blank layout"
+            );
+            if modifiers.is_none() {
+                capture_frame(&mut app, "dragging.png");
+            }
+            app.input_mut().events.extend([
+                egui::Event::PointerButton {
+                    pos: end,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers,
+                },
+                egui::Event::ModifiersChanged(egui::Modifiers::NONE),
+            ]);
+            app.step();
+            assert_eq!(
+                app.state().0.selected.0.iter().copied().collect::<Vec<_>>(),
+                expected
+            );
+            assert_eq!(app.state().0.moved(), &moves);
+        }
+        capture_frame(&mut app, "selected.png");
+    }
+
+    #[test]
+    fn dragging_an_out_of_order_part_boundary_targets_the_drawn_part() {
+        use egui_kittest::kittest::Queryable;
+        use om_data::PartIdentity;
+
+        let mut session = Session::new(
+            Target {
+                host: "test".into(),
+                file: "test.fmp12".into(),
+                local: None,
+            },
+            25,
+        );
+        session.layout = Some(1);
+        let revision = [4; 32];
+        // Storage order is Body then Header. The Header ends at y=40.
+        let stored = [(3, 4, "Body", 40.0, 90.0), (9, 1, "Header", 0.0, 40.0)];
+        session.geometry = Geometry::Loaded(LayoutGeometry {
+            width: 250.0,
+            height: 130.0,
+            parts: stored
+                .iter()
+                .map(|&(key, part_type, name, top, height)| PartGeom {
+                    identity: Some(PartIdentity { key, part_type }),
+                    kind_name: name.into(),
+                    top,
+                    height,
+                })
+                .collect(),
+            revision: Some(revision),
+            ..Default::default()
+        });
+        session
+            .accept_render_layout(
+                1,
+                Ok(Some(om_data::RenderLayout {
+                    layout: om_layout::Layout {
+                        id: 1,
+                        parts: stored
+                            .iter()
+                            .map(|&(id, part_type, _, top, height)| om_layout::Part {
+                                id,
+                                part_type,
+                                top,
+                                height,
+                                ..Default::default()
+                            })
+                            .collect(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                })),
+            )
+            .unwrap();
+        let mut app = egui_kittest::Harness::builder()
+            .with_size(vec2(350.0, 200.0))
+            .with_context_setup(crate::theme::install)
+            .build_ui_state(
+                |ui, (state, document, session)| {
+                    state.synchronize(session);
+                    show(
+                        ui,
+                        session,
+                        LayoutTool::Selection,
+                        (&[], None),
+                        state,
+                        false,
+                        document,
+                    );
+                },
+                (CanvasState::default(), DocumentState::default(), session),
+            );
+        let start = app.get_by_label("Header boundary").rect().center();
+        let end = start + vec2(0.0, 15.0);
+        let body_start = app.get_by_label("Body boundary").rect().center();
+        let press = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        app.event(egui::Event::PointerMoved(start));
+        app.event(press(start, true));
+        app.step();
+        app.event(egui::Event::PointerMoved(end));
+        app.step();
+        // Release the Header and grab the Body in one input frame. The
+        // Body draws first and must not replace the completed Header drag.
+        app.event(press(end, false));
+        app.event(egui::Event::PointerMoved(body_start));
+        app.event(press(body_start, true));
+        app.step();
+        assert_eq!(
+            app.state_mut().0.take_part_resize(),
+            Some(PartResize {
+                part: 9,
+                part_type: 1,
+                size: 55.0,
+                revision: Some(revision),
+            }),
+        );
+
+        let body_end = body_start + vec2(0.0, 10.0);
+        app.event(egui::Event::PointerMoved(body_end));
+        app.step();
+        app.event(press(body_end, false));
+        app.step();
+        assert_eq!(
+            app.state_mut().0.take_part_resize(),
+            Some(PartResize {
+                part: 3,
+                part_type: 4,
+                size: 100.0,
+                revision: Some(revision),
+            }),
+        );
+
+        // If the host refreshes geometry while the pointer is held, egui
+        // keeps its grab but releasing it must not submit a new resize.
+        app.event(egui::Event::PointerMoved(start));
+        app.event(press(start, true));
+        app.step();
+        app.event(egui::Event::PointerMoved(end));
+        app.step();
+        assert!(app.state().0.part_drag.is_some());
+        let Geometry::Loaded(geometry) = &mut app.state_mut().2.geometry else {
+            unreachable!();
+        };
+        geometry.parts.reverse();
+        geometry.revision = Some([5; 32]);
+        app.step();
+        let after_refresh = end + vec2(0.0, 10.0);
+        app.event(egui::Event::PointerMoved(after_refresh));
+        app.step();
+        app.event(press(after_refresh, false));
+        app.step();
+        assert_eq!(app.state_mut().0.take_part_resize(), None);
+    }
+
+    #[test]
+    fn only_the_front_panel_takes_canvas_input_until_objects_reveals_another() {
+        use egui_kittest::kittest::Queryable;
+        use om_layout::{Layout, LayoutObject, ObjectStore, TabObject};
+
+        let node = |id, object_type, parent, children| LayoutObject {
+            id,
+            object_type,
+            parent,
+            children,
+            ..Default::default()
+        };
+        let store = ObjectStore {
+            root: vec![1],
+            objects: vec![
+                LayoutObject {
+                    tab: Some(TabObject {
+                        default_panel_key: 4,
+                        current_panel_key: 2,
+                        ..Default::default()
+                    }),
+                    ..node(1, 11, None, vec![2, 4])
+                },
+                node(2, 12, Some(1), vec![3]),
+                node(3, 1, Some(2), vec![]),
+                // Notes contains a two-panel slide control. Its second
+                // slide holds the other field at the very same canvas point.
+                node(4, 12, Some(1), vec![6]),
+                node(6, 16, Some(4), vec![7, 8]),
+                node(7, 17, Some(6), vec![]),
+                node(8, 17, Some(6), vec![5]),
+                node(5, 1, Some(8), vec![]),
+            ],
+            ..Default::default()
+        };
+        let mut session = Session::new(
+            Target {
+                host: "test".into(),
+                file: "test.fmp12".into(),
+                local: None,
+            },
+            25,
+        );
+        session.layout = Some(1);
+        session.geometry = Geometry::Loaded(LayoutGeometry {
+            width: 250.0,
+            height: 140.0,
+            objects: [(3, "Summary field"), (5, "Notes field")]
+                .into_iter()
+                .map(|(key, caption)| ObjectGeom {
+                    key,
+                    field_name: Some(caption.into()),
+                    ..object([25.0, 40.0, 145.0, 68.0])
+                })
+                .collect(),
+            ..Default::default()
+        });
+        session
+            .accept_render_layout(
+                1,
+                Ok(Some(om_data::RenderLayout {
+                    layout: Layout {
+                        id: 1,
+                        objects: store,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                })),
+            )
+            .unwrap();
+
+        let mut app = egui_kittest::Harness::builder()
+            .with_size(vec2(350.0, 200.0))
+            .with_context_setup(crate::theme::install)
+            .build_ui_state(
+                |ui, (state, document)| {
+                    show(
+                        ui,
+                        &session,
+                        LayoutTool::Selection,
+                        (&[], None),
+                        state,
+                        false,
+                        document,
+                    );
+                },
+                (CanvasState::default(), DocumentState::default()),
+            );
+        let label = |index, field: &str| {
+            object_label(
+                index,
+                &ObjectGeom {
+                    field_name: Some(field.into()),
+                    ..object([0.0; 4])
+                },
+            )
+        };
+        let first = label(0, "Summary field");
+        let second = label(1, "Notes field");
+        app.get_by_label(&first).click();
+        app.run_steps(2);
+        assert_eq!(app.state().0.selected_index(), Some(0));
+        assert!(app.query_by_label(&second).is_none());
+
+        app.state_mut().0.select_object(&session, 1, false);
+        app.run_steps(2);
+        assert!(app.query_by_label(&first).is_none());
+        assert!(app.query_by_label(&second).is_some());
+        app.state_mut().0.select_all(&session, SelectAll::Layout);
+        assert_eq!(app.state().0.selected.0, BTreeSet::from([0, 1]));
+        assert_eq!(app.state().0.front_panels.get(&1), Some(&4));
+        assert!(!app.state().0.unsaved());
+
+        // Changing layouts in Browse does not run the Layout canvas between
+        // the two selections. The old panel still must not follow us back.
+        let mut state = std::mem::take(&mut app.state_mut().0);
+        drop(app);
+        let Geometry::Loaded(geometry) = &session.geometry else {
+            unreachable!()
+        };
+        let crate::session::RenderState::Loaded(render) = &session.render else {
+            unreachable!()
+        };
+        let (geometry, render) = (geometry.clone(), (**render).clone());
+        session.select_layout(2);
+        session.select_layout(1);
+        session.accept_geometry(1, Ok(Some(geometry))).unwrap();
+        session.accept_render_layout(1, Ok(Some(render))).unwrap();
+        assert!(state.selected_object(&session).is_none());
+        state.synchronize(&session);
+        assert!(state.selected_index().is_none());
+        state.select_all(&session, SelectAll::Layout);
+        assert_eq!(state.selected.0, BTreeSet::from([0, 1]));
+        assert!(state.front_panels.is_empty());
     }
 
     #[test]
@@ -2696,6 +4129,10 @@ mod tests {
             Pos2::ZERO
         )
         .is_none());
+        state.nudge_selection(&session, layout_move::Delta { dx: 1.0, dy: 0.0 });
+        assert_eq!(state.selection_notice(), Some(CANNOT_MOVE_SELECTION));
+        assert!(state.moved().frames.is_empty());
+        assert_eq!(state.fields()[0].left, 20.0);
         state.select_object(&session, 0, false);
         if let Geometry::Loaded(geometry) = &mut session.geometry {
             geometry.objects[0].rect.left = 1.0;

@@ -27,6 +27,7 @@ pub mod layout;
 pub mod library;
 pub mod object;
 pub mod pagination;
+pub mod panels;
 pub mod paper;
 pub mod rich_text;
 pub mod style;
@@ -37,7 +38,7 @@ pub use calcs::{CfCondition, ConditionalFormat, ObjectCalcs};
 pub use data_format::{
     DataFormat, DateFormat, GraphicAlign, GraphicFormat, NumberFormat, TimeFormat,
 };
-pub use layout::{occurrence_id, BreakField, LayoutDef, Part, PartKind};
+pub use layout::{occurrence_id, stored_layout_word, BreakField, LayoutDef, Part, PartKind};
 pub use library::{LibraryImage, LibraryImageFormat};
 pub use object::{
     sliding, ButtonObject, ExternalObject, FieldEntry, FieldObject, FieldSpec, GraphicObject,
@@ -161,13 +162,15 @@ impl Layout {
         // Modern files keep the effective view flags in the layout's catalog
         // member key 0xf1, not in `LayoutDef.flags` (layout-model.md 4.1,
         // 4.2); the protobuf's usual zero would lose the default and allowed
-        // views.
-        if let Some(flags) = node
-            .get(0xf1)
-            .and_then(|n| n.assembled())
-            .filter(|bytes| bytes.len() == 8)
-            .and_then(|bytes| om_hbam::slot::be_uint(&bytes))
-        {
+        // views. FileMaker keeps a copy in the catalog index's entry
+        // `[4, 1, 7, L]`, read when the member has none, by the same rule as
+        // the host's Layout Setup (`stored_layout_word`): a dialog started
+        // from 0 would drop what only the entry holds (#977).
+        // Each copy's own slot value, as the host's planner reads it: a split
+        // value is not a word either reads.
+        let member = node.get(0xf1).and_then(|n| n.value);
+        let entry = tree.at(&[4, 1, 7, id, 0xf1]).and_then(|n| n.value);
+        if let Some(flags) = stored_layout_word(member, entry) {
             if let Some(def) = &mut layout.def {
                 def.flags = flags;
             }
@@ -607,28 +610,30 @@ fn literal_text(bytes: &[u8]) -> Option<String> {
 
 fn split_merge_text(text: &str, fields: &[String]) -> Vec<TextRun> {
     let mut out = Vec::new();
-    let mut at = 0;
     let mut literal = 0;
-    let mut field = fields.iter();
-    while let Some(start) = text[at..].find("<<").map(|i| i + at) {
-        let Some(end) = text[start + 2..].find(">>").map(|i| i + start + 2) else {
-            break;
-        };
-        at = end + 2;
-        if object::merge_field_spec(&text[start + 2..end]).is_none() {
-            continue;
-        }
-        let Some(name) = field.next() else { break };
-        if start > literal {
-            out.push(TextRun::Literal(text[literal..start].to_owned()))
+    for (range, name) in merge_field_ranges(text).zip(fields) {
+        if range.start > literal {
+            out.push(TextRun::Literal(text[literal..range.start].to_owned()));
         }
         out.push(TextRun::MergeField(name.clone()));
-        literal = end + 2;
+        literal = range.end;
     }
     if literal < text.len() {
-        out.push(TextRun::Literal(text[literal..].to_owned()))
+        out.push(TextRun::Literal(text[literal..].to_owned()));
     }
     out
+}
+
+fn merge_field_ranges(text: &str) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
+    let mut at = 0;
+    std::iter::from_fn(move || loop {
+        let start = text[at..].find("<<")? + at;
+        let end = text[start + 2..].find(">>")? + start + 2;
+        at = end + 2;
+        if object::merge_field_spec(&text[start + 2..end]).is_some() {
+            return Some(start..at);
+        }
+    })
 }
 
 #[cfg(test)]
@@ -716,6 +721,28 @@ mod tests {
             let layout = Layout::decode_from_tree(&tree, 2).unwrap().unwrap();
             assert_eq!(layout.def.unwrap().flags & 0x200, expected);
         }
+        // A member without flags takes its index entry's `[4, 1, 7, L, f1]`,
+        // as the host's Layout Setup reads them: a dialog started from the
+        // protobuf's 0 would clear "Use fixed page margins" (`0x40`) on a
+        // rename (#977).
+        let mut tree = KeyTree::default();
+        let definition = [0x10, 0x82, 0x81, 0x41];
+        let entry = 0x10f3_084d_u64.to_be_bytes();
+        // In key order, as the tree takes slots: the index before members.
+        for (path, value) in [
+            (vec![&[4u8][..], &[1], &[7], &[2], &[0xf1]], &entry[..]),
+            (vec![&[4], &[5], &[2], &[2]], &definition[..]),
+        ] {
+            let path: Vec<KeySegment<'_>> = path.into_iter().map(KeySegment).collect();
+            tree.insert(&path, om_hbam::slot::ChunkKind::Leaf, Some(value))
+                .unwrap();
+        }
+        let layout = Layout::decode_from_tree(&tree, 2).unwrap().unwrap();
+        assert_eq!(layout.def.unwrap().flags, 0x10f3_084d);
+        // A member's word of fewer than 8 bytes is its word, as the host
+        // reads it: the entry's does not show through it.
+        assert_eq!(stored_layout_word(Some(&[0]), Some(&entry)), Some(0));
+        assert_eq!(stored_layout_word(None, Some(&entry)), Some(0x10f3_084d));
     }
     #[test]
     fn standalone_protobuf_flags_remain_available_without_member_metadata() {

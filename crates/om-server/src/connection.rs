@@ -68,7 +68,7 @@ use crate::transfer::{
     page_limit, DownloadMemory, Owner, Refused, Transfers, Upload, MAX_PRE_LOGIN_UPLOAD, MAX_UPLOAD,
 };
 use crate::uploads::{self, Charge, UploadMemory};
-use crate::writes::{self, Mailboxes};
+use crate::writes::{self, Mailboxes, Taken};
 use om_data::host::security::{RecordAction, SetAccess};
 use om_query::Context as QueryContext;
 
@@ -95,16 +95,17 @@ pub(crate) const PROTOCOL_VERSION: u16 = 9;
 /// connection the odd ids, and FileMaker Server's first is 3 (spec 6.5).
 const FIRST_CALL_ID: u32 = 3;
 
-/// Open (op78) status for a file name the server does not host: FileMaker's
-/// `kFileNotFound`, which FileMaker Server 26.0.3 answered in a relay
-/// capture (network-protocol.md 5.5).
+/// Open (op78) status for a file name the server does not host, and for a
+/// hosted file that is closed: FileMaker's `kFileNotFound`, which FileMaker
+/// Server 26.0.3 answered for both in relay captures (network-protocol.md
+/// 5.5).
 const OPEN_FILE_MISSING: u16 = 0x4fb5;
 
-/// Open status for a hosted file that is closing, closed or opening: 4,
-/// OpenMaker's earlier choice for a file it does not serve, kept until
-/// FileMaker Server's answer is measured (spec 5.5;
-/// [#939](https://github.com/OpenMaker-Dev/openmaker/issues/939)). The
-/// capture that gave `0x4fb5` covers names that are not hosted only.
+/// Open status for a hosted file that is closing or opening: 4, OpenMaker's
+/// earlier choice for a file it does not serve, kept until FileMaker
+/// Server's answer for these two is measured (spec 5.5, which records only
+/// a name not hosted and a closed file;
+/// [#992](https://github.com/OpenMaker-Dev/openmaker/issues/992)).
 const OPEN_FILE_NOT_SERVED: u16 = 4;
 
 /// Open (op78) status under Block New Users: FileMaker's error 1638, "The
@@ -378,7 +379,8 @@ struct OpenFile {
     /// What the Open reply said: the file is hosted read-only.
     read_only: bool,
     /// FileMaker Pro's second Open gets the reply again (`open`): it said
-    /// read-only, and no Login has been accepted on the file since.
+    /// read-only, and neither an Open repeat nor a successful Login has
+    /// consumed this incarnation's repeat eligibility.
     repeatable: bool,
     /// The file's account this session logged in as, as it was at the
     /// Login. FileMaker keeps a client's privileges until it opens the file
@@ -1130,7 +1132,7 @@ impl Connection {
     /// second panic aborts the server: so nothing here may panic, and
     /// every lock it takes is used even when poisoned.
     fn end_session(&mut self) {
-        if let Some(session) = self.session.take() {
+        if let Some(mut session) = self.session.take() {
             if let Some(client) = &session.access {
                 let events = &self.shared.events;
                 for file in session.open.values() {
@@ -1146,11 +1148,31 @@ impl Connection {
             }
             let connection = session.connection_id;
             self.shared.scripts.forget(connection);
-            for file in self.shared.hosting.files() {
+            // Only the files the session has open can hold its locks and
+            // registrations: it takes them through its open files alone
+            // (op60, the writes, op63), and a file it closes releases them
+            // first (`clear_file_session`); a server script locks under its
+            // own connection id. So the release visits those files, which
+            // the session holds already, and lets go of each once done:
+            // waiting on one file's lock table (a commit of another session
+            // holds it through its save) holds no file the session never
+            // opened, nor one it is done with (#1007). A file let go of is
+            // also taken out of what the administrator's list counts for
+            // this client, before its reference is dropped: it may finish
+            // closing while the session still waits in another, and must
+            // not be listed closed with this client in it. That takes the
+            // client registry's lock alone, no other being held then, and
+            // cannot panic (`Clients::closed`).
+            for file in std::mem::take(&mut session.open).into_values() {
                 let release = Operation::ReleaseSessionLocks(ReleaseSessionLocks { connection });
-                let outcome = self.shared.engine.submit(&file, release);
-                outcome.notices.deliver(&file, &self.shared.mailboxes);
-                file.registrations().retain(|r| r.connection != connection);
+                let outcome = self.shared.engine.submit(&file.hosted, release);
+                outcome
+                    .notices
+                    .deliver(&file.hosted, &self.shared.mailboxes);
+                file.hosted
+                    .registrations()
+                    .retain(|r| r.connection != connection);
+                self.shared.clients.closed(connection, file.hosted.id);
             }
             self.shared.mailboxes.close(connection);
             self.shared.clients.ended(connection);
@@ -1519,12 +1541,26 @@ impl Connection {
             code if code == Opcode::KillAllLocks as u8 => write::parse_kill_all_locks_request(txn)
                 .map(|request| {
                     if let Some(file) = session.open.get(&header.file_id) {
+                        let txn = (!request.all).then_some(request.txn);
                         let release = ReleaseLocks {
                             connection: session.connection_id,
                             request,
                         };
                         let operation = Operation::ReleaseLocks(release);
                         shared.engine.submit(&file.hosted, operation);
+                        // op65 gives the transaction up: FileMaker Pro
+                        // sends it when its user leaves the record and
+                        // starts the next change in a new transaction
+                        // (write-path.md 1.1, 4.4), so no commit of this
+                        // one is to come that its lost uploads were part
+                        // of; it says so whether or not the transaction
+                        // held a lock. An op62 speaks of one lock only and
+                        // forgets nothing: a client may commit a record it
+                        // never locked, and every mistake in forgetting
+                        // gives back the "done" a lost upload must not get.
+                        if let Some(temp) = session.temp.get_mut(&header.file_id) {
+                            temp.forget_lost_of(txn);
+                        }
                     }
                     write::echo_header(&header)
                 }),
@@ -1830,28 +1866,28 @@ fn open(
     };
     // The client is registered as having the file open under the file's
     // slot lock, so that a close finishing meanwhile cannot leave it a file
-    // no longer served. A file that is closing, closed or opening is
-    // refused as one the server does not host (OpenMaker's choice; what
-    // FileMaker Server answers is unmeasured).
+    // no longer served. A file that is closed is refused as one the server
+    // does not host, as FileMaker Server refuses it (spec 5.5); one that is
+    // closing or opening with 4 (OpenMaker's choice; what FileMaker Server
+    // answers is unmeasured).
     let admitted = slot.admit(|hosted| {
         // FileMaker Pro opens a file hosted read only a second time at
         // once, before its Login, with the first reply's session value as
         // its handle, and FileMaker Server answers it the first reply again,
         // the nonce the Login uses included (spec 5.6.4). So does this
-        // server, for that pair alone: the first reply said read-only, no
-        // Login has been accepted on the file since, the request carries
-        // that reply's session value, and it is the same hosting of the
-        // file. The repeat is the first reply as it was, and the file stays
-        // open as it is. Any other Open of a file the session has open ends
+        // server, once per incarnation: the first reply said read-only,
+        // neither a repeat nor a successful Login has consumed the option,
+        // the request carries that reply's session value, and it is the
+        // same hosting of the file. Any other Open of an open file ends
         // what the session held in it and starts it anew, as before (what
         // FileMaker Server does then is unmeasured).
-        let repeat = session.open.get(&hosted.id).is_some_and(|open| {
+        if let Some(open) = session.open.get_mut(&hosted.id).filter(|open| {
             open.repeatable
                 && request.file_handle != 0
                 && request.file_handle == open.session_value
                 && Arc::ptr_eq(&open.hosted, hosted)
-        });
-        if repeat {
+        }) {
+            open.repeatable = false;
             return (hosted.clone(), true);
         }
         if session.open.contains_key(&hosted.id) {
@@ -1884,7 +1920,11 @@ fn open(
                 request.filename,
                 status.filemaker_name()
             );
-            return Ok(OpenReply::error_result(OPEN_FILE_NOT_SERVED, None));
+            let refusal = match status {
+                FileStatus::Closed => OPEN_FILE_MISSING,
+                _ => OPEN_FILE_NOT_SERVED,
+            };
+            return Ok(OpenReply::error_result(refusal, None));
         }
     };
     let Some(file) = session.open.get_mut(&hosted.id) else {
@@ -4076,6 +4116,8 @@ fn commit(
         .entry(header.file_id)
         .or_insert_with(|| writes::TempArea::new(Charge::none(&shared.upload_memory, client)));
     let (staged, lent) = temp.lend(&list);
+    let lost = temp.lost_named(&list, user.txn);
+    let deleted = temp.lost_deleted(&list, user.txn);
     // The account's set decides each record's action under the write lock
     // (`writes::refused_action`); a refused commit writes nothing, and fails
     // as one not saved does (FileMaker Pro checks first and reports 200).
@@ -4090,20 +4132,38 @@ fn commit(
         access,
         list,
         staged,
+        lost,
         withheld,
     };
     before_engine_write(shared, &hosted);
     let outcome = shared
         .engine
         .submit(&hosted, Operation::CommitRecords(commit));
+    // The commit's outcome is known here, its save done or taken back (a
+    // panic in the engine is answered too, with another reply): each
+    // record it took that it did not store is recorded as lost, so that
+    // the same commit sent again without it is refused (#839 of
+    // github.com/OpenMaker-Dev/openmaker). No record lent is left neither
+    // staged, stored nor lost.
+    let lost = Taken::Lost { txn: user.txn };
     let committed = match outcome.reply {
         Reply::CommitRecords(committed) => committed,
         other => {
-            temp.settle(lent, Default::default());
+            temp.settle(lent, Default::default(), lost);
             return Err(mismatched(&other));
         }
     };
-    temp.settle(lent, committed.unused);
+    let taken = if committed.result.is_ok() {
+        // A record this commit of the transaction deleted is no longer one
+        // whose lost upload a commit of it could name.
+        for path in &deleted {
+            temp.forget_lost(path, user.txn);
+        }
+        Taken::Stored { txn: user.txn }
+    } else {
+        lost
+    };
+    temp.settle(lent, committed.unused, taken);
     let reply = match committed.result {
         Ok(()) => {
             outcome.notices.deliver(&hosted, &shared.mailboxes);

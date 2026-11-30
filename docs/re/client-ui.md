@@ -33,6 +33,15 @@ come from the fmp12 file (see `layout-model.md`), not from the application.
 
 ## Status toolbar (Browse), left to right
 
+In FileMaker Pro 26.1.1, Show/Hide Toolbars [Hide] removes both the
+status toolbar and the layout bar. The same step in OnFirstWindowOpen
+gives the same view as running it after open. Lock disables View >
+Status Toolbar and its Option-Command-S shortcut whether the bars are
+shown or hidden. A Show with Lock off restores manual control, even if
+the bars were already shown. The native steps all returned LastError 0.
+Toggle with Lock and new-window inheritance were not measured.
+[Native comparison](https://github.com/OpenMaker-Dev/openmaker/issues/1040#issuecomment-7188552787)
+
 1. **Record navigation group**, captioned **Records** (caption centered under
    the group):
    - Previous / Next chevrons (thin gray, ~16 px tall) separated by a hairline.
@@ -140,6 +149,17 @@ Then Title again. The cycle repeated over 22 more Tabs, and the hidden tab panel
 
 **Contact List, List view.** Tab goes First Name, Last Name, Company, the row's Details button, the row's photo container, then First Name of the same row. It never moves to another record.
 
+**Edit boxes excluded from the order.** In a local synthetic Form layout
+on FileMaker Pro 26.1.1, three ordinary edit boxes remained clickable
+with a two-panel tab control as the only saved stop. Tab and Shift-Tab
+from an excluded edit box focused the selected panel and kept the field's
+change pending. Typing with that panel focused changed no field. Another
+Tab left the panel focused. Clicking the Body background committed the
+edited fields. With the three fields included and the control excluded,
+Tab advanced through the fields, preserving their pending changes until
+the background click. Portal and List view cases were not measured.
+[Native comparison](https://github.com/OpenMaker-Dev/openmaker/issues/253).
+
 **Tasks starter, Task Details** (a local copy, the research thread on #848, 09:34Z):
 - **Find mode.** From the Task criterion, Tab went Due Date, Category, Priority, Status, Completion Date, Assignee Name, Assignee Email, the attachment portal's Description, then the main Description. That is the same field order as Browse for the fields both show. Buttons, portal controls included, were stops between some of them. After the main Description, Tab reached the Tasks navigation button, then wrapped to Task. The request was not performed.
 - **Table view**, turned on for Task Details in Layout Setup on the copy, since the starter disables it. From the first record's Task cell, Tab moved across the same row through its focusable cells, passing over empty related-field columns. From the last cell it returned to Task in the same row. It never entered the next record, and the record indicator stayed `1 of 3`.
@@ -216,6 +236,7 @@ gray.
   Formatting Bar | Ruler | Actual Size, Zoom In, Zoom Out.
 - **Insert**: Picture..., Audio/Video..., PDF..., File... | Current Date,
   Current Time, Current User Name | From Index..., From Last Visited Record.
+  Layout mode has its own (below, "Layout mode's Insert menu").
 - **Format**: Font >, Size >, Style >, Align Text >, Line Spacing >,
   Text Color >.
 - **Records** (Browse/Preview): New Record ⌘N, Duplicate Record ⌘D, Delete
@@ -422,6 +443,149 @@ actual pixel layout, dynamic controls, runtime handlers and some hierarchy links
 remain unknown, so OpenMaker's Layout mode dimensions and interactions are its
 own choices ([desktop-client.md](../desktop-client.md), Layout mode).
 
+## Layout mode: Selecting and moving objects
+
+Claris's [Editing objects, layout parts, and the layout background](https://help.claris.com/en/pro-help/content/editing-objects-parts-background.html)
+documents Edit > Select All and dragging a selection box with the Selection
+tool. The box can cross an object to select it. Holding Command on macOS or
+Control on Windows restricts selection to objects entirely inside the box.
+Dragging on an open popover selects within the popover. Claris also documents
+tool-specific Select All and selecting objects of the same type.
+[Moving objects on a layout](https://help.claris.com/en/pro-help/content/moving-objects.html)
+documents moving the selection by one point per arrow key press. See
+[layout-model.md 10.7](layout-model.md#107-an-objects-position) for how a
+move is stored.
+
+### Select All
+
+[O] FileMaker Pro 26.1.1 on macOS, Actual Size, on a synthetic form with a
+locked rectangle, a group of two rectangles and a tab control with a
+rectangle on each panel ([#884](https://github.com/OpenMaker-Dev/openmaker/issues/884)).
+With nothing selected, the two grouped rectangles drew without an enclosing
+group rule or caption. Selecting the group showed its enclosing frame
+([#1019](https://github.com/OpenMaker-Dev/openmaker/issues/1019)).
+The ordinary group in this fixture stored a script step descriptor with ID
+zero and had no button action.
+With the Selection tool active, Edit > Select All selected the standalone
+and locked rectangles, the group as a unit, both tab panels and the
+rectangles on both panels. Objects highlighted the panel rows and the group
+row, leaving the tab control row and individual group members unhighlighted.
+The front panel stayed active. With the Rectangle tool active, Select All
+selected just the four ungrouped rectangles, including the locked one and
+the one on the back panel, and switched back to the Selection tool.
+Both panel rectangles had outlines. In the Rectangle-tool result, the
+Inspector included the back-panel rectangle in the selection's bounds
+(right 720 pt, bottom 365 pt), while the canvas handles ended at the
+front-panel rectangle (right 590 pt, bottom 310 pt).
+[Claris Help](https://help.claris.com/en/pro-help/content/protecting-objects-from-change.html)
+documents that a lock protects an object from edits, moves and deletion.
+
+**Unknowns:** The all-object selection rules for portal and slide-control
+contents, the Option-held menu label, and how mixed locked selections edit.
+
+### Marquee
+
+[O] On the same synthetic form in FileMaker Pro 26.1.1, a marquee
+enclosing the standalone rectangle and crossing one member of the group
+selected the rectangle and the entire group. Neither group member was
+highlighted in Objects. A marquee surrounding the entire tab control
+selected both tab panels and their rectangles. Objects highlighted both
+panel rows while the tab control parent row stayed unhighlighted. The
+front panel stayed active ([#909](https://github.com/OpenMaker-Dev/openmaker/issues/909)).
+
+**Unknowns:** A live Command-drag was not captured. Selection across a
+group's empty space, a partly enclosed tab control, nested controls, and
+popover-scoped and portal selection were not measured.
+
+### Arrow-key steps
+
+[O] In FileMaker Pro 26.1.1 on macOS, a selected rectangle at Actual Size
+moved one layout point with Right or Down, ten points with Shift+Right or
+Shift+Down, and one point with Option+Right. The Position Inspector supplied
+the offsets on a synthetic Form layout ([#910](https://github.com/OpenMaker-Dev/openmaker/issues/910)).
+Other zoom levels, modifier combinations, and locked and grouped selections
+were not measured.
+
+### Artwork and boundaries
+
+[O] FileMaker Pro 26.1.1, Minimalist theme, Actual Size and Sample Data
+off. On a synthetic Form layout with a 40 pt Header and 480 pt Body, text
+showed stored merge markers and edit boxes showed their field names. View
+> Show > Text Boundaries drew faint outlines around borderless text.
+Field Boundaries drew darker outlines and dotted baselines on the edit
+boxes. Each disappeared with its respective option off.
+
+[O] In a 400 pt-wide duplicate, a 120 × 35 pt solid blue, borderless
+rectangle at (335, 45) kept its fill on both sides of the width divider.
+The 65 pt inside the layout was blue and the 55 pt on the pasteboard was
+dimmed. In the JPEG-derived synthetic Client Card capture, the most
+frequent RGB values well inside those segments were (81, 127, 185) on the
+layout and (142, 166, 195) on the pasteboard. The clear pasteboard sampled
+at the same height was (217, 217, 217). The red and green channels are
+consistent with about 55% of the object color remaining under a simple
+blend [I]. The capture does not establish how FileMaker composites the
+artwork. The comparison is retained privately
+([#1019](https://github.com/OpenMaker-Dev/openmaker/issues/1019)).
+
+**Unknowns:** the exact dimming formula, other kinds of artwork, and
+whether the same effect applies below the last part.
+
+### Web viewer artwork in Layout mode
+
+[O] FileMaker Pro 26.1.1, private Layout capture from the
+[#1196 native acceptance](https://github.com/OpenMaker-Dev/openmaker/issues/896#issuecomment-7231598739).
+In Layout mode a 280 × 200 pt viewer showed the quoted address expression
+at its upper left and a centered gray globe about 62 pt across. Artwork
+behind the transparent viewer was still visible. A second viewer showed
+an expression containing field references as text and a larger globe.
+Neither showed a web page in the Layout canvas. The smaller viewer was
+selected and had the usual resize handles.
+
+**Unknowns:** the exact globe sizing rule and how FileMaker shows long or
+multiline expressions, missing source, and viewers at other zoom levels.
+
+### Front panels
+
+The [panel selection help](https://help.claris.com/en/pro-help/content/objects-on-panel-controls.html)
+describes one front panel in Layout mode. Clicking another tab or slide dot
+brings that panel to the front. It also describes selecting objects across
+panels with Shift, and selecting all panels and their objects with a box
+that surrounds a whole control. The panels have their own stacking order.
+The [tab control help](https://help.claris.com/en/pro-help/content/changing-tab-control.html)
+says a tab control keeps the previously displayed tab when entering Layout
+mode. The [slide control help](https://help.claris.com/en/pro-help/content/changing-slide-control.html)
+identifies the leftmost slide as the default.
+
+[O] In FileMaker Pro 26.1.1 Layout mode, the Apex Blue selection fixture
+shows both stored tab labels with nothing selected. The front tab shares
+its fill with the panel, and only that panel's child rectangle draws.
+See the private synthetic fixture capture for
+[#1156](https://github.com/OpenMaker-Dev/openmaker/issues/1156).
+
+**Unknowns:** whether selecting an object in the Objects pane switches its
+containing panel or changes the current selection. The [Objects pane
+help](https://help.claris.com/en/pro-help/content/working-with-layout-objects.html)
+describes the object list and its temporary hiding tools, including that
+the pane cannot hide or reorder panels. These behaviors were not measured
+in a running FileMaker Pro window.
+
+### Closed popovers
+
+[Claris Help](https://help.claris.com/en/pro-help/content/changing-popover-settings.html)
+documents a closed and an open popover state in Layout mode. Double-clicking
+the popover button or using Format > Display Popover opens the closed
+popover. The [selection help](https://help.claris.com/en/pro-help/content/editing-objects-parts-background.html)
+describes opening the popover before selecting it or its contents.
+
+[O] In FileMaker Pro 26.1.1 on a synthetic Apex Blue layout, the closed
+popover and its child were absent from the canvas. The child stayed in
+Objects. Select All selected only the button and the outside text. Clicking
+the child's row opened the surface over the outside text and selected just
+the child, with eight handles. In a separate run, double-clicking the
+button opened the popover and Popover Button Setup. After dismissing Setup,
+one blank Body click cleared selection and left the popover open
+([#1019](https://github.com/OpenMaker-Dev/openmaker/issues/1019#issuecomment-7209664545)).
+
 ## Layout mode: Align, Distribute and Resize To
 
 From Claris's help (doc), fetched 2026-11-20:
@@ -594,10 +758,143 @@ origin bottom left]
 
 Which options each part type enables is in layout-model.md 10.15.
 
+**The Part tool** (doc: Claris's help, "Adding a layout part",
+`adding-layout-part.html`, FileMaker Pro 2026, fetched 2026-11-25): "In
+Layout mode, drag the Part tool in the status toolbar to the layout. Or,
+choose Insert menu > Part." Then "In the Part Definition dialog box, select
+the type of layout part you want. Part types that are already on the
+layout are dimmed. (Only subsummary parts can exist more than once on a
+layout.)" The page also says "FileMaker Pro considers an object to be in a
+part when the top of the object is in or just touching the part."
+
+[O, 2026-11-26, FileMaker Pro 26.1.1 for macOS, #885's run: a blank
+file's Form layout (Top Navigation 110 points, Body 658) and List layout
+(Top Navigation 110, a leading sub-summary 22, Body 47, Footer 22), at
+100%, the Part tool dragged from the status toolbar; heights read from the
+closed file, drop points from 2× screenshots, to about half a point]
+
+- Dropped below the last part, the tool opened Part Definition at once,
+  and OK added the part after the last part, its top at the layout's old
+  bottom and its lower boundary at the drop point: drops 14 and 25 points
+  below the Form's Body gave parts 14 and 25 points high, drops 12 and 17
+  points below the List's Footer parts 12 and 17 points high. The parts
+  above did not change.
+- The kinds offered were those that may follow the last part and the
+  layout lacked: after the Form's Body, Sub-summary when sorted by,
+  Trailing Grand Summary, Footer, Title Footer and Bottom Navigation; after
+  the List's Footer, Title Footer and Bottom Navigation. The first of them
+  in the dialog's order was chosen: Sub-summary on the Form, whose OK, a
+  break field chosen, added a trailing sub-summary without asking whether
+  to print it above or below the records; Title Footer on the List. That
+  Pro always chooses the first kind offered is inferred from the two.
+- No drop within the parts added a part. Dropped on the List at the
+  boundary between the leading sub-summary and the Body, and at the one
+  between the Body and the Footer, Pro said "This part cannot be positioned
+  here." (OK dismisses it); at four other points of the List, one at the
+  Top Navigation's lower boundary, and within the Form, nothing happened.
+  Nor did a drop about 22 points below the List's Footer or one about 50
+  points below the Form's Body add a part.
+
+Unknown ([#1182](https://github.com/OpenMaker-Dev/openmaker/issues/1182)):
+the distance from a boundary at which Pro refuses with the alert, whether a
+drop at a boundary ever inserts a part between two others, the farthest
+drop below the parts that adds one, how the drop point is rounded,
+the order among several sub-summaries, other themes, and whether a click
+with the tool does anything.
+
 SHA-256 of the archives: `IDD_PART_SETUP.nib`
 `3231311abf1fbf77a3d0511afc31b78796d82f84d7f3cf293579f6a32af195ec`;
 `IDD_PART_DEFINITION.nib`
 `a5068fd2b6fa7447f66a1950740445d0fdd9e16991de0710f588f64d17e68224`.
+
+## Web Viewer Setup
+
+[O, 2026-11-26, FileMaker Pro 26.1.1 for macOS, #896's run, the dialog's
+accessibility tree] For a viewer just drawn with the Web Viewer tool, the
+dialog opens on the template Google Maps (US), its five boxes (Address,
+City, State, Zip Code, Country) blank and the Web Address prefilled with
+the template's calculation. Choosing Custom Web Address keeps that
+calculation until it is replaced. The options, in order, with their
+defaults for a new viewer: Allow interaction with web viewer content (on),
+Display content in Find mode (off), Display progress bar (on), Display
+status messages (on), Automatically encode URL (on), Allow JavaScript to
+perform FileMaker scripts (off). Their storage is in layout-model.md 9.6
+and 10.19. Unknown: the dialog's frames and the template list's order
+(no nib or screenshot measured here).
+
+## Layout mode's Insert menu
+
+[O, 2026-11-26, FileMaker Pro 26.1.1 for macOS, #911's run: Layout mode on
+a starter layout, the menu read through accessibility and a 2× screenshot
+with nothing selected, with one edit box selected, and while a text was
+being edited] The menu was the same in all three states, every item
+enabled. Top to bottom (`|` a separator, `>` a submenu):
+
+- Field..., Part... |
+- Graphic Object > (Text, Line, Rectangle, Rounded Rectangle, Oval),
+  Field/Control > (Edit Box, Drop-down List, Pop-up Menu, Checkbox Set,
+  Radio Button Set, Drop-down Calendar, Concealed Edit Box), Portal...,
+  Tab Control..., Slide Control, Web Viewer..., Chart..., Button, Popover
+  Button, Button Bar |
+- Picture... |
+- Current Date, Current Time ⌘;, Current User Name ⇧⌘N |
+- Date Symbol, Time Symbol, User Name Symbol, Page Number Symbol, Record
+  Number Symbol, Other Symbol... |
+- Merge Field... ⌥⌘M, Merge Variable |
+- Layout Calculation... ⇧⌘C
+
+Titles end in three periods where shown. Current Date has no shortcut here
+(⌘- in Browse).
+
+- **Part...** opened Part Definition at once, with Title Header chosen,
+  on a layout with a top navigation part and a body (both dimmed). Title
+  Header is the first kind in the dialog's order that layout lacked;
+  whether Pro always chooses that way is not measured (its Part tool's
+  choice is under "The Part tool"). Every checkbox was off, and
+  only "Restart page numbers after each occurrence" was enabled for that
+  choice.
+- **Field...** opened Specify Field on the layout's table, no field chosen
+  (OK dimmed) and the label to the left. OK inserted a selected edit box
+  at the bottom of the body (left 374, top 528, 253 by 44 points on that
+  layout, its bottom at the body's), with its label to its left. Undo
+  removed both, and leaving the layout still asked whether to save it.
+
+[O, 2026-11-26, FileMaker Pro 26.1.1 for macOS, #885's run] On a blank
+file's Form layout (Top Navigation 110 points, Body 658) and List layout
+(Top Navigation 110, a leading sub-summary 22, Body 47, Footer 22),
+Part... chose Title Header. OK added it 22 points high right below the Top
+Navigation, and every later part moved down 22 points, its height
+unchanged.
+
+[O, 2026-11-26, FileMaker Pro 26.1.1 for macOS, #911's second run] Six
+Field... insertions of one field (label at the left) were made. The layouts
+were that file's Form (1024 points wide, its parts 768 high) and its List,
+narrowed to 649 wide (parts 201 high), both Apex Blue. Frames were read in
+the Inspector and the closed file.
+- **Size:** the edit box was 253 by 31 points every time. Its label was
+  about 91.08 by 21 points, 6 points below the box's top, its right edge
+  11 points left of the box. With the box at left 0, the label was at left
+  0 too, overlapping it.
+- **Placement:**
+  - After a click on the layout, on a field or on blank space, or after a
+    field was drawn from layout point 125/137, the box was centered on that
+    point, rounded down, its left kept at 0. For example, a click at
+    450/155 gave 323/139, and the draw from 125/137 gave 0/121. That the
+    box is centered there is inferred from three runs.
+  - With no click since the layout was shown, or after only a selection
+    in the Objects pane or a move in the Inspector following an earlier
+    insertion, it went to 240/224 on the Form and 240/170 on the List, its
+    bottom at the List's bottom. This fits a box centered on the window's
+    view and kept on the layout (inferred).
+- **Its part:** the box belonged to the part its top was in. One whose top
+  was in the List's leading sub-summary belonged to it though its bottom
+  reached the Body.
+
+Unknown: Pro's rule without a click, how long a click's point lasts,
+rounding, scrolling and zoom, whether other edges are kept on the layout,
+the label's width for other names, the box's height on other themes (31
+here, 44 on the earlier layout), what the other items do, and Part
+Definition's first choice on other layouts.
 
 ## Portal Setup
 
@@ -813,7 +1110,8 @@ options are stored is in the specs named.
 - **Layout Setup**, General: "Show alerts when field isn't modifiable or
   no records are present", under "Show current record indicator in List
   View" (`IDD_LAYOUT_SETUP.nib`, SHA-256 `c3b0f9d5...`); on by default in new
-  files, off in existing ones (Claris). Storage unknown (layout-model.md 12).
+  files, off in existing ones (Claris). Storage and the measured empty
+  Form click are in layout-model.md 4.2.
 - **Portal Setup:** "Place row for new record at top"
   (`IDD_PORTAL_SETUP.nib`, `8862dd0a...`); layout-model.md 5.3.2.
 - **Inspector**, Data: "Show indicator for clipped contents" in the Edit

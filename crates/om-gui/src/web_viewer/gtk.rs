@@ -11,6 +11,9 @@
 //! Views are incognito (no cookies or storage written to disk) and have no
 //! developer tools; they open no other windows, download nothing, and go
 //! only to http, https, data, blob, file and about URLs.
+//!
+//! The view itself, with the page bridge, is `webkit.rs`'s, which the
+//! Wayland backend's page host makes too.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -20,10 +23,7 @@ use std::time::Duration;
 
 use gtk::glib;
 use gtk::prelude::*;
-use javascriptcore::ValueExt as _;
-use webkit2gtk::{UserContentManagerExt as _, WebViewExt as _};
-use wry::dpi::{PhysicalPosition, PhysicalSize};
-use wry::{WebView, WebViewBuilder, WebViewBuilderExtUnix, WebViewExtUnix};
+use wry::WebViewExtUnix as _;
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
     ConfigureWindowAux, ConnectionExt as _, CreateWindowAux, InputFocus, WindowClass,
@@ -31,8 +31,9 @@ use x11rb::protocol::xproto::{
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
+use super::webkit::{self, Page};
 use super::{
-    allowed, Backend, Event, Geometry, NativeParent, Navigation, Unavailable, ViewSpec, BRIDGE,
+    Backend, Event, Geometry, MessageBudget, NativeParent, Navigation, Unavailable, ViewSpec,
 };
 
 enum Command {
@@ -67,18 +68,32 @@ enum Command {
 pub(crate) struct GtkBackend {
     commands: Sender<Command>,
     events: Receiver<Event>,
+    /// Bridge messages the GTK thread sent and the app has not polled.
+    budget: MessageBudget,
 }
 
-/// WebKitGTK's DMA-BUF renderer shows blank pages on X servers without
-/// DRI3 (Xvfb, VNC, some proprietary drivers). There, unless the
-/// environment says otherwise, turn it off for this process's views. The
-/// variable must be set before any other thread starts.
+/// WebKitGTK's DMA-BUF renderer shows blank pages where its buffers cannot
+/// be shared with the X server. Unless the environment already chooses,
+/// for this process's views:
+///
+/// - on an X server without DRI3 (Xvfb, VNC, some proprietary drivers) the
+///   renderer is turned off;
+/// - where DRI3 hands out a device of NVIDIA's driver, pages go through
+///   shared memory instead (the web process still renders on the GPU): the
+///   renderer cannot allocate its buffers there ("Failed to create GBM
+///   buffer"), nor, without GBM, import them (measured through XWayland,
+///   NVIDIA 615, Arch's WebKitGTK 2.54). Debian's and Ubuntu's WebKitGTK
+///   make a choice of their own on NVIDIA's driver first (a patch of
+///   theirs; docs/re/layout-model.md 9.6).
+///
+/// The variables must be set before any other thread starts.
 pub(crate) fn prepare_environment() {
-    const VARIABLE: &str = "WEBKIT_DISABLE_DMABUF_RENDERER";
-    if std::env::var_os(VARIABLE).is_some() {
+    const DISABLE: &str = "WEBKIT_DISABLE_DMABUF_RENDERER";
+    const SHARED_MEMORY: &str = "WEBKIT_DMABUF_RENDERER_FORCE_SHM";
+    if std::env::var_os(DISABLE).is_some() || std::env::var_os(SHARED_MEMORY).is_some() {
         return;
     }
-    let Ok((x11, _)) = x11rb::connect(None) else {
+    let Ok((x11, screen)) = x11rb::connect(None) else {
         return;
     };
     let dri3 = x11
@@ -87,8 +102,35 @@ pub(crate) fn prepare_environment() {
         .and_then(|c| c.reply().ok())
         .is_some_and(|r| r.present);
     if !dri3 {
-        std::env::set_var(VARIABLE, "1");
+        std::env::set_var(DISABLE, "1");
+    } else if dri3_driver(&x11, screen).as_deref() == Some("nvidia") {
+        std::env::set_var(SHARED_MEMORY, "1");
     }
+}
+
+/// [`dri3_device_driver`], or `None` when the server's reply makes x11rb
+/// panic: it asserts that a reply brings the file descriptors it announces,
+/// and the X server is another process, which this check must not let end
+/// the app before its first window.
+fn dri3_driver(x11: &RustConnection, screen: usize) -> Option<String> {
+    let asked = std::panic::AssertUnwindSafe(|| dri3_device_driver(x11, screen));
+    std::panic::catch_unwind(asked).ok().flatten()
+}
+
+/// The kernel driver of the device the X server's DRI3 hands out for
+/// `screen` (the `driver` link of its `/sys/dev/char` entry).
+fn dri3_device_driver(x11: &RustConnection, screen: usize) -> Option<String> {
+    use std::os::unix::fs::MetadataExt as _;
+    use x11rb::protocol::dri3::ConnectionExt as _;
+    let root = x11.setup().roots.get(screen)?.root;
+    x11.dri3_query_version(1, 0).ok()?.reply().ok()?;
+    let reply = x11.dri3_open(root, x11rb::NONE).ok()?.reply().ok()?;
+    let rdev = std::fs::File::from(reply.device_fd).metadata().ok()?.rdev();
+    // glibc's encoding of a device number (`major`, `minor`).
+    let major = ((rdev >> 8) & 0xfff) | ((rdev >> 32) & !0xfff);
+    let minor = (rdev & 0xff) | ((rdev >> 12) & !0xff);
+    let driver = std::fs::read_link(format!("/sys/dev/char/{major}:{minor}/device/driver")).ok()?;
+    Some(driver.file_name()?.to_string_lossy().into_owned())
 }
 
 /// The views are X11 child windows, so the app's windows must be X11
@@ -124,9 +166,6 @@ fn x11_libraries() -> bool {
         && xkbcommon_dl::x11::xkbcommon_x11_option().is_some()
 }
 
-/// The bridge's message handler (`window.webkit.messageHandlers.openmaker`).
-const HANDLER: &str = "openmaker";
-
 /// How long the app waits, once, for GTK to start.
 const START_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -137,12 +176,18 @@ impl GtkBackend {
         let (event_tx, events) = channel();
         let (ready_tx, ready_rx) = channel();
         let ctx = ctx.clone();
+        let budget = MessageBudget::default();
+        let taken = budget.clone();
         std::thread::Builder::new()
             .name("openmaker-web-viewers".into())
-            .spawn(move || run(ctx, command_rx, event_tx, ready_tx))
+            .spawn(move || run(ctx, command_rx, event_tx, taken, ready_tx))
             .map_err(|_| Unavailable::Platform)?;
         match ready_rx.recv_timeout(START_TIMEOUT) {
-            Ok(true) => Ok(GtkBackend { commands, events }),
+            Ok(true) => Ok(GtkBackend {
+                commands,
+                events,
+                budget,
+            }),
             _ => Err(Unavailable::Platform),
         }
     }
@@ -167,16 +212,18 @@ impl Backend for GtkBackend {
         });
     }
 
-    fn navigate(&mut self, view: u64, generation: u64, navigation: Navigation) {
+    fn navigate(&mut self, view: u64, generation: u64, navigation: Navigation) -> bool {
         self.send(Command::Navigate {
             view,
             generation,
             navigation,
         });
+        true
     }
 
-    fn evaluate(&mut self, view: u64, call: u64, script: String) {
+    fn evaluate(&mut self, view: u64, call: u64, script: String) -> bool {
         self.send(Command::Evaluate { view, call, script });
+        true
     }
 
     fn destroy(&mut self, view: u64) {
@@ -188,7 +235,13 @@ impl Backend for GtkBackend {
     }
 
     fn poll(&mut self) -> Vec<Event> {
-        self.events.try_iter().collect()
+        let events: Vec<Event> = self.events.try_iter().collect();
+        for event in &events {
+            if let Event::Message { body, .. } = event {
+                self.budget.release(body);
+            }
+        }
+        events
     }
 }
 
@@ -196,6 +249,7 @@ impl Backend for GtkBackend {
 struct State {
     commands: Receiver<Command>,
     events: Events,
+    budget: MessageBudget,
     display: gdkx11::X11Display,
     x11: Rc<RustConnection>,
     views: HashMap<u64, Hosted>,
@@ -233,6 +287,12 @@ impl Events {
             self.ctx.request_repaint();
         }
     }
+
+    /// These events as a view's sink.
+    fn sink(&self) -> webkit::Events {
+        let events = self.clone();
+        std::sync::Arc::new(move |event| events.send(event))
+    }
 }
 
 struct Hosted {
@@ -240,11 +300,8 @@ struct Hosted {
     window: u32,
     gtk_window: gtk::Window,
     fixed: gtk::Fixed,
-    webview: WebView,
-    generation: Rc<Cell<u64>>,
-    active_generation: Rc<Cell<u64>>,
+    page: Page,
     shown: bool,
-    zoom: f64,
 }
 
 thread_local! {
@@ -255,6 +312,7 @@ fn run(
     ctx: egui::Context,
     commands: Receiver<Command>,
     sender: Sender<Event>,
+    budget: MessageBudget,
     ready: Sender<bool>,
 ) {
     // The views are children of X11 windows: GDK must use X11 too, also in
@@ -274,6 +332,7 @@ fn run(
         *state.borrow_mut() = Some(State {
             commands,
             events: Events { sender, ctx },
+            budget,
             display,
             x11: Rc::new(x11),
             views: HashMap::new(),
@@ -354,54 +413,16 @@ impl State {
                 navigation,
             } => {
                 if let Some(hosted) = self.views.get(&view) {
-                    hosted.generation.set(generation);
-                    let webview = &hosted.webview;
-                    let page = webview.webview();
-                    let unchanged = matches!(&navigation, Navigation::Back) && !page.can_go_back()
-                        || matches!(&navigation, Navigation::Forward) && !page.can_go_forward();
-                    if unchanged {
-                        // WebKit emits no load signal for a history no-op.
-                        // Adopt an in-flight load too, so its completion still
-                        // belongs to the registry's latest generation.
-                        hosted.active_generation.set(generation);
-                        self.events.send(if page.is_loading() {
-                            Event::LoadStarted { view, generation }
-                        } else {
-                            Event::Loaded { view, generation }
-                        });
-                        return;
-                    }
-                    let result = match navigation {
-                        Navigation::Load(url) => webview.load_url(&url),
-                        Navigation::Reload => webview.reload(),
-                        Navigation::Back => webview.go_back(),
-                        Navigation::Forward => webview.go_forward(),
-                    };
-                    if let Err(error) = result {
-                        self.events.send(Event::Failed {
-                            view,
-                            generation,
-                            reason: error.to_string(),
-                        });
-                    }
+                    hosted
+                        .page
+                        .navigate(view, generation, navigation, &self.events.sink());
                 }
             }
             Command::Evaluate { view, call, script } => {
-                let Some(hosted) = self.views.get(&view) else {
-                    return;
-                };
-                let events = self.events.clone();
-                let result = hosted
-                    .webview
-                    .evaluate_script_with_callback(&script, move |result| {
-                        events.send(Event::Evaluated { view, call, result });
-                    });
-                if result.is_err() {
-                    self.events.send(Event::Evaluated {
-                        view,
-                        call,
-                        result: String::new(),
-                    });
+                if let Some(hosted) = self.views.get(&view) {
+                    hosted
+                        .page
+                        .evaluate(view, call, &script, &self.events.sink());
                 }
             }
             Command::ReleaseFocus { parent } => self.release_focus(parent),
@@ -410,10 +431,10 @@ impl State {
                     let Hosted {
                         window,
                         gtk_window,
-                        webview,
+                        page,
                         ..
                     } = hosted;
-                    drop(webview);
+                    drop(page);
                     let released = Rc::new(Cell::new(false));
                     let flag = Rc::clone(&released);
                     gtk_window.connect_destroy(move |_| flag.set(true));
@@ -435,7 +456,9 @@ impl State {
     /// Give the X11 input focus back to `parent` when one of the views (or
     /// a window inside one) has it.
     fn release_focus(&self, parent: NativeParent) {
-        let NativeParent::X11(parent) = parent;
+        let NativeParent::X11(parent) = parent else {
+            return;
+        };
         let Ok(parent) = u32::try_from(parent) else {
             return;
         };
@@ -472,7 +495,9 @@ impl State {
     }
 
     fn create(&mut self, view: u64, parent: NativeParent, spec: ViewSpec) -> Result<(), String> {
-        let NativeParent::X11(parent) = parent;
+        let NativeParent::X11(parent) = parent else {
+            return Err("not an X11 window".into());
+        };
         let parent = u32::try_from(parent).map_err(|_| "not an X11 window id".to_owned())?;
         let x11 = &self.x11;
         let [x, y, width, height] = spec.geometry.frame;
@@ -508,87 +533,36 @@ impl State {
         let fixed = gtk::Fixed::new();
         gtk_window.add(&fixed);
 
-        let [cx, cy, cw, ch] = spec.geometry.content;
-        let loads = self.events.clone();
-        let messages = self.events.clone();
-        let mut builder = WebViewBuilder::new()
-            .with_url(spec.url)
-            .with_incognito(true)
-            .with_devtools(false)
-            .with_bounds(wry::Rect {
-                position: PhysicalPosition::new(cx, cy).into(),
-                size: PhysicalSize::new(cw.max(1) as u32, ch.max(1) as u32).into(),
-            })
-            .with_navigation_handler(|url| allowed(&url))
-            .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
-            .with_download_started_handler(|_, _| false);
-        if spec.scripts {
-            builder = builder.with_initialization_script(BRIDGE);
-        }
-        let webview = builder.build_gtk(&fixed).map_err(|e| e.to_string())?;
-        let page = webview.webview();
-        let generation = Rc::new(Cell::new(0));
-        let requested = Rc::clone(&generation);
-        let active_generation = Rc::new(Cell::new(0));
-        let active = Rc::clone(&active_generation);
-        // wry's Started maps to Committed on GTK. Use WebKit's real
-        // provisional-load signal, and tag completions with the generation
-        // that started that load rather than a later queued navigation.
-        page.connect_load_changed(move |page, event| match event {
-            webkit2gtk::LoadEvent::Started => {
-                active.set(requested.get());
-                loads.send(Event::LoadStarted {
-                    view,
-                    generation: active.get(),
-                });
-            }
-            webkit2gtk::LoadEvent::Finished if !page.is_loading() => {
-                loads.send(Event::Loaded {
-                    view,
-                    generation: active.get(),
-                });
-            }
-            _ => {}
-        });
-        if spec.scripts {
-            let manager = page
-                .user_content_manager()
-                .ok_or_else(|| "the page has no content manager".to_owned())?;
-            manager.connect_script_message_received(Some(HANDLER), move |_, message| {
-                if let Some(value) = message.js_value() {
-                    messages.send(Event::Message {
-                        view,
-                        body: value.to_str().into(),
-                    });
-                }
-            });
-            if !manager.register_script_message_handler(HANDLER) {
-                return Err("the page's message handler could not be registered".into());
-            }
-        }
-        // "Allow interaction with web viewer content" off: the page takes
-        // no pointer or keyboard input.
-        page.set_sensitive(spec.interactive);
-        page.set_can_focus(spec.interactive);
+        let page = Page::new(
+            &fixed,
+            webkit::Spec {
+                view,
+                url: spec.url,
+                bounds: spec.geometry.content,
+                interactive: spec.interactive,
+                scripts: spec.scripts,
+                budget: Some(self.budget.clone()),
+            },
+            &self.events.sink(),
+        )?;
         if spec.interactive {
             // Without a window manager to give it the focus, a click in the
             // page puts the X11 input focus in its window, so keys reach it.
             let x11 = Rc::clone(&self.x11);
-            page.connect_button_press_event(move |_, _| {
-                let _ = x11.set_input_focus(InputFocus::PARENT, window, x11rb::CURRENT_TIME);
-                let _ = x11.flush();
-                glib::Propagation::Proceed
-            });
+            page.webview
+                .webview()
+                .connect_button_press_event(move |_, _| {
+                    let _ = x11.set_input_focus(InputFocus::PARENT, window, x11rb::CURRENT_TIME);
+                    let _ = x11.flush();
+                    glib::Propagation::Proceed
+                });
         }
         let mut hosted = Hosted {
             window,
             gtk_window,
             fixed,
-            webview,
-            generation,
-            active_generation,
+            page,
             shown: false,
-            zoom: 1.0,
         };
         place(&self.x11, &mut hosted, spec.geometry, spec.visible);
         self.views.insert(view, hosted);
@@ -615,13 +589,10 @@ fn place(x11: &RustConnection, hosted: &mut Hosted, geometry: Geometry, visible:
         hosted
             .gtk_window
             .size_allocate(&gtk::Allocation::new(0, 0, width / scale, height / scale));
-        let page = hosted.webview.webview();
+        let page = hosted.page.webview.webview();
         page.set_size_request((cw / scale).max(1), (ch / scale).max(1));
         hosted.fixed.move_(&page, cx / scale, cy / scale);
-        if (geometry.zoom - hosted.zoom).abs() > f64::EPSILON {
-            let _ = hosted.webview.zoom(geometry.zoom);
-            hosted.zoom = geometry.zoom;
-        }
+        hosted.page.zoom(geometry.zoom);
     }
     if shown != hosted.shown {
         if shown {

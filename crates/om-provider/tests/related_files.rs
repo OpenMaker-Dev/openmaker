@@ -1327,6 +1327,8 @@ fn imported_layout_rules_check_custom_function_record_context_before_writes() {
                 privilege_set: None,
                 record_number: None,
                 prepared: None,
+                single_field_step: false,
+                assignments: None,
             };
             assert!(provider.write_record(&write).is_err());
             let error = provider.create_record(2, Default::default()).unwrap_err();
@@ -1430,6 +1432,8 @@ fn imported_layout_edits_commit_on_the_owner_and_return_fresh_calculations() {
         privilege_set: None,
         record_number: None,
         prepared: None,
+        single_field_step: false,
+        assignments: None,
     };
     let edited = provider.write_record(&write).unwrap();
     assert_eq!(value(&edited, "Count"), "41");
@@ -1747,6 +1751,8 @@ fn imported_layout_creation_uses_the_owner_engine_and_caller_found_set() {
         privilege_set: None,
         record_number: None,
         prepared: None,
+        single_field_step: false,
+        assignments: None,
     };
 
     // New Record from the menu inside a script's transaction is refused
@@ -2211,6 +2217,8 @@ fn a_held_related_file_record_and_its_part_stay_with_their_window() {
             privilege_set: None,
             record_number: None,
             prepared: None,
+            single_field_step: false,
+            assignments: None,
         })
         .unwrap();
     assert_eq!(ids(&mut provider), [&shown[..], &[held.id]].concat());
@@ -2293,6 +2301,8 @@ fn writes_checked_against_a_related_files_value_list_are_refused_first() {
         privilege_set: None,
         record_number: None,
         prepared: None,
+        single_field_step: false,
+        assignments: None,
     };
     assert_eq!(
         provider.check_entry(TABLE, CODE, "Ship").unwrap_err().code,
@@ -2703,6 +2713,140 @@ fn a_layout_of_another_files_table_writes_its_related_records_in_their_files() {
 
     // Related's records but record 1's Count are as before.
     assert_eq!(rows_of(&host, RELATED)[1..], peer_rows[1..]);
+    provider.close();
+}
+
+/// A layout of another file's table offers its related records in Browse
+/// (#43), as a layout of Root's own table does: on Root's layout of Remote
+/// Tasks (Related's Tasks), the fields it shows of Remote Notes (Related's
+/// own Notes table), of Other Tasks (a third file's Tasks) and of Root's
+/// own Tasks, each by the rules of the file that owns it. The writes Browse
+/// commits there go to that file: a related Notes record is created in
+/// Related, and Root's own related record is edited in Root.
+#[test]
+fn a_layout_of_another_files_table_offers_its_related_records() {
+    const OTHER: &str = "Other.fmp12";
+    const REMOTE_NOTES: u64 = 0xd0_0043;
+    const OTHER_TASKS: u64 = 0xd0_0044;
+    /// Related's Notes::Picture, a container.
+    const PICTURE: u64 = 3;
+    let mut root = fixture::tree(&[], true);
+    reference(&mut root, (REMOTE, "Remote Tasks"), 1, "Related");
+    reference(&mut root, (REMOTE_NOTES, "Remote Notes"), 1, "Related");
+    let mut notes = related::key(1);
+    notes.extend(related::key(fixture::NOTES));
+    root.put(
+        &[&[3], &[17], &[5], &uint_segment(REMOTE_NOTES), &[2]],
+        OwnedNode::leaf([], notes),
+    );
+    reference(&mut root, (OTHER_TASKS, "Other Tasks"), 3, "Other");
+    let notes_layout = uint_segment(fixture::NOTES_LAYOUT);
+    root.put(
+        &[&[4], &[5], &notes_layout, &[2]],
+        OwnedNode::leaf([], layout_def(REMOTE)),
+    );
+    for (id, right) in [
+        (9, (REMOTE_NOTES, fixture::BODY)),
+        (10, (OTHER_TASKS, NAME)),
+        (11, (OCCURRENCE, NAME)),
+    ] {
+        fixture::add_relationship(&mut root, id, (REMOTE, NAME), 0, right);
+    }
+    let shown = [
+        (REMOTE, NAME),
+        (REMOTE_NOTES, fixture::BODY),
+        (REMOTE_NOTES, PICTURE),
+        (OTHER_TASKS, NAME),
+        (OTHER_TASKS, fixture::DOUBLED),
+        (OCCURRENCE, NAME),
+    ];
+    let objects: Vec<Vec<u8>> = shown
+        .iter()
+        .zip(1u64..)
+        .map(|((occurrence, field), key)| {
+            let bounds = om_layout::Rect {
+                top: 30.0 * key as f64,
+                left: 10.0,
+                bottom: 30.0 * key as f64 + 20.0,
+                right: 200.0,
+                other: Vec::new(),
+            };
+            let serial = |id: u64| serial::decode(&uint_segment(id)).unwrap();
+            om_layout::encode::field_object(key, &bounds, serial(*occurrence), serial(*field))
+        })
+        .collect();
+    root.put(
+        &[&[4], &[5], &notes_layout, &[7]],
+        OwnedNode::leaf(
+            Vec::new(),
+            om_layout::encode::append_to_store(&[], &[1, 2, 3, 4, 5, 6], &objects),
+        ),
+    );
+    let mut peer = fixture::tree(&[], true);
+    fixture::add_field(&mut peer, fixture::NOTES, PICTURE, "Picture", 1, 6, 0, 0, 0);
+    let files = vec![
+        (ROOT, root),
+        (RELATED, peer),
+        (OTHER, fixture::tree(&[], true)),
+    ];
+    let host = Host::new("layout-related-offer", files);
+    let mut provider = host.open(ROOT);
+    let layout = fixture::NOTES_LAYOUT as u32;
+    provider.records(layout, 0, 10).unwrap();
+    provider
+        .calc_data(&[CalcNeed::Occurrence {
+            occurrence: OTHER_TASKS,
+        }])
+        .unwrap();
+
+    let capabilities = provider.record_capabilities(layout).unwrap();
+    let related = &capabilities.related;
+    // The layout's own record, as before (its later repetitions).
+    assert!(related[&REMOTE].contains(&NAME), "{related:?}");
+    // Related's other table, by Related's rules, its container too (Insert
+    // into it can still fail with 3 on such a layout, #957).
+    assert!(
+        related[&REMOTE_NOTES].contains(&fixture::BODY),
+        "{related:?}"
+    );
+    assert!(related[&REMOTE_NOTES].contains(&PICTURE), "{related:?}");
+    // A third file's table, by its owner's: not its calculation.
+    let other = &related[&OTHER_TASKS];
+    assert!(other.contains(&NAME) && other.contains(&COUNT), "{other:?}");
+    assert!(!other.contains(&fixture::DOUBLED), "{other:?}");
+    // Root's own table, by Root's rules.
+    assert!(related[&OCCURRENCE].contains(&NAME), "{related:?}");
+
+    let schema = provider.calc_schema().unwrap().unwrap();
+    let remote_notes = schema.table_of(REMOTE_NOTES).unwrap().id;
+    assert_ne!(remote_notes, schema.table_of(REMOTE).unwrap().id);
+    let on_layout = |write: om_data::ScriptWrite| om_data::ScriptWrite { layout, ..write };
+    // The window's commit of a related Notes record and of Root's own
+    // related record, with the layout's own record.
+    provider.begin_record_commit().unwrap();
+    let note = provider
+        .write_record(&on_layout(related_write(
+            Some(remote_notes),
+            None,
+            &[(fixture::BODY, "Typed")],
+        )))
+        .unwrap();
+    provider
+        .write_record(&on_layout(related_write(
+            Some(TABLE),
+            Some(1),
+            &[(NAME, "Root row")],
+        )))
+        .unwrap();
+    provider.commit_record_session(false).unwrap();
+    let mut peer = host.open(RELATED);
+    let page = peer.records(fixture::NOTES_LAYOUT as u32, 0, 10).unwrap();
+    let body = page.fields.iter().position(|f| f.name == "Body").unwrap();
+    let stored = page.records.iter().find(|r| r.id == note.id).unwrap();
+    assert_eq!(stored.values[body].as_deref(), Some("Typed"));
+    peer.close();
+    assert_eq!(rows_of(&host, ROOT)[0].1, "Root row");
+    assert_eq!(commits_to(&host, OTHER), 0);
     provider.close();
 }
 
@@ -8069,7 +8213,7 @@ fn a_routed_row_carries_its_windows_record_number() {
     assert!(refused.message.contains(number), "{refused:?}");
     let written = provider
         .write_record(&om_data::ScriptWrite {
-            record_number: Some(3),
+            record_number: Some(om_data::rules::RecordNumber::Window(3)),
             ..row()
         })
         .unwrap();
@@ -8225,9 +8369,9 @@ fn a_previewed_portal_row_stores_the_values_its_preview_showed() {
     let schema = provider.calc_schema().unwrap().unwrap();
     let remote = schema.table_of(REMOTE).unwrap().id;
     let row = || related_write(Some(remote), None, &[(JOB_KEY, "7")]);
-    let named = |id, record_number| om_data::ScriptWrite {
+    let named = |id, record_number: Option<u64>| om_data::ScriptWrite {
         prepared: Some(id),
-        record_number,
+        record_number: record_number.map(om_data::rules::RecordNumber::Window),
         ..row()
     };
     let stored = |host: &Host, file: &str, id: i64| {
@@ -8336,7 +8480,7 @@ fn a_previewed_portal_row_stores_the_values_its_preview_showed() {
     // not given the preview's 3.
     let before = written();
     let numbered = om_data::ScriptWrite {
-        record_number: Some(3),
+        record_number: Some(om_data::rules::RecordNumber::Window(3)),
         ..row()
     };
     let numbered = provider.preview_new_record(&numbered).unwrap().unwrap();
@@ -8627,7 +8771,7 @@ fn a_new_record_of_another_files_layout_stores_the_values_its_preview_showed() {
     let new = |name: &str, record_number| om_data::ScriptWrite {
         layout,
         cells: [(NAME, Some(name.to_owned()))].into(),
-        record_number: Some(record_number),
+        record_number: Some(om_data::rules::RecordNumber::Window(record_number)),
         ..Default::default()
     };
     let named = |write: om_data::ScriptWrite, id| om_data::ScriptWrite {
@@ -9359,6 +9503,8 @@ fn create_through_related(provider: &mut NativeProvider) -> Result<Option<String
             privilege_set: None,
             record_number: None,
             prepared: None,
+            single_field_step: false,
+            assignments: None,
         })
         .map_err(|e| e.message)?;
     let page = provider.records(layout, 0, 10).unwrap();

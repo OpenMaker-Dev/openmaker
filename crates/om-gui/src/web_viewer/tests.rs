@@ -13,6 +13,11 @@ use super::*;
 struct Recorded {
     commands: Vec<String>,
     events: Vec<Event>,
+    frames: Vec<PageFrame>,
+    unavailable: bool,
+    /// Commands the backend cannot send (too long for its page host).
+    refused: bool,
+    copied: Option<String>,
     started: usize,
 }
 
@@ -24,6 +29,8 @@ fn number(parent: NativeParent) -> u64 {
         NativeParent::X11(window) => window,
         #[cfg(all(feature = "web-viewer", target_os = "macos"))]
         NativeParent::AppKit(number) => number.unsigned_abs() as u64,
+        #[cfg(all(feature = "web-viewer", target_os = "linux"))]
+        NativeParent::Composited => 0,
     }
 }
 
@@ -46,17 +53,19 @@ impl Backend for Recording {
             geometry.frame, geometry.content
         ));
     }
-    fn navigate(&mut self, view: u64, _generation: u64, navigation: Navigation) {
-        self.0
-            .borrow_mut()
+    fn navigate(&mut self, view: u64, _generation: u64, navigation: Navigation) -> bool {
+        let mut recorded = self.0.borrow_mut();
+        recorded
             .commands
             .push(format!("navigate {view} {navigation:?}"));
+        !recorded.refused
     }
-    fn evaluate(&mut self, view: u64, call: u64, script: String) {
-        self.0
-            .borrow_mut()
+    fn evaluate(&mut self, view: u64, call: u64, script: String) -> bool {
+        let mut recorded = self.0.borrow_mut();
+        recorded
             .commands
             .push(format!("evaluate {view} {call} {script}"));
+        !recorded.refused
     }
     fn destroy(&mut self, view: u64) {
         self.0.borrow_mut().commands.push(format!("destroy {view}"));
@@ -70,6 +79,21 @@ impl Backend for Recording {
     }
     fn poll(&mut self) -> Vec<Event> {
         std::mem::take(&mut self.0.borrow_mut().events)
+    }
+    fn frames(&mut self) -> Vec<PageFrame> {
+        std::mem::take(&mut self.0.borrow_mut().frames)
+    }
+    fn available(&mut self) -> bool {
+        !self.0.borrow().unavailable
+    }
+    fn copied(&mut self) -> Option<String> {
+        self.0.borrow_mut().copied.take()
+    }
+    fn input(&mut self, view: u64, input: PageInput) {
+        self.0
+            .borrow_mut()
+            .commands
+            .push(format!("input {view} {input:?}"));
     }
 }
 
@@ -106,6 +130,9 @@ fn placement(address: Option<&str>) -> Placement {
         record: None,
         current: true,
         zoom: 1.0,
+        input: Vec::new(),
+        hovered: false,
+        focus: None,
     }
 }
 
@@ -154,6 +181,22 @@ fn perform(function: &str, parameters: &[&str]) -> Command {
         function: function.into(),
         parameters: parameters.iter().map(|p| p.to_string()).collect(),
     }
+}
+
+/// A file's object bounds can be anything finite: the view's geometry
+/// stays bounded instead of overflowing, and no native view is made for
+/// it (#953's review).
+#[test]
+fn a_view_of_hostile_bounds_gets_bounded_geometry() {
+    let window = Rect::from_min_max(pos2(0.0, 0.0), pos2(800.0, 600.0));
+    let huge = Rect::from_min_max(pos2(-3e38, -3e38), pos2(3e38, 3e38));
+    let geometry = Geometry::of(huge, window, 2.0, 1.0);
+    assert_eq!(geometry.frame, [0, 0, 1600, 1200]);
+    assert_eq!(
+        geometry.content,
+        [-16_777_216, -16_777_216, 33_554_432, 33_554_432]
+    );
+    assert!(!geometry.fits(), "no native view is made that large");
 }
 
 #[test]
@@ -245,6 +288,287 @@ fn a_view_follows_its_object_until_the_object_is_no_longer_painted() {
     viewers.reconcile(&ctx, &moved);
     assert_eq!(commands(&recorded), ["destroy 3"]);
     assert_eq!(viewers.len(), 0);
+}
+
+/// A painted page (`composited`) gets the pointer's input Browse noted over
+/// it and hears the pointer leave; a press on it keeps the keyboard there,
+/// and a press elsewhere in the window takes it back.
+#[test]
+fn a_painted_page_gets_the_pointer_input_over_it() {
+    let (mut viewers, recorded) = viewers();
+    let ctx = egui::Context::default();
+    let page = placement(Some("about:blank"));
+    viewers.reconcile(&ctx, &frame(std::slice::from_ref(&page), &[]));
+    commands(&recorded);
+    let press = PageInput::Button {
+        x: 5.0,
+        y: 6.0,
+        button: 0,
+        pressed: true,
+    };
+    let over = Placement {
+        hovered: true,
+        input: vec![press.clone()],
+        ..page.clone()
+    };
+    let mut pressed = frame(std::slice::from_ref(&over), &[]);
+    pressed.pressed = true;
+    viewers.reconcile(&ctx, &pressed);
+    assert_eq!(commands(&recorded), [format!("input 1 {press:?}")]);
+    let mut elsewhere = frame(std::slice::from_ref(&page), &[]);
+    elsewhere.pressed = true;
+    viewers.reconcile(&ctx, &elsewhere);
+    assert_eq!(
+        commands(&recorded),
+        ["input 1 Leave", "release focus to 4194305"]
+    );
+}
+
+/// Once the backend can no longer draw pages (the Wayland backend's page
+/// host ended), Set Web Viewer and Perform JavaScript fail as unavailable
+/// commands, error 3, rather than seem to work; so does a Set Web Viewer
+/// the backend could not send (an address too long for the page host).
+#[test]
+fn steps_on_a_backend_that_ended_fail_as_unavailable() {
+    let (mut viewers, recorded) = viewers();
+    let ctx = egui::Context::default();
+    viewers.reconcile(&ctx, &frame(&[placement(Some("about:blank"))], &[]));
+    recorded.borrow_mut().unavailable = true;
+    viewers.command(1, &window(), set_url("https://example.com/"));
+    viewers.command(2, &window(), perform("show", &[]));
+    let answers: Vec<Outcome> = viewers.poll();
+    assert_eq!(
+        answers,
+        [1, 2].map(|prompt| Outcome::Answer {
+            prompt,
+            result: Err(UNAVAILABLE),
+        })
+    );
+    {
+        let mut recorded = recorded.borrow_mut();
+        recorded.unavailable = false;
+        recorded.refused = true;
+    }
+    viewers.command(3, &window(), set_url("https://example.com/"));
+    let answers: Vec<Outcome> = viewers.poll();
+    assert_eq!(
+        answers,
+        [Outcome::Answer {
+            prompt: 3,
+            result: Err(UNAVAILABLE),
+        }]
+    );
+}
+
+/// A page a press gave the keyboard takes the window's keys, as event
+/// codes with the modifiers held, and its input method's text; egui's Copy
+/// is a copy in the page; nothing of it is left for the window's own widgets.
+#[test]
+fn a_painted_page_with_the_keyboard_takes_the_window_keys() {
+    let (mut viewers, recorded) = viewers();
+    let ctx = egui::Context::default();
+    let page = placement(Some("about:blank"));
+    viewers.reconcile(&ctx, &frame(std::slice::from_ref(&page), &[]));
+    let pressed = Placement {
+        hovered: true,
+        input: vec![PageInput::Button {
+            x: 1.0,
+            y: 1.0,
+            button: 0,
+            pressed: true,
+        }],
+        ..page.clone()
+    };
+    viewers.reconcile(&ctx, &frame(std::slice::from_ref(&pressed), &[]));
+    commands(&recorded);
+    let shift = egui::Modifiers::SHIFT;
+    let events = vec![
+        egui::Event::Key {
+            key: egui::Key::A,
+            physical_key: Some(egui::Key::A),
+            pressed: true,
+            repeat: false,
+            modifiers: shift,
+        },
+        egui::Event::Text("A".into()),
+        egui::Event::Ime(egui::ImeEvent::Commit("日本".into())),
+        egui::Event::Copy,
+        egui::Event::Paste("pasted".into()),
+    ];
+    let mut left = None;
+    let mut output = ctx.run_ui(
+        egui::RawInput {
+            events,
+            ..Default::default()
+        },
+        |ui| {
+            assert!(viewers.take_keys(ui.ctx(), 1));
+            left = Some(ui.input(|i| i.events.len()));
+        },
+    );
+    output.textures_delta.clear();
+    assert_eq!(left, Some(0));
+    let held = |held: &[u32]| format!("{held:?}");
+    assert_eq!(
+        commands(&recorded),
+        [
+            format!(
+                "input 1 Key {{ code: 30, pressed: true, held: {} }}",
+                held(&[42])
+            ),
+            "input 1 Commit(\"日本\")".to_owned(),
+            // Copy: Ctrl and the page keymap's c, which the display finds.
+            "input 1 Edit { cut: false }".to_owned(),
+            "input 1 Paste(\"pasted\")".to_owned(),
+            format!(
+                "input 1 Key {{ code: 42, pressed: false, held: {} }}",
+                held(&[])
+            ),
+        ]
+    );
+    // The window losing the keyboard lets go of every key the page holds
+    // (their releases go to another window).
+    // Also a key pressed in the same frame, before the window lost it:
+    // the page hears the press, then lets go of it.
+    let pressed = egui::Event::Key {
+        key: egui::Key::B,
+        physical_key: Some(egui::Key::B),
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let mut output = ctx.run_ui(
+        egui::RawInput {
+            events: vec![pressed, egui::Event::WindowFocused(false)],
+            ..Default::default()
+        },
+        |ui| {
+            assert!(viewers.take_keys(ui.ctx(), 1));
+        },
+    );
+    output.textures_delta.clear();
+    let sent = commands(&recorded);
+    assert_eq!(
+        sent.iter().take(2).collect::<Vec<_>>(),
+        [
+            &format!(
+                "input 1 Key {{ code: 48, pressed: true, held: {} }}",
+                held(&[])
+            ),
+            &"input 1 Unfocused".to_owned(),
+        ]
+    );
+    // Another window's frame takes nothing.
+    assert!(!viewers.take_keys(&ctx, 2));
+}
+
+/// A Tab in the frame after a press in a page goes to the page: egui reads
+/// it before the page's widget holds the focus (its lock applies only from
+/// the frame after), and `take_keys` gives the focus back before any of
+/// the window's widgets is drawn.
+#[test]
+fn the_first_tab_after_a_press_in_a_page_leaves_egui_focus_with_it() {
+    let (mut viewers, _recorded) = viewers();
+    let ctx = egui::Context::default();
+    let page_id = egui::Id::unique("the page");
+    let page = placement(Some("about:blank"));
+    let pressed = Placement {
+        hovered: true,
+        focus: Some(page_id),
+        input: vec![PageInput::Button {
+            x: 1.0,
+            y: 1.0,
+            button: 0,
+            pressed: true,
+        }],
+        ..page.clone()
+    };
+    let draw = |ui: &mut egui::Ui| {
+        let rect = egui::Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(100.0, 50.0));
+        ui.interact(rect, page_id, egui::Sense::click_and_drag());
+        // A control drawn after the page, which a Tab would focus.
+        let _ = ui.button("next");
+    };
+    viewers.reconcile(&ctx, &frame(std::slice::from_ref(&page), &[]));
+    let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+        viewers.reconcile(ui.ctx(), &frame(std::slice::from_ref(&pressed), &[]));
+        draw(ui);
+    });
+    output.textures_delta.clear();
+    let tab = egui::Event::Key {
+        key: egui::Key::Tab,
+        physical_key: Some(egui::Key::Tab),
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let mut output = ctx.run_ui(
+        egui::RawInput {
+            events: vec![tab],
+            ..Default::default()
+        },
+        |ui| {
+            assert!(viewers.take_keys(ui.ctx(), 1));
+            draw(ui);
+        },
+    );
+    output.textures_delta.clear();
+    assert_eq!(ctx.memory(|m| m.focused()), Some(page_id));
+}
+
+/// What the pointer is over in a painted page sets the cursor Browse shows
+/// over it, and what the page copies is the app's clipboard's.
+#[test]
+fn a_painted_page_sets_its_cursor_and_copies_to_the_app() {
+    let (mut viewers, recorded) = viewers();
+    let ctx = egui::Context::default();
+    let page = placement(Some("about:blank"));
+    viewers.reconcile(&ctx, &frame(std::slice::from_ref(&page), &[]));
+    recorded.borrow_mut().frames.push(PageFrame {
+        view: 1,
+        size: [2, 2],
+        rgba: vec![255; 16],
+    });
+    recorded.borrow_mut().events.push(Event::Cursor {
+        view: 1,
+        cursor: PageCursor::Pointer,
+    });
+    recorded.borrow_mut().copied = Some("copied".into());
+    viewers.frames(&ctx);
+    viewers.poll();
+    let pages = viewers.pages(1, UUID, 3, 5, Some(9));
+    assert_eq!(pages.first().map(|p| p.cursor), Some(PageCursor::Pointer));
+    let copied = ctx.output(|o| {
+        o.commands
+            .iter()
+            .any(|c| *c == egui::OutputCommand::CopyText("copied".into()))
+    });
+    assert!(copied);
+}
+
+/// A painted page's newest frame is what Browse paints, until its view
+/// fails (its browser went away): then nothing of it is painted.
+#[test]
+fn a_painted_page_that_fails_is_no_longer_painted() {
+    let (mut viewers, recorded) = viewers();
+    let ctx = egui::Context::default();
+    let page = placement(Some("about:blank"));
+    viewers.reconcile(&ctx, &frame(std::slice::from_ref(&page), &[]));
+    recorded.borrow_mut().frames.push(PageFrame {
+        view: 1,
+        size: [2, 2],
+        rgba: vec![255; 16],
+    });
+    viewers.frames(&ctx);
+    let painted = |viewers: &WebViewers| viewers.pages(1, UUID, 3, 5, Some(9)).len();
+    assert_eq!(painted(&viewers), 1);
+    recorded.borrow_mut().events.push(Event::Failed {
+        view: 1,
+        generation: 0,
+        reason: "the page host ended".into(),
+    });
+    viewers.poll();
+    assert_eq!(painted(&viewers), 0);
 }
 
 #[test]
@@ -627,6 +951,32 @@ fn messages_and_calls_encode_text_safely() {
         url_for("https://example.com/#top", SCRIPTS),
         "https://example.com/#top"
     );
+}
+
+#[test]
+fn bridge_messages_wait_for_the_app_within_a_bound() {
+    let budget = MessageBudget::default();
+    let prefix = "openmaker-perform-script&s=a&p=";
+    let small = format!("{prefix}x");
+    // Too long or malformed: dropped, with nothing left counted.
+    assert!(!budget.admit(&format!("{prefix}{}", "x".repeat(MAX_MESSAGE))));
+    assert!(!budget.admit("openmaker-perform-script&x=1"));
+    // So many messages wait, and one the app polls makes room for one more.
+    for _ in 0..MESSAGE_ENTRIES {
+        assert!(budget.admit(&small));
+    }
+    assert!(!budget.admit(&small));
+    budget.release(&small);
+    assert!(budget.admit(&small));
+    for _ in 0..MESSAGE_ENTRIES {
+        budget.release(&small);
+    }
+    // So many bytes: two of the longest messages fill the budget.
+    let longest = format!("{prefix}{}", "x".repeat(MAX_MESSAGE - prefix.len()));
+    assert!(budget.admit(&longest) && budget.admit(&longest));
+    assert!(!budget.admit(&small));
+    budget.release(&longest);
+    assert!(budget.admit(&small));
 }
 
 #[test]

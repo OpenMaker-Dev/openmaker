@@ -11,7 +11,7 @@
 //! a record: lookups other than the exact-match form FileMaker Pro
 //! was seen to write (their related values are read by the host first,
 //! [`RecordPlan::read_lookups`]), entry from the previous record, unknown option
-//! or validation bits, repeating calculated fields, calculations that read
+//! or validation bits, most repeating calculations, calculations that read
 //! globals, summaries, unstored calculations or related fields,
 //! plug-in functions, custom functions that read fields, `Get` selectors
 //! that need a window, and cyclic dependencies. A calculation the host cannot
@@ -19,6 +19,15 @@
 //! field values; it does not send protocol requests or write records.
 //! Refusals carry the FileMaker error a script step reports
 //! ([`DataError::code`]).
+mod date_self;
+mod global_evaluate;
+mod global_text_input;
+mod global_text_self;
+mod named_auto_entry;
+pub use date_self::{check_related_date_self, scripted_date_self_clamp, typed_date_self_clamp};
+pub use global_evaluate::{global_evaluate_changes, global_evaluate_outputs};
+pub use global_text_input::global_text_input_changes;
+pub use global_text_self::{global_text_assignment, typed_text_self_default};
 pub mod recalc;
 pub mod schema;
 mod typing;
@@ -33,17 +42,18 @@ use om_calc::eval::{
 use om_calc::ops::{self, CompareOp};
 use om_calc::{Ctx, Date, Locale, Number, Time, Timestamp, Value, ValueType};
 use om_collate::DateOrder;
-use om_formula::{DecodeErrorKind, Expr, Formula, Key};
-use om_hbam::catalog::{DataType, FieldKind};
+use om_formula::{DecodeErrorKind, Expr, Formula, Key, Opcode};
+use om_hbam::catalog::{DataType, Field, FieldKind};
 use om_hbam::{EntryVariable, FieldOptions, KeyTree, Node, Table};
 
+use self::{global_text_input::GlobalTextInput, global_text_self::GlobalTextSelf};
 use crate::containers::{self, MemberInfo};
 use crate::meta::{ValueList, ValueSource};
 
 use crate::host::session::selector;
 use crate::host::{
-    stored_value, CalcSchema, CalcSource, FileCalc, FileHost, MemorySource, RecordValues,
-    SessionInfo,
+    stored_value, CalcSchema, CalcSource, FieldClass, FieldDef, FileCalc, FileHost, MemorySource,
+    RecordValues, SessionInfo,
 };
 use crate::DataError;
 
@@ -65,10 +75,12 @@ const AUTO_ENTRY_OPTIONS: u32 = 0x38f;
 /// A serial number generated when the record is committed, set instead of
 /// `0x2` (schema-path.md 5.9, E41).
 const SERIAL_ON_COMMIT: u32 = 0x200;
-/// The auto-entered values of which a field has one at most: a creation
-/// or modification value, a serial number on creation, a constant, a
-/// calculation, a serial number on commit (schema-path.md 5.9, E40).
+/// Auto-entry sources (schema-path.md 5.9, E40). The planner rejects
+/// multiple sources except for Creation Date with a calculated value.
 const AUTO_ENTRY_MODES: u32 = 0x20f;
+/// Auto-enter options measured on global Text fields (#987): a constant,
+/// a calculation or a serial generated on creation.
+const GLOBAL_AUTO_ENTRY_MODES: u32 = 0x00e;
 /// "Do not evaluate if all referenced fields are empty" is off.
 const ALWAYS_EVALUATE: u32 = 0x20;
 const GLOBAL: u32 = 0x1_0000;
@@ -89,6 +101,8 @@ const VALIDATE_MESSAGE: u32 = 0x80;
 const VALIDATE_VALUE_LIST: u32 = 0x100;
 const VALIDATE_MAX_CHARACTERS: u32 = 0x200;
 const VALIDATE_ALWAYS: u32 = 0x400;
+/// The validated Text match key measured on the first related create.
+pub const COPIED_UUID_KEY_VALIDATION: u32 = VALIDATE_ALWAYS | 0x1c;
 /// "Strict data type": numeric only, 4-digit year date, time of day (XML
 /// `<Strict>Numeric</Strict>`, `FourDigitYear`, `Time`).
 const VALIDATE_NUMERIC: u32 = 0x1000;
@@ -120,6 +134,7 @@ const SUPPORTED_VALIDATION: u32 = VALIDATE_BY_CALCULATION
 const FIELD_FORMULA: u64 = 5;
 const FIELD_VALUE_LIST: u64 = 0x07;
 const FIELD_LOOKUP: u64 = 0x08;
+const FIELD_LOOKUP_FALLBACK: u64 = 0x0b;
 const FIELD_CONSTANT: u64 = 0x0d;
 /// A child FileMaker Pro 26 left beside one lookup definition, `00000000`;
 /// its meaning is unknown (schema-path.md 5.5).
@@ -144,11 +159,12 @@ const RECORD_RULE_SELECTORS: [u8; 10] = [1, 2, 5, 16, 29, 31, 32, 63, 68, 101];
 /// auto-entered and validation formulas, which the writing client
 /// evaluates. A stored calculation, which a host recalculates with no
 /// operation, and a privilege set's record limit keep refusing them.
-const CONTEXT_SELECTORS: [u8; 4] = [
+const CONTEXT_SELECTORS: [u8; 5] = [
     selector::LAYOUT_NUMBER,
     selector::RECORD_NUMBER,
     selector::CURRENT_PRIVILEGE_SET_NAME,
     selector::CURRENT_HOST_TIMESTAMP,
+    selector::CURRENT_TIME_UTC_MILLISECONDS,
 ];
 
 /// Whether FileMaker leaves index language `language` untailored, so that
@@ -300,6 +316,9 @@ pub struct Entry<'a> {
     /// where an auto-entered value would replace an existing one (oracle
     /// x02).
     pub keep_written: bool,
+    /// Import mappings keep their assigned value even for a replacing
+    /// Number auto-entry formula that reads its proposed value with Self.
+    pub imported: bool,
     /// Cells this import maps when `changes` also contains earlier staged
     /// values. By default all cells in `changes` are explicitly set.
     pub mapped_cells: Option<&'a BTreeSet<u64>>,
@@ -313,6 +332,7 @@ impl Entry<'_> {
             skip_data_entry_validation,
             skip_auto_enter,
             keep_written: false,
+            imported: false,
             mapped_cells: None,
         }
     }
@@ -328,6 +348,7 @@ impl Entry<'_> {
             skip_data_entry_validation: true,
             skip_auto_enter: !auto_enter,
             keep_written: true,
+            imported: true,
             mapped_cells: None,
         }
     }
@@ -336,6 +357,15 @@ impl Entry<'_> {
     /// as written ([`Entry::keep_written`]).
     fn keeps(&self, changes: &BTreeMap<u64, Option<String>>, cell: u64) -> bool {
         self.keep_written && self.sets(changes, cell)
+    }
+
+    fn keeps_calculated(
+        &self,
+        changes: &BTreeMap<u64, Option<String>>,
+        cell: u64,
+        auto_enter_self: bool,
+    ) -> bool {
+        self.keeps(changes, cell) && (!auto_enter_self || self.imported)
     }
 
     fn sets(&self, changes: &BTreeMap<u64, Option<String>>, cell: u64) -> bool {
@@ -362,12 +392,199 @@ pub enum WriteLayout {
     Number(u64),
 }
 
+/// The source of a write's `Get ( RecordNumber )` answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecordNumber {
+    /// A window position for auto-entry or validation, such as an
+    /// unsorted portal creation row or a duplicate.
+    Window(u64),
+    /// The position at ordinary New Record in an unsorted window of a
+    /// local file. A stored Number calculation can also use this answer.
+    LocalNewRecord(u64),
+    /// Ordinary local New Record in a sorted found set. The held row
+    /// follows the current row before any later re-sort.
+    LocalSortedNewRecord { position: u64, after: u64 },
+    /// Local Set Field created the first match of a direct unsorted
+    /// relationship from a global Text key.
+    LocalFirstRelated,
+    /// The same creation with the measured replacing UUID key, supplied
+    /// by the relationship rather than generated by auto-entry.
+    LocalFirstRelatedUuid { key: u64 },
+}
+
+impl RecordNumber {
+    pub fn value(self) -> u64 {
+        match self {
+            Self::Window(number) | Self::LocalNewRecord(number) => number,
+            Self::LocalSortedNewRecord { position, .. } => position,
+            Self::LocalFirstRelated | Self::LocalFirstRelatedUuid { .. } => 1,
+        }
+    }
+}
+
+/// A stored Number calculation consisting of `Get ( RecordNumber )`.
+pub fn stores_record_number(field: &FieldDef) -> bool {
+    field.class == FieldClass::Calculation
+        && field.stored
+        && field.value_type == ValueType::Number
+        && field
+            .formula
+            .as_ref()
+            .is_some_and(|formula| matches!(formula.polish, Expr::Get(selector::RECORD_NUMBER)))
+}
+
+/// Number defaults measured on the first related record made by Set Field.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RelatedNumberSelf {
+    KeepIndexed,
+    Replace,
+}
+
+/// Recognize the exact definitions from the related Number Self trials.
+pub fn related_number_self(field: &FieldDef) -> Option<RelatedNumberSelf> {
+    if field.class != FieldClass::Data
+        || field.value_type != ValueType::Number
+        || field.global
+        || field.repetitions != 1
+        || field.validation_options != 0
+    {
+        return None;
+    }
+    let Some(Expr::Call {
+        op: Opcode::IF,
+        args,
+    }) = field.auto_enter.as_ref().map(|formula| &formula.polish)
+    else {
+        return None;
+    };
+    let [Expr::Call { op, args: tested }, Expr::Number(om_formula::Number::Decimal(zero)), fallback] =
+        args.as_slice()
+    else {
+        return None;
+    };
+    let self_value =
+        |expr: &Expr| matches!(expr, Expr::Call { op: Opcode::SELF, args } if args.is_empty());
+    let literal = |number: &om_formula::Decimal, whole| {
+        !number.negative
+            && number.whole.as_slice() == [whole]
+            && number.fraction.iter().all(|word| *word == 0)
+    };
+    if op.name() != Some("IsEmpty")
+        || !matches!(tested.as_slice(), [value] if self_value(value))
+        || !literal(zero, 0)
+    {
+        return None;
+    }
+    match (field.options, fallback) {
+        (0x8000_0008, value) if self_value(value) => Some(RelatedNumberSelf::KeepIndexed),
+        (
+            0x0000_0088,
+            Expr::Call {
+                op: Opcode::ADD,
+                args,
+            },
+        ) if matches!(args.as_slice(),
+                [value, Expr::Number(om_formula::Number::Decimal(one))]
+                if self_value(value) && literal(one, 1)) =>
+        {
+            Some(RelatedNumberSelf::Replace)
+        }
+        _ => None,
+    }
+}
+
+/// The UTC millisecond samples a new record's formulas have drawn. Clones
+/// identify the same creation so a preview and its commit replay the
+/// calls in their field's evaluation order.
+#[derive(Clone, Debug, Default)]
+pub struct CreationUtcClock(Arc<Mutex<BTreeMap<u64, Vec<Value>>>>);
+
+impl PartialEq for CreationUtcClock {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for CreationUtcClock {}
+
+impl CreationUtcClock {
+    fn sample(&self, field: u64, call: usize) -> Result<Value, om_calc::CalcError> {
+        // A loop or recursion cannot keep growing the record's sample
+        // log. Refuse large sequences rather than replay a partial one.
+        const MAX_CLOCK_CALLS: usize = 64;
+        if call >= MAX_CLOCK_CALLS {
+            return Err(om_calc::CalcError::NOT_SUPPORTED);
+        }
+        let mut by_field = self
+            .0
+            .lock()
+            .map_err(|_| om_calc::CalcError::NOT_SUPPORTED)?;
+        let samples = by_field.entry(field).or_default();
+        if let Some(value) = samples.get(call) {
+            return Ok(value.clone());
+        }
+        let value = crate::host::session::utc_milliseconds()?;
+        samples.push(value.clone());
+        Ok(value)
+    }
+}
+
+/// How much the writer can establish about the order of local edits.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WriteSequence {
+    /// A host, routed write, or other writer without a measured sequence.
+    #[default]
+    Unmeasured,
+    /// A write through a layout of the opened local file.
+    Local,
+    /// A single field-setting step on an otherwise unchanged local row.
+    SingleLocalFieldStep,
+}
+
+/// The owning local file's script variables at the start of a write.
+#[derive(Clone)]
+pub struct WriteFileVariables(Arc<Variables>);
+
+impl WriteFileVariables {
+    pub fn new(variables: Arc<Variables>) -> Self {
+        Self(variables)
+    }
+}
+
+impl std::fmt::Debug for WriteFileVariables {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WriteFileVariables").finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for WriteFileVariables {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.revision() == other.0.revision()
+    }
+}
+
+impl Eq for WriteFileVariables {}
+
+/// Local-session Text globals read from other tables by auto-entry.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct OtherGlobalValues(Arc<BTreeMap<(u64, u64), String>>);
+
+impl std::fmt::Debug for OtherGlobalValues {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OtherGlobalValues").finish_non_exhaustive()
+    }
+}
+
 /// What the operation making a write knows that its formulas may read
 /// ([`CONTEXT_SELECTORS`]). A value left out refuses a write whose
 /// evaluated formula reads it; it is never answered empty in its place.
 /// The operation supplies only what [`RecordPlan::context_reads`] names.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WriteContext {
+    /// Evidence for auto-entry whose result depends on entry order.
+    pub sequence: WriteSequence,
+    /// The local record draft's ordered direct Set Field assignments.
+    pub assignments: Option<crate::ScriptAssignments>,
     /// `Get ( LayoutNumber )`.
     pub layout: WriteLayout,
     /// `Get ( CurrentPrivilegeSetName )`: the session's current set, the
@@ -377,11 +594,17 @@ pub struct WriteContext {
     /// `Get ( CurrentHostTimestamp )`: the clock of the host serving the
     /// file, in the storage form of [`RecordEnvironment::timestamp`].
     pub host_timestamp: Option<String>,
-    /// `Get ( RecordNumber )` of the written record, as its window answers
-    /// it at the save (#1038): only where FileMaker's answer is known (a row
-    /// typed into an unsorted portal's creation row: its place among the
-    /// related records), never a position this planner infers.
-    pub record_number: Option<u64>,
+    /// `Get ( RecordNumber )` as the operation answers it. A stored
+    /// calculation requires [`RecordNumber::LocalNewRecord`].
+    pub record_number: Option<RecordNumber>,
+    /// The clock samples of a local New Record, retained by its preview.
+    pub creation_utc_clock: Option<CreationUtcClock>,
+    /// The local file's `$$` variables for directly reading a Text
+    /// auto-enter value. New Record's preview retains this snapshot.
+    pub file_variables: Option<WriteFileVariables>,
+    /// The local session's globals when the write started. A held new
+    /// record reuses its first snapshot through subsequent edits.
+    pub other_globals: Option<OtherGlobalValues>,
 }
 
 impl WriteContext {
@@ -591,6 +814,8 @@ pub struct Lookups {
     /// that reads them all ([`RelatedRead::whole`]); none when none is
     /// related.
     related: Arc<RelatedRecords>,
+    /// Session globals read by a formula from another table in the file.
+    other_globals: OtherGlobalValues,
     /// The record the reads were made for ([`Written`]).
     written: Written,
 }
@@ -725,8 +950,11 @@ pub(crate) struct Evaluation {
     related: Arc<RelatedRecords>,
     /// The session's global values ([`RecordEnvironment::globals`]).
     globals: Option<Arc<RecordValues>>,
+    creation_utc_clock: Option<CreationUtcClock>,
+    other_globals: OtherGlobalValues,
     /// `Get ( RecordNumber )` ([`WriteContext::record_number`]).
-    record_number: Option<u64>,
+    record_number: Option<RecordNumber>,
+    file_variables: Option<WriteFileVariables>,
     /// [`RecordEnvironment::related_needs`].
     related_needs: Option<Arc<RelatedNeeds>>,
     /// The written record ([`Lookups::written`]) and its stored row, empty
@@ -806,6 +1034,7 @@ impl RecordEnvironment {
             .filter(|selector| match *selector {
                 selector::LAYOUT_NUMBER => context.layout == WriteLayout::Unknown,
                 selector::RECORD_NUMBER => context.record_number.is_none(),
+                selector::CURRENT_TIME_UTC_MILLISECONDS => context.creation_utc_clock.is_none(),
                 selector::CURRENT_PRIVILEGE_SET_NAME => context.privilege_set.is_none(),
                 _ => host_now.is_none(),
             })
@@ -835,7 +1064,13 @@ impl RecordEnvironment {
             limits: self.limits,
             related: self.lookups.related.clone(),
             globals: self.globals.clone(),
+            other_globals: context
+                .other_globals
+                .clone()
+                .unwrap_or_else(|| self.lookups.other_globals.clone()),
             record_number: context.record_number,
+            creation_utc_clock: context.creation_utc_clock.clone(),
+            file_variables: context.file_variables.clone(),
             related_needs: self.related_needs.clone(),
             written: self.lookups.written,
             stored: BTreeMap::new(),
@@ -966,8 +1201,33 @@ pub struct RecordPlan {
     table: u64,
     fields: BTreeMap<u64, PlannedField>,
     evaluation_order: Vec<u64>,
+    /// (auto-entered result, equality key, inequality key, entry mode).
+    grouped_self_joins: BTreeSet<(u64, u64, u64, GroupedAutoEntry)>,
+    /// Plain fields whose text would be evaluated by global auto-entry.
+    /// This plan supports only creation where these fields start empty.
+    blank_evaluate_inputs: BTreeSet<u64>,
     /// The file's calculation schema with this table's current fields.
     schema: Arc<CalcSchema>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AutoEntrySelf {
+    Unused,
+    ProposedNumber,
+    ProposedText,
+    ProposedDate,
+    Unsupported,
+}
+
+impl AutoEntrySelf {
+    fn proposed_type(self) -> Option<ValueType> {
+        match self {
+            Self::ProposedNumber => Some(ValueType::Number),
+            Self::ProposedText => Some(ValueType::Text),
+            Self::ProposedDate => Some(ValueType::Date),
+            Self::Unused | Self::Unsupported => None,
+        }
+    }
 }
 
 struct PlannedField {
@@ -977,6 +1237,19 @@ struct PlannedField {
     editable: bool,
     /// A stored calculation or an auto-enter calculation.
     expression: Option<Expression>,
+    /// Direct input naming a field for the measured local GetField helper.
+    named_auto_entry: Option<u64>,
+    /// How this formula uses the field's proposed value.
+    auto_enter_self: AutoEntrySelf,
+    /// This local global's auto-entry reads Self.
+    global_text_self: GlobalTextSelf,
+    /// This local global's auto-entry reads an independent plain global.
+    global_text_input: Option<GlobalTextInput>,
+    /// Global formula text this output would evaluate on local New Record.
+    global_evaluate_input: Option<u64>,
+    /// Creation Date supplies the value on create. The calculation's
+    /// dependencies identify updates with an unmeasured result.
+    creation_date_with_calculation: bool,
     /// Auto-entered constant data (`0d`).
     constant: Option<String>,
     validation: Option<Expression>,
@@ -1015,6 +1288,10 @@ enum CustomMessage {
 }
 
 impl PlannedField {
+    fn auto_enters_global(&self) -> bool {
+        self.options.options & GLOBAL != 0 && self.options.options & GLOBAL_AUTO_ENTRY_MODES != 0
+    }
+
     /// The field's auto-entered or stored calculation and its validation
     /// calculation.
     fn formulas(&self) -> impl Iterator<Item = &Expression> {
@@ -1023,12 +1300,10 @@ impl PlannedField {
 }
 
 /// An auto-enter lookup the rules perform (auto-entry.md, Lookups): an
-/// exact match that copies nothing without one, the copied field's stored
-/// text as it is into a field of any type but a container (battery s43),
-/// from the first record,
-/// in the relationship's sort order when it has one, related through one
-/// relationship of `=` predicates on stored text fields, as FileMaker
-/// Pro 26 and FileMaker Server's script engine were seen to.
+/// lookup across one relationship of `=` predicates on stored Text fields.
+/// It uses the first match in the relationship's order or an optional
+/// fallback. Ordinary copies retain stored text (battery s43). The measured
+/// local Text-to-Date case converts it before the write.
 #[derive(Clone, Debug)]
 struct Lookup {
     /// The occurrence it starts from (of the field's table) and the one it
@@ -1039,21 +1314,26 @@ struct Lookup {
     copied: u64,
     /// "Don't copy contents if empty" off: an empty value is copied too.
     copy_empty: bool,
+    /// Value to copy when there is no matching record, including an empty value.
+    fallback: Option<String>,
     /// The field's table's match fields: a write changing one fires it.
     matches: Vec<u64>,
+    /// A local Date lookup converts the stored Text it copies.
+    text_to_date: bool,
 }
 
-/// A lookup definition `08` for "if no exact match: do not copy"
-/// (schema-path.md 5.5): byte 0 `00` ("do not copy"), byte 1 "don't copy
-/// contents if empty" (`00` on, `01` off), then three fixed-size key
-/// buffers, each a key string's length, the key and padding: the occurrence
+/// A lookup definition `08` (schema-path.md 5.5): byte 0 `00` ("do not
+/// copy") or `03` ("use" the fallback from `0b`, empty when absent),
+/// byte 1 "don't copy contents if empty" (`00` on, `01` off), then three
+/// fixed-size key buffers, each a key string's length, the key and padding:
+/// the occurrence
 /// looked up from (6 bytes), the field copied (7), a byte `01` whose
 /// meaning is unknown, and the starting occurrence (6), 22 bytes in all.
 /// The padding is whatever the writer left there (`00`, `7f`, `5e` and
 /// others, which change no setting FileMaker Pro's dialog shows), so any
 /// value is read; every other byte must be as stated, and each key minimally
 /// encoded within its buffer. Anything else is `None`.
-fn exact_lookup(bytes: &[u8]) -> Option<Lookup> {
+fn exact_lookup(bytes: &[u8], fallback: Option<String>) -> Option<Lookup> {
     fn expect(bytes: &[u8], at: &mut usize, expected: &[u8]) -> Option<()> {
         let end = at.checked_add(expected.len())?;
         (bytes.get(*at..end)? == expected).then(|| *at = end)
@@ -1068,8 +1348,12 @@ fn exact_lookup(bytes: &[u8]) -> Option<Lookup> {
         (Key::from_id(id) == key).then(|| *at += size)?;
         Some(id)
     }
-    let mut at = 0;
-    expect(bytes, &mut at, &[0])?;
+    let fallback = match bytes.first()? {
+        0 => None,
+        3 => Some(fallback?),
+        _ => return None,
+    };
+    let mut at = 1;
     let copy_empty = match *bytes.get(at)? {
         0 => false,
         1 => true,
@@ -1085,24 +1369,51 @@ fn exact_lookup(bytes: &[u8]) -> Option<Lookup> {
         to,
         copied,
         copy_empty,
+        fallback,
         matches: Vec::new(),
+        text_to_date: false,
     })
 }
 
-/// Whether a lookup copying a value of type `from` into a field of type
-/// `into` gives what FileMaker gives (auto-entry.md, Lookups, battery s43):
-/// the stored text as it is. Both hosts read text, numbers and dates with
-/// their stored text (`Value::NumberText`, `Value::DateText`); a time or
-/// timestamp is read as its value, and text that is no date reads in a
-/// date field as text in calculations, where FileMaker reads an invalid
-/// date. So text, numbers and dates go into text and number fields, and a
-/// date field takes dates only.
+/// The ordinary stored-text copy (auto-entry.md, Lookups, battery s43).
+/// Both hosts retain the stored text of Text, Number and Date. The local
+/// Text-to-Date conversion is a separate case in `lookup_matches`.
 fn typed_copy(from: ValueType, into: DataType) -> bool {
     let read = matches!(from, ValueType::Text | ValueType::Number | ValueType::Date);
     read && match into {
         DataType::Text | DataType::Number => true,
         DataType::Date => from == ValueType::Date,
         _ => false,
+    }
+}
+
+/// Local Date lookups accept the measured slash-separated input forms.
+/// Keep malformed digit-free ASCII text only where the invalid index key
+/// is known. Leave other input forms to a native comparison.
+fn text_lookup_date(value: String, cx: &Ctx) -> Option<String> {
+    let slash_date = value
+        .split_once('/')
+        .and_then(|(month, rest)| rest.split_once('/').map(|(day, year)| (month, day, year)))
+        .is_some_and(|(month, day, year)| {
+            (1..=2).contains(&month.len())
+                && (1..=2).contains(&day.len())
+                && matches!(year.len(), 2 | 4)
+                && [month, day, year]
+                    .iter()
+                    .all(|part| part.bytes().all(|byte| byte.is_ascii_digit()))
+        });
+    match typing::entered(DataType::Date, &value, cx) {
+        Ok(date) if slash_date && om_collate::date_key(&date, cx.locale.date_order).is_some() => {
+            Some(date)
+        }
+        Err(_)
+            if value.bytes().all(|byte| {
+                byte.is_ascii() && !byte.is_ascii_control() && !byte.is_ascii_digit()
+            }) =>
+        {
+            Some(value)
+        }
+        _ => None,
     }
 }
 
@@ -1113,8 +1424,9 @@ fn lookup_matches(
     table: u64,
     fields: &BTreeMap<u64, PlannedField>,
     lookup: &Lookup,
-    into: DataType,
-) -> Result<Vec<u64>, &'static str> {
+    field: &PlannedField,
+    local: bool,
+) -> Result<(Vec<u64>, bool), &'static str> {
     use crate::host::{FieldClass, FieldDef};
     use crate::meta::JoinOp;
     // A stored value of one repetition, as the related record holds it.
@@ -1143,9 +1455,24 @@ fn lookup_matches(
     let copied = to_table
         .fields
         .get(&lookup.copied)
-        .filter(|def| stored(def))
-        .map(|def| def.value_type);
-    if !copied.is_some_and(|ty| typed_copy(ty, into)) {
+        .filter(|def| stored(def));
+    let locale = &schema.locale;
+    let text_to_date = local
+        && !schema.locale_unreadable
+        && locale.language == om_calc::Language::English
+        && locale.date_order == om_calc::locale::DateOrder::MonthDayYear
+        && locale.date_separator == '/'
+        && schema.table_context(to.table).is_none()
+        && field.data_type == DataType::Date
+        && field.options.field_kind == 1
+        && field.options.options == 0x8000_0400
+        && field.options.validation_options == 0
+        && field.options.max_repetitions == 1
+        && lookup.fallback.is_none()
+        && !lookup.copy_empty
+        && copied
+            .is_some_and(|def| def.class == FieldClass::Data && def.value_type == ValueType::Text);
+    if !text_to_date && !copied.is_some_and(|def| typed_copy(def.value_type, field.data_type)) {
         return Err(
             "lookups need a stored text, number or date field of one repetition, copied into a \
              text or number field, or a date into a date field.",
@@ -1171,15 +1498,20 @@ fn lookup_matches(
     }
     let mut matches = Vec::new();
     for predicate in &hop.predicates {
-        // Plain text, a supported stored calculation, or a parent's
-        // auto-entered UUID. Calculated keys are demanded after evaluation.
+        // Plain Text and calculated Text stored in the row. An auto-entry
+        // calculation may depend on this row but cannot read a relationship.
         let ours = fields.get(&predicate.left).is_some_and(|f| {
             f.data_type == DataType::Text
                 && f.options.max_repetitions == 1
-                && (f.stored_calculation() && f.in_row() && f.expression.is_some()
+                && f.in_row()
+                && (f.stored_calculation() && f.expression.is_some()
                     || f.options.field_kind == 1
                         && (f.options.options & !(INDEX_OPTIONS | BOOKKEEPING_OPTIONS) == 0
-                            || f.fresh_key()))
+                            || f.fresh_key()
+                            || f.options.auto_entry_calculation()
+                                && f.expression.as_ref().is_some_and(|expression| {
+                                    expression.related.is_empty() && expression.whole.is_empty()
+                                })))
         });
         if !ours
             || !to_table
@@ -1188,13 +1520,24 @@ fn lookup_matches(
                 .is_some_and(stored_text)
         {
             return Err(
-                "lookups need stored text match fields: supported stored calculations, plain fields \
-                 without auto-entry, or keys auto-entered as Get ( UUID ).",
+                "lookups need stored Text match fields: plain fields or supported calculated keys.",
             );
         }
         matches.push(predicate.left);
     }
-    Ok(matches)
+    if text_to_date
+        && (hop.sorted()
+            || !matches!(hop.predicates.as_slice(), [predicate]
+            if fields[&predicate.left].options.field_kind == 1
+                && fields[&predicate.left].options.options & !(INDEX_OPTIONS | BOOKKEEPING_OPTIONS) == 0
+            && to_table.fields.get(&predicate.right).is_some_and(|def| {
+                def.class == FieldClass::Data
+                    && def.options & !(INDEX_OPTIONS | BOOKKEEPING_OPTIONS) == 0
+            })))
+    {
+        return Err("Text-to-Date lookups need one unsorted equality on plain Text keys.");
+    }
+    Ok((matches, text_to_date))
 }
 
 /// The record a write's lookup reads its related records from: the
@@ -1235,7 +1578,7 @@ impl LookupSource<'_> {
     }
 
     /// `table`'s records, the related table's narrowed by the value index
-    /// of its first match field.
+    /// of the first equality predicate.
     fn narrowed(&self, table: u64) -> Result<Arc<[u64]>, om_calc::CalcError> {
         self.check()?;
         let all = self.inner.records(table)?;
@@ -1570,6 +1913,22 @@ impl PlannedField {
         self.options.validation_options & VALIDATE_ALWAYS != 0
     }
 
+    /// A direct `$$` read by the measured Text auto-enter form (#1037).
+    fn auto_entry_file_variable(&self) -> Option<&str> {
+        if self.options.field_kind != 1
+            || self.options.max_repetitions != 1
+            || !self.in_row()
+            || self.data_type != DataType::Text
+            || !self.options.auto_entry_calculation()
+        {
+            return None;
+        }
+        match &self.expression.as_ref()?.formula.polish {
+            Expr::Variable(name) if name.starts_with("$$") => Some(name),
+            _ => None,
+        }
+    }
+
     /// Whether the rules FileMaker checks as a value is entered (maximum
     /// characters, strict data types, range, value list) apply to `entry`:
     /// a script's Set Field is checked only against a field validated
@@ -1633,6 +1992,45 @@ impl PlannedField {
         options & CALCULATED != 0 && options & !ALLOWED == 0 && self.generated_uuid()
     }
 
+    /// The measured replacing Number calculation reads only the first
+    /// peer's value of the very field being entered (auto-entry.md).
+    fn measured_group_flag(&self, (occurrence, read): (u64, u64), field: u64) -> bool {
+        use om_formula::{Decimal, Number, Opcode};
+        if read != field
+            || self.data_type != DataType::Number
+            || self.options.field_kind != 1
+            || self.options.max_repetitions != 1
+            || self.options.options & !(INDEX_OPTIONS | BOOKKEEPING_OPTIONS) != 0xa8
+        {
+            return false;
+        }
+        let Some(Expr::Call {
+            op: Opcode::IF,
+            args,
+        }) = self.expression.as_ref().map(|e| &e.formula.polish)
+        else {
+            return false;
+        };
+        let [Expr::Call {
+            op: Opcode::EQUAL,
+            args,
+        }, Expr::Number(yes), Expr::Number(no)] = args.as_slice()
+        else {
+            return false;
+        };
+        let [Expr::Field(peer), Expr::Number(expected)] = args.as_slice() else {
+            return false;
+        };
+        let zero = Decimal::parse_literal("0").map(Number::Decimal);
+        let one = Decimal::parse_literal("1").map(Number::Decimal);
+        peer.occurrence.id() == Some(occurrence)
+            && peer.field.id() == Some(read)
+            && peer.repetition == 1
+            && Some(yes) == zero.as_ref()
+            && Some(no) == one.as_ref()
+            && Some(expected) == one.as_ref()
+    }
+
     /// The value is `Get ( UUID )`, which uniqueness checks as a UUID.
     fn generated_uuid(&self) -> bool {
         self.expression
@@ -1670,6 +2068,60 @@ pub fn cell_of(field: u64, repetition: u32) -> Option<u64> {
     }
 }
 
+/// The measured repeating auto-entry form: a bare reference to a plain
+/// Container's matching repetition, with no other inputs (auto-entry.md).
+fn repeating_container_filename(
+    table: &Table,
+    target: &Field,
+    options: &FieldOptions,
+    expression: &Expression,
+) -> bool {
+    if target.kind != FieldKind::Normal
+        || target.data_type != DataType::Text
+        || !matches!(options.max_repetitions, 4 | 24 | 25)
+        || options.options & !(INDEX_OPTIONS | BOOKKEEPING_OPTIONS) != 0x88
+        || options.validation_options != 0
+    {
+        return false;
+    }
+    // Opcode 3500 is GetContainerAttribute (calc-encoding.md).
+    let Expr::Call {
+        op: Opcode(3500),
+        args,
+    } = &expression.formula.polish
+    else {
+        return false;
+    };
+    let [Expr::Field(source), Expr::Text(attribute)] = args.as_slice() else {
+        return false;
+    };
+    if source.flags != 0
+        || source.repetition != 1
+        || source.occurrence.id().is_none()
+        || source.occurrence.id() != expression.formula.occurrence()
+        || !attribute.value.eq_ignore_ascii_case("filename")
+    {
+        return false;
+    }
+    let Some(id) = source.field.id() else {
+        return false;
+    };
+    if expression.dependencies.len() != 1 || !expression.dependencies.contains(&id) {
+        return false;
+    }
+    table.fields.iter().any(|field| {
+        field.id == id
+            && field.kind == FieldKind::Normal
+            && field.data_type == DataType::Container
+            && field.decoded_options().is_some_and(|source| {
+                source.max_repetitions == options.max_repetitions
+                    // The added embedded variants were measured without validation.
+                    && (source.max_repetitions == 24 || source.validation_options == 0)
+                    && (source.options == 0 || source.pending_embedded_container_transfer())
+            })
+    })
+}
+
 /// Whether a value of another record may not be what that record's commit
 /// stores ([`RecordPlan::pending_row`], #1063): by its table, its record,
 /// and its field. With no record (`None`), whether that field is unknown
@@ -1698,12 +2150,16 @@ struct Computed {
 struct Expression {
     formula: Arc<Formula>,
     dependencies: BTreeSet<u64>,
+    stored_evaluate: Option<StoredEvaluate>,
     /// The fields of other occurrences it reads, (occurrence, field): an
     /// auto-entered or validation formula's related fields, read through
     /// one relationship from its context on its first record, or on every
     /// one for [`Self::whole`] (auto-entry.md, "Calculations over related
     /// fields").
     related: BTreeSet<(u64, u64)>,
+    /// Readable global fields by base table and field id, separate from
+    /// relationships. Only the local same-file auto-enter case is planned.
+    other_globals: BTreeSet<(u64, u64)>,
     /// The occurrences of which it reads every related record: a related
     /// field passed where a field is required, to `Max`, `Count`, `List`,
     /// `Last`, `GetNthRecord` and the other aggregates (#1036), rather than
@@ -1722,6 +2178,14 @@ struct Expression {
     /// clock or a UUID in one makes this formula's value change when it is
     /// evaluated again, as one of its own would.
     through_formulas: Vec<Arc<Formula>>,
+}
+
+/// A stored Evaluate reads the fields in its compiled expression, but
+/// recalculates only when a listed field or the expression source changes.
+#[derive(Clone, Debug)]
+struct StoredEvaluate {
+    triggers: BTreeSet<u64>,
+    source: Option<u64>,
 }
 
 /// How a formula reads one related occurrence.
@@ -1769,12 +2233,21 @@ pub fn user_editable(field: &om_hbam::Field) -> bool {
         && !options.auto_entry_editing_prohibited()
 }
 
+fn supports_creation_time_text(locale: &Locale) -> bool {
+    locale.twelve_hour
+        && !locale.pad_hour
+        && !locale.am_pm_before
+        && locale.time_separator == ':'
+        && locale.am == " AM"
+        && locale.pm == " PM"
+}
+
 impl RecordPlan {
     /// The rules of `table` from its definitions in `tree` alone (no other
     /// tables, occurrences or custom functions).
     #[cfg(test)]
     pub fn from_schema(table: &Table, tree: &KeyTree<'_>) -> Result<Self, DataError> {
-        Self::plan(table, tree, None)
+        Self::plan(table, tree, None, false, false, None)
     }
 
     /// The rules of `table` from its current definitions in `tree`, within
@@ -1785,13 +2258,32 @@ impl RecordPlan {
         tree: &KeyTree<'_>,
         file: &CalcSchema,
     ) -> Result<Self, DataError> {
-        Self::plan(table, tree, Some(file))
+        Self::plan(table, tree, Some(file), false, false, None)
+    }
+
+    /// The desktop's provider handles the session-global side of New
+    /// Record explicitly; the other planner callers only write rows.
+    /// `local` permits the stored calculations that need a desktop file
+    /// and Text creation time in its measured system format.
+    pub fn from_desktop_file_schema(
+        table: &Table,
+        tree: &KeyTree<'_>,
+        file: &CalcSchema,
+        local: bool,
+    ) -> Result<Self, DataError> {
+        static SYSTEM: std::sync::LazyLock<Option<Locale>> =
+            std::sync::LazyLock::new(crate::new_file::configured_system_locale);
+        let system = if local { SYSTEM.as_ref() } else { None };
+        Self::plan(table, tree, Some(file), true, local, system)
     }
 
     fn plan(
         table: &Table,
         tree: &KeyTree<'_>,
         file: Option<&CalcSchema>,
+        global_defaults: bool,
+        local: bool,
+        system: Option<&Locale>,
     ) -> Result<Self, DataError> {
         let mut schema = file
             .cloned()
@@ -1803,6 +2295,8 @@ impl RecordPlan {
         // check in language 0 is then refused, not keyed in English.
         let own_language = schema.file_language();
         let mut fields = BTreeMap::new();
+        let mut blank_evaluate_inputs = BTreeSet::new();
+        let mut blank_evaluate_outputs = BTreeSet::new();
         let mut contexts = BTreeSet::new();
         // The table's unstored calculations a formula of the table may read
         // (`UnstoredGraph`), or why one cannot be evaluated for a write.
@@ -1829,6 +2323,15 @@ impl RecordPlan {
             let unstored =
                 kind == FieldKind::Calculation && (options.options & UNSTORED != 0 || global);
             let auto_calculation = options.auto_entry_calculation();
+            // FileMaker used the creation date at New Record even with
+            // calculation replacement on. The test had editing allowed.
+            let creation_date_with_calculation = !global
+                && field.data_type == DataType::Date
+                && options.max_repetitions == 1
+                && options.options & AUTO_ENTRY_MODES == 0x9
+                && options.options & ALWAYS_EVALUATE == 0
+                && !options.auto_entry_editing_prohibited()
+                && options.auto_entry_variable() == Some(EntryVariable::CreationDate);
             let looked_up = options.options & LOOKUP != 0;
             let allowed = match kind {
                 // An unstored calculation is computed when read, and
@@ -1842,10 +2345,30 @@ impl RecordPlan {
                 // `0x80` (auto-entry.md, Index bits), cannot change a
                 // write and are not. A stored calculation's all are.
                 FieldKind::Calculation if options.options & UNSTORED != 0 => !LOOKUP,
+                // The measured local Number and Text conversions kept
+                // the replacement bit and followed the ordinary stored
+                // calculation rules (#1133).
+                FieldKind::Calculation
+                    if local
+                        && options.validation_options == 0
+                        && options.max_repetitions == 1
+                        && matches!(
+                            (field.data_type, options.options),
+                            (DataType::Number | DataType::Text, 0x8000_0080)
+                                | (DataType::Text, 0xc000_0080)
+                        ) =>
+                {
+                    options.options
+                }
                 FieldKind::Calculation => {
                     INDEX_OPTIONS | BOOKKEEPING_OPTIONS | ALWAYS_EVALUATE | UNSTORED
                 }
                 FieldKind::Summary => INDEX_OPTIONS | BOOKKEEPING_OPTIONS,
+                // While this container's transfer is pending, other cells
+                // may be written without touching its payload or definition.
+                FieldKind::Normal if local && options.pending_embedded_container_transfer() => {
+                    options.options
+                }
                 // A lookup alone: with other auto-entry its order is unmeasured.
                 // Furigana leaves a normal field's table writable: a change
                 // of its value alone is refused (`refuse_unwritable_changes`).
@@ -1855,6 +2378,7 @@ impl RecordPlan {
                         | BOOKKEEPING_OPTIONS
                         | AUTO_ENTRY_OPTIONS
                         | ALWAYS_EVALUATE
+                        | GLOBAL
                         | FURIGANA
                 }
                 _ => INDEX_OPTIONS | BOOKKEEPING_OPTIONS | AUTO_ENTRY_OPTIONS | GLOBAL | FURIGANA,
@@ -1862,7 +2386,25 @@ impl RecordPlan {
             if options.options & !allowed != 0 {
                 return Err(error("unsupported field options."));
             }
-            if global && options.options & AUTO_ENTRY_OPTIONS & !0x100 != 0 {
+            // Disabling calculated auto-entry can leave the replacement
+            // bit and the old calculation on a local global Text field.
+            let inactive_global_replacement = local
+                && kind == FieldKind::Normal
+                && field.data_type == DataType::Text
+                && options.options == 0x0001_0080
+                && options.max_repetitions == 1
+                && options.validation_options == 0;
+            let auto_enters_global = global
+                && options.options & AUTO_ENTRY_OPTIONS & !0x100 != 0
+                && !inactive_global_replacement;
+            if auto_enters_global
+                && (!global_defaults
+                    || options.options & AUTO_ENTRY_MODES & !GLOBAL_AUTO_ENTRY_MODES != 0
+                    || options.options & GLOBAL_AUTO_ENTRY_MODES == 0
+                    || field.data_type != DataType::Text
+                    || options.max_repetitions != 1
+                    || options.validation_options & !VALIDATE_ALWAYS != 0)
+            {
                 return Err(error("auto-entry into a global field is unsupported."));
             }
             if options.validation_options & !SUPPORTED_VALIDATION != 0 {
@@ -1916,8 +2458,23 @@ impl RecordPlan {
                     None => true,
                     Some(n) => n.assembled().is_some_and(|b| *b == [0u8; 4]),
                 };
+                let fallback =
+                    if definition.first() == Some(&3) && field.data_type == DataType::Text {
+                        Some(
+                            match field_node.and_then(|n| n.get(FIELD_LOOKUP_FALLBACK)) {
+                                // FileMaker omits the member when the fallback box is blank.
+                                None => String::new(),
+                                Some(node) => node
+                                    .text()
+                                    .and_then(Result::ok)
+                                    .ok_or_else(|| error("lookup fallback is unreadable."))?,
+                            },
+                        )
+                    } else {
+                        None
+                    };
                 Some(
-                    exact_lookup(&definition)
+                    exact_lookup(&definition, fallback)
                         .filter(|_| seen)
                         .ok_or_else(|| error("unsupported lookup options."))?,
                 )
@@ -1925,19 +2482,30 @@ impl RecordPlan {
                 None
             };
             let constant = if options.auto_entry_constant() {
-                Some(
-                    field_node
-                        .and_then(|n| n.get(FIELD_CONSTANT))
-                        .and_then(|n| n.text())
-                        .and_then(Result::ok)
-                        .ok_or_else(|| error("auto-entered constant data is missing."))?,
-                )
+                match field_node.and_then(|n| n.get(FIELD_CONSTANT)) {
+                    Some(node) => Some(
+                        node.text()
+                            .and_then(Result::ok)
+                            .ok_or_else(|| error("auto-entered constant data is unreadable."))?,
+                    ),
+                    // FileMaker leaves out member 0d when Data is checked
+                    // with blank Text. There is no value to add to the row.
+                    None if local
+                        && kind == FieldKind::Normal
+                        && field.data_type == DataType::Text
+                        && options.max_repetitions == 1
+                        && options.validation_options == 0
+                        && matches!(options.options, 0x0000_0004 | 0xa000_0004) =>
+                    {
+                        None
+                    }
+                    None => return Err(error("auto-entered constant data is missing.")),
+                }
             } else {
                 None
             };
-            // An auto-entered or validation formula may read related fields
-            // (`related`); a stored calculation over one is unstored.
-            let formula_at = |key: u64, related: bool| -> Result<Expression, DataError> {
+            let mut global_evaluate_input = None;
+            let mut formula_at = |key: u64, usage: FormulaUse| -> Result<Expression, DataError> {
                 let formula = field_node.and_then(|node| node.get(key));
                 let context = formula
                     .and_then(|node| node.get(4))
@@ -1947,8 +2515,58 @@ impl RecordPlan {
                     .and_then(|node| node.get(6))
                     .and_then(|n| n.assembled())
                     .ok_or_else(|| error("calculation code is missing."))?;
-                parse_code_with(&code, &context, related).map_err(|e| error(&e))
+                let polish = decode_rule_code(&code).map_err(|e| error(&e))?;
+                if key == FIELD_FORMULA
+                    && local
+                    && kind == FieldKind::Normal
+                    && field.data_type == DataType::Text
+                    && matches!(options.options, 0x0001_0008 | 0x0001_0088)
+                    && options.validation_options == 0
+                    && options.max_repetitions == 1
+                {
+                    if let Some((input, global, blank)) =
+                        global_evaluate::classify(table, &context, &polish)
+                    {
+                        if global {
+                            let local_occurrence = Key(context.to_vec())
+                                .id()
+                                .and_then(|occurrence| schema.table_of(occurrence))
+                                .is_some_and(|source| source.id == table.id);
+                            if !local_occurrence {
+                                return Err(error(
+                                    "Global Evaluate input requires this table's occurrence.",
+                                ));
+                            }
+                            global_evaluate_input = Some(input);
+                        } else {
+                            blank_evaluate_inputs.insert(input);
+                        }
+                        blank_evaluate_outputs.insert(field.id);
+                        return analyze_rule(blank.clone(), &context, usage).map_err(|e| error(&e));
+                    }
+                }
+                if key == FIELD_FORMULA
+                    && kind == FieldKind::Calculation
+                    && field.data_type == DataType::Text
+                    && matches!(&polish, Expr::Evaluate { .. })
+                {
+                    let parsed = if matches!(usage, FormulaUse::LocalStoredText)
+                        && matches!(&polish, Expr::Evaluate { args, .. } if args.len() > 1)
+                    {
+                        parse_stored_evaluate(polish, &context, table, &schema, &options)
+                    } else {
+                        Err(DYNAMIC_REFERENCES.into())
+                    };
+                    return parsed.map_err(|reason| {
+                        DataError::with_code(
+                            error::UNAVAILABLE,
+                            format!("Field {}: {reason}", field.name),
+                        )
+                    });
+                }
+                analyze_rule(polish, &context, usage).map_err(|e| error(&e))
             };
+            let mut global_text_input = None;
             let computed = (kind == FieldKind::Calculation && !unstored) || auto_calculation;
             let expression = if computed {
                 if field.data_type == DataType::Container
@@ -1958,17 +2576,128 @@ impl RecordPlan {
                         "only text, number, date and time calculation results are supported.",
                     ));
                 }
-                if options.max_repetitions != 1 {
+                let usage = if auto_calculation {
+                    FormulaUse::Options
+                } else if field.data_type == DataType::Number {
+                    FormulaUse::StoredNumber
+                } else if local && field.data_type == DataType::Text {
+                    FormulaUse::LocalStoredText
+                } else {
+                    FormulaUse::RecordOnly
+                };
+                let formula = formula_at(FIELD_FORMULA, usage)?;
+                if options.max_repetitions != 1
+                    && !(local && repeating_container_filename(table, field, &options, &formula))
+                {
                     return Err(error(
                         "repeating calculated fields are not supported for native writes.",
                     ));
                 }
-                Some(formula_at(FIELD_FORMULA, auto_calculation)?)
+                if matches!(usage, FormulaUse::StoredNumber)
+                    && matches!(formula.formula.polish, Expr::Get(selector::RECORD_NUMBER))
+                    && !local
+                {
+                    return Err(DataError::with_code(
+                        error::UNAVAILABLE,
+                        format!(
+                            "Field {}: a stored record number requires a local desktop file.",
+                            field.name
+                        ),
+                    ));
+                }
+                if auto_enters_global
+                    && (!formula.dependencies.is_empty() || !formula.related.is_empty())
+                {
+                    global_text_input = local
+                        .then(|| {
+                            global_text_input::classify(table, &schema, field, &formula.formula)
+                        })
+                        .flatten();
+                    if global_text_input.is_none() {
+                        return Err(error(
+                            "auto-entry into a global that reads fields is unsupported.",
+                        ));
+                    }
+                }
+                Some(formula)
             } else {
                 None
             };
+            let named_auto_entry = if local
+                && kind == FieldKind::Normal
+                && field.data_type == DataType::Text
+                && matches!(options.options, 0x28 | 0xa8)
+                && options.validation_options == 0
+                && options.max_repetitions == 1
+            {
+                expression.as_ref().and_then(|expression| {
+                    named_auto_entry::classify(
+                        &schema,
+                        table,
+                        &expression.formula.context.as_ref()?.0,
+                        &expression.formula.polish,
+                    )
+                })
+            } else {
+                None
+            };
+            let mut auto_enter_self = AutoEntrySelf::Unused;
+            if let Some(formula) = expression.as_ref().filter(|_| !global) {
+                let mut uses_self = false;
+                let mut other_inputs = false;
+                walk(&formula.formula.polish, &mut |node| match node {
+                    Expr::Call {
+                        op: om_formula::Opcode::SELF,
+                        ..
+                    } => uses_self = true,
+                    Expr::Get(_) | Expr::Variable(_) | Expr::CustomCall { .. } => {
+                        other_inputs = true
+                    }
+                    _ => {}
+                });
+                let options = options.options & !(INDEX_OPTIONS | BOOKKEEPING_OPTIONS);
+                if uses_self {
+                    let measured = local
+                        && kind == FieldKind::Normal
+                        && field.data_type == DataType::Number
+                        && matches!(options, 0x08 | 0x88 | 0xa8)
+                        && formula.dependencies.is_empty()
+                        && formula.related.is_empty()
+                        && !other_inputs;
+                    auto_enter_self = if measured {
+                        AutoEntrySelf::ProposedNumber
+                    } else if local
+                        && kind == FieldKind::Normal
+                        && typed_text_self_default(&def).is_some()
+                    {
+                        AutoEntrySelf::ProposedText
+                    } else if local
+                        && !schema.locale_unreadable
+                        && date_self::supported(&def, &schema.locale)
+                    {
+                        AutoEntrySelf::ProposedDate
+                    } else {
+                        AutoEntrySelf::Unsupported
+                    };
+                }
+            }
+            let global_text_self = if auto_enters_global {
+                expression
+                    .as_ref()
+                    .map(|formula| {
+                        global_text_self::classify(
+                            &def,
+                            Some(&options),
+                            &formula.formula.polish,
+                            local,
+                        )
+                    })
+                    .unwrap_or_default()
+            } else {
+                GlobalTextSelf::Unused
+            };
             let validation = if options.validation_options & VALIDATE_BY_CALCULATION != 0 {
-                Some(formula_at(FIELD_VALIDATION, true)?)
+                Some(formula_at(FIELD_VALIDATION, FormulaUse::Options)?)
             } else {
                 None
             };
@@ -1982,7 +2711,7 @@ impl RecordPlan {
                 } else if options.max_repetitions != 1 {
                     Err(format!("Field {} repeats.", field.name))
                 } else {
-                    formula_at(FIELD_FORMULA, false).map_err(|e| e.to_string())
+                    formula_at(FIELD_FORMULA, FormulaUse::RecordOnly).map_err(|e| e.to_string())
                 };
                 unstored_formulas.insert(field.id, readable);
             }
@@ -2004,12 +2733,25 @@ impl RecordPlan {
                     _ => DataType::Text,
                 };
                 if field.data_type != expected {
-                    return Err(error(
-                        "auto-entry variable storage conversion is unsupported.",
-                    ));
+                    // Both time formats matched in the local native check.
+                    // The provider gives the formula the file's clock text.
+                    let text_creation_time = local
+                        && !schema.locale_unreadable
+                        && variable == EntryVariable::CreationTime
+                        && field.data_type == DataType::Text
+                        && options.max_repetitions == 1
+                        && supports_creation_time_text(&schema.locale)
+                        && system.is_some_and(supports_creation_time_text);
+                    if !text_creation_time {
+                        return Err(error(
+                            "auto-entry variable storage conversion is unsupported.",
+                        ));
+                    }
                 }
             }
-            if (options.options & AUTO_ENTRY_MODES).count_ones() > 1 {
+            if (options.options & AUTO_ENTRY_MODES).count_ones() > 1
+                && !creation_date_with_calculation
+            {
                 return Err(error("multiple auto-entry modes are unsupported."));
             }
             if options.validation_unique() || options.validation_options & VALIDATE_EXISTING != 0 {
@@ -2036,11 +2778,27 @@ impl RecordPlan {
                     .and_then(Result::ok)
                     .unwrap_or_default()
             };
+            // In the measured local definition, membership was selected
+            // but no list reference was stored. FileMaker accepted typed
+            // values without prompting and kept the field's bytes intact.
+            let absent_list = local
+                && kind == FieldKind::Normal
+                && field.data_type == DataType::Text
+                && options.options == 0
+                && options.validation_options == VALIDATE_VALUE_LIST
+                && options.max_repetitions == 1
+                && field_node.is_some_and(|node| node.get(FIELD_VALUE_LIST).is_none());
             let range = (options.validation_options & VALIDATE_RANGE != 0)
                 .then(|| (text_at(FIELD_RANGE_FROM), text_at(FIELD_RANGE_TO)));
-            let list = if options.validation_options & VALIDATE_VALUE_LIST != 0 {
+            let list = if options.validation_options & VALIDATE_VALUE_LIST != 0 && !absent_list {
+                let defer_dangling = local
+                    && kind == FieldKind::Normal
+                    && field.data_type == DataType::Text
+                    && options.options == 0
+                    && options.validation_options == (VALIDATE_VALUE_LIST | 0x4)
+                    && options.max_repetitions == 1;
                 Some(
-                    list_rule(tree, field_node, schema.value_lists())
+                    list_rule(tree, field_node, schema.value_lists(), defer_dangling)
                         .map_err(|reason| error(&reason))?,
                 )
             } else {
@@ -2080,7 +2838,7 @@ impl RecordPlan {
             } else if options.validation_options & VALIDATE_MESSAGE_CALCULATION != 0 {
                 // A message the rules cannot evaluate leaves the table
                 // writable: only the refusal's wording is at stake.
-                let formula = formula_at(FIELD_MESSAGE_FORMULA, false)
+                let formula = formula_at(FIELD_MESSAGE_FORMULA, FormulaUse::RecordOnly)
                     .ok()
                     .filter(|e| {
                         check_custom_functions(
@@ -2110,25 +2868,46 @@ impl RecordPlan {
                     .and_then(Result::ok)
                     .map(CustomMessage::Text)
             };
-            fields.insert(
-                field.id,
-                PlannedField {
-                    name: field.name.clone(),
-                    options,
-                    data_type: field.data_type,
-                    editable,
-                    expression,
-                    constant,
-                    validation,
-                    message,
-                    range,
-                    list,
-                    serial,
-                    lookup,
-                    unkeyed_index,
-                    furigana,
-                },
-            );
+            let planned = PlannedField {
+                name: field.name.clone(),
+                options,
+                data_type: field.data_type,
+                editable,
+                expression,
+                named_auto_entry,
+                auto_enter_self,
+                global_text_self,
+                global_text_input,
+                global_evaluate_input,
+                creation_date_with_calculation,
+                constant,
+                validation,
+                message,
+                range,
+                list,
+                serial,
+                lookup,
+                unkeyed_index,
+                furigana,
+            };
+            // The rule evaluator otherwise sees an empty script-variable
+            // map and can turn a missing input into a plausible saved value.
+            if auto_calculation
+                && !(local && planned.auto_entry_file_variable().is_some())
+                && planned
+                    .expression
+                    .as_ref()
+                    .is_some_and(|expression| reads_script_variable(&expression.formula.polish))
+            {
+                return Err(DataError::with_code(
+                    error::UNAVAILABLE,
+                    format!(
+                        "Field {}: script variables in this auto-enter calculation are unsupported.",
+                        field.name
+                    ),
+                ));
+            }
+            fields.insert(field.id, planned);
         }
         // A lookup follows the file's relationships from its own table.
         let looked_up: Vec<u64> = fields
@@ -2139,10 +2918,28 @@ impl RecordPlan {
         for id in looked_up {
             let field = &fields[&id];
             let lookup = field.lookup.as_ref().expect("a lookup");
-            let matches = lookup_matches(&schema, table.id, &fields, lookup, field.data_type)
-                .map_err(|reason| DataError::new(format!("Field {}: {reason}", field.name)))?;
+            let (matches, text_to_date) =
+                lookup_matches(&schema, table.id, &fields, lookup, field, local)
+                    .map_err(|reason| DataError::new(format!("Field {}: {reason}", field.name)))?;
+            // Creation skips mode-0 lookups when it generates a replacing UUID.
+            // Whether FileMaker applies a fallback in this case is unmeasured.
+            if lookup.fallback.is_some()
+                && matches.iter().any(|key| {
+                    let field = &fields[key];
+                    field.fresh_key() && field.options.calculation_replaces_existing()
+                })
+            {
+                return Err(DataError::with_code(
+                    error::UNAVAILABLE,
+                    format!(
+                        "Field {}: a lookup fallback with a replacing Get ( UUID ) key is unsupported.",
+                        field.name
+                    ),
+                ));
+            }
             if let Some(lookup) = fields.get_mut(&id).and_then(|f| f.lookup.as_mut()) {
                 lookup.matches = matches;
+                lookup.text_to_date = text_to_date;
             }
         }
         // A formula over related fields reads one relationship from its
@@ -2154,11 +2951,13 @@ impl RecordPlan {
             .filter(|(_, f)| f.formulas().any(|e| !e.related.is_empty()))
             .map(|(id, _)| *id)
             .collect();
+        let mut grouped_self_joins = BTreeSet::new();
         for id in reading {
             let field = &fields[&id];
             // Only the auto-entered formula's own reads evaluate it again;
             // a validation calculation's are checked at the write.
             let mut matches = BTreeSet::new();
+            let mut global_refs = BTreeMap::new();
             for expression in field.formulas() {
                 let context = expression.formula.occurrence().unwrap_or_default();
                 let own = field
@@ -2166,16 +2965,63 @@ impl RecordPlan {
                     .as_ref()
                     .is_some_and(|e| std::ptr::eq(e, expression));
                 for (occurrence, read) in &expression.related {
-                    let hop = related_hop(&schema, &fields, context, *occurrence, *read).map_err(
-                        |reason| DataError::new(format!("Field {}: {reason}", field.name)),
-                    )?;
+                    // Claris documents that a global field is readable
+                    // from an unrelated table occurrence in the same file.
+                    let local_auto_enter = local
+                        && own
+                        && field.in_row()
+                        && field.data_type == DataType::Text
+                        && field.options.max_repetitions == 1
+                        && field.options.auto_entry_calculation()
+                        && !expression.whole.contains(occurrence);
+                    let target = schema.table_of(*occurrence).filter(|target| {
+                        local_auto_enter
+                            && target.id != table.id
+                            && schema.table_file(target.id) == schema.table_file(table.id)
+                            && schema.path(context, *occurrence).is_none()
+                            && target.fields.get(read).is_some_and(|def| {
+                                def.class == crate::host::FieldClass::Data
+                                    && def.global
+                                    && def.stored
+                                    && def.repetitions == 1
+                                    && def.value_type == ValueType::Text
+                            })
+                    });
+                    if let Some(target) = target {
+                        global_refs.insert((*occurrence, *read), (target.id, *read));
+                        continue;
+                    }
+                    let grouped = if !own || field.stored_calculation() {
+                        None
+                    } else if field.measured_group_flag((*occurrence, *read), id) {
+                        Some(GroupedAutoEntry::Replace)
+                    } else if !field.options.calculation_replaces_existing()
+                        && expression.uses.get(occurrence).is_some_and(|uses| {
+                            uses.first && !uses.placed && uses.aggregated.is_empty()
+                        })
+                    {
+                        Some(GroupedAutoEntry::Keep)
+                    } else {
+                        None
+                    };
+                    let hop = related_hop(&schema, &fields, context, (*occurrence, *read), grouped)
+                        .map_err(|reason| {
+                            DataError::new(format!("Field {}: {reason}", field.name))
+                        })?;
+                    if let Some((group, key, mode)) = hop.grouped_keys {
+                        grouped_self_joins.insert((id, group, key, mode));
+                    }
                     if own {
-                        matches.extend(hop);
+                        matches.extend(hop.match_fields);
                     }
                 }
             }
             if let Some(expression) = fields.get_mut(&id).and_then(|f| f.expression.as_mut()) {
                 expression.dependencies.extend(matches);
+                expression
+                    .related
+                    .retain(|read| !global_refs.contains_key(read));
+                expression.other_globals.extend(global_refs.into_values());
             }
         }
         // The records read are scanned again by the repetition 1 of each
@@ -2248,14 +3094,32 @@ impl RecordPlan {
                 // How many times it reads each field, counted once a
                 // dependency is an unstored calculation.
                 let mut counts = None;
-                check_custom_functions(
-                    &schema,
-                    &expression.formula.polish,
-                    !calculation,
-                    false,
-                    &mut BTreeSet::new(),
-                )
-                .map_err(|reason| DataError::new(format!("Field {}: {reason}", field.name)))?;
+                if !own || field.named_auto_entry.is_none() {
+                    check_custom_functions(
+                        &schema,
+                        &expression.formula.polish,
+                        !calculation,
+                        false,
+                        &mut BTreeSet::new(),
+                    )
+                    .map_err(|reason| DataError::new(format!("Field {}: {reason}", field.name)))?;
+                }
+                if context_selectors(&schema, &expression.formula.polish)
+                    .contains(&selector::CURRENT_TIME_UTC_MILLISECONDS)
+                    && !(local
+                        && own
+                        && !calculation
+                        && !field.auto_enters_global()
+                        && matches!(field.data_type, DataType::Text | DataType::Number))
+                {
+                    return Err(DataError::with_code(
+                        error::UNAVAILABLE,
+                        format!(
+                            "Field {}: Get ( CurrentTimeUTCMilliseconds ) requires local Text or Number auto-entry.",
+                            field.name
+                        ),
+                    ));
+                }
                 for dependency in &expression.dependencies {
                     let Some(referenced) = fields.get(dependency) else {
                         return Err(DataError::new(format!(
@@ -2380,10 +3244,31 @@ impl RecordPlan {
             }
         }
         let evaluation_order = evaluation_order(&fields)?;
+        if !blank_evaluate_outputs.is_empty()
+            && fields
+                .values()
+                .flat_map(PlannedField::formulas)
+                .any(|formula| {
+                    !formula.dependencies.is_disjoint(&blank_evaluate_outputs)
+                        || formula.related.iter().any(|(occurrence, field)| {
+                            blank_evaluate_outputs.contains(field)
+                                && schema
+                                    .table_of(*occurrence)
+                                    .is_some_and(|t| t.id == table.id)
+                        })
+                })
+        {
+            return Err(DataError::with_code(
+                error::UNAVAILABLE,
+                "A record rule that reads a global with Evaluate auto-entry is unsupported.",
+            ));
+        }
         Ok(Self {
             table: table.id,
             fields,
             evaluation_order,
+            grouped_self_joins,
+            blank_evaluate_inputs,
             schema: Arc::new(schema),
         })
     }
@@ -2397,6 +3282,108 @@ impl RecordPlan {
     /// The base table the rules are of.
     pub fn table(&self) -> u64 {
         self.table
+    }
+
+    /// These values belong to the file's globals, outside the new record.
+    pub fn has_global_auto_entry(&self, entry: Entry) -> bool {
+        !entry.skip_auto_enter && self.fields.values().any(PlannedField::auto_enters_global)
+    }
+
+    /// Prepare the constant and calculated defaults, and the serial fields
+    /// for which New Record must take a value. A calculated default with
+    /// replacement off keeps a nonempty global. Without `allow_nonempty`,
+    /// a nonempty global refuses the creation before any serial is reserved.
+    pub fn new_record_globals(
+        &self,
+        entry: Entry,
+        globals: &RecordValues,
+        environment: &RecordEnvironment,
+        allow_nonempty: bool,
+    ) -> Result<(crate::GlobalChanges, Vec<Serial>), DataError> {
+        let mut values = crate::GlobalChanges::new();
+        let mut serials = Vec::new();
+        if entry.skip_auto_enter {
+            return Ok((values, serials));
+        }
+        let session = environment.session();
+        let mut remaining = session.calculation_budget();
+        let row = BTreeMap::new();
+        for (&id, field) in &self.fields {
+            if !field.auto_enters_global() {
+                continue;
+            }
+            let existing = globals.get(id, 1);
+            let nonempty = existing.is_some_and(|value| !value.is_empty());
+            if nonempty && !allow_nonempty {
+                return Err(DataError::with_code(
+                    error::UNAVAILABLE,
+                    format!(
+                        "Field {}: auto-entry into a nonempty global requires New Record in a local file.",
+                        field.name
+                    ),
+                ));
+            }
+            if let Some(input) = field.global_evaluate_input {
+                if !allow_nonempty {
+                    return Err(DataError::with_code(
+                        error::UNAVAILABLE,
+                        "Global Evaluate auto-entry requires local New Record.",
+                    ));
+                }
+                let input_empty = globals.get(input, 1).is_none_or(Value::is_empty);
+                if global_evaluate::clears_output(
+                    id,
+                    field.options.calculation_replaces_existing(),
+                    globals,
+                    input_empty,
+                )? {
+                    values.insert((id, 1), String::new());
+                }
+            } else if let Some(input) = field.global_text_input {
+                if !allow_nonempty {
+                    return Err(DataError::with_code(
+                        error::UNAVAILABLE,
+                        format!(
+                            "Field {}: global Text auto-entry from another global requires local New Record.",
+                            field.name
+                        ),
+                    ));
+                }
+                values.insert(
+                    (id, 1),
+                    input.result_from_session(globals.get(input.source, 1))?,
+                );
+            } else if let Some(serial) = field.serial {
+                serials.push(serial);
+            } else if let Some(value) = &field.constant {
+                values.insert((id, 1), value.clone());
+            } else if let Some(expression) = &field.expression {
+                if nonempty && !field.options.calculation_replaces_existing() {
+                    continue;
+                }
+                let value = match field.global_text_self {
+                    GlobalTextSelf::Supported if allow_nonempty => self
+                        .run(
+                            id,
+                            expression,
+                            &row,
+                            &session,
+                            Some(existing.cloned().unwrap_or_else(|| Value::text(""))),
+                            Some(ValueType::Text),
+                            InRepetition::Calculation(1),
+                            &mut remaining,
+                        )
+                        .map(|(_, text)| text),
+                    GlobalTextSelf::Unused => {
+                        self.evaluate_repetition(id, 1, expression, &row, &session, &mut remaining)
+                    }
+                    _ => return Err(global_text_self::unavailable(&field.name)),
+                }
+                .map_err(RunError::into_error)?;
+                values.insert((id, 1), value);
+            }
+        }
+        Ok((values, serials))
     }
 
     /// The serial number fields of a new record written by `entry`: each
@@ -2416,6 +3403,7 @@ impl RecordPlan {
         }
         self.fields
             .values()
+            .filter(|field| !field.auto_enters_global())
             .filter_map(|field| field.serial)
             .collect()
     }
@@ -2433,9 +3421,11 @@ impl RecordPlan {
 
     /// Whether a field of the table auto-enters a looked-up value.
     pub fn has_lookups(&self) -> bool {
-        self.fields
-            .values()
-            .any(|f| f.lookup.is_some() || f.formulas().any(|e| !e.related.is_empty()))
+        self.fields.values().any(|f| {
+            f.lookup.is_some()
+                || f.formulas()
+                    .any(|e| !e.related.is_empty() || !e.other_globals.is_empty())
+        })
     }
 
     /// The tables (of this file's schema) the write's lookups and related
@@ -2468,8 +3458,10 @@ impl RecordPlan {
         serials: &BTreeMap<u64, String>,
     ) -> Result<BTreeSet<u64>, DataError> {
         let (row, mut dirty) = self.written(existing, changes, entry)?;
+        let assigned_groups: BTreeSet<_> = self.replacing_groups_assigned(changes).collect();
         if mode == WriteMode::Update
             && dirty.is_empty()
+            && assigned_groups.is_empty()
             && !self.fields.iter().any(|(id, f)| {
                 f.lookup
                     .as_ref()
@@ -2508,8 +3500,12 @@ impl RecordPlan {
                 .as_ref()
                 .is_some_and(|lookup| self.fires(*id, lookup, mode, &dirty, changes, entry));
             let expression = field.expression.as_ref().is_some_and(|expression| {
-                (field.stored_calculation() || !entry.skip_auto_enter && !entry.keeps(changes, *id))
+                let uses_self = field.auto_enter_self != AutoEntrySelf::Unused;
+                let keeps = entry.keeps_calculated(changes, *id, uses_self);
+                (field.stored_calculation() || !entry.skip_auto_enter && !keeps)
                     && (mode == WriteMode::Create
+                        || assigned_groups.contains(id)
+                        || uses_self && changes.contains_key(id)
                         || expression.dependencies.iter().any(|d| dirty.contains(d)))
                     && (field.stored_calculation()
                         || field.options.calculation_replaces_existing()
@@ -2687,6 +3683,41 @@ impl RecordPlan {
         reads
     }
 
+    /// Read the local Text globals needed by this plan. An unreadable or
+    /// styled value is omitted so only an evaluation that reads it fails.
+    pub fn read_other_globals(
+        &self,
+        mut read: impl FnMut(u64) -> Option<Arc<RecordValues>>,
+    ) -> Option<OtherGlobalValues> {
+        let mut tables = BTreeMap::<u64, BTreeSet<u64>>::new();
+        for (table, field) in self
+            .fields
+            .values()
+            .flat_map(PlannedField::formulas)
+            .flat_map(|expression| expression.other_globals.iter().copied())
+        {
+            tables.entry(table).or_default().insert(field);
+        }
+        if tables.is_empty() {
+            return None;
+        }
+        let mut texts = BTreeMap::new();
+        for (table, fields) in tables {
+            let Some(values) = read(table) else {
+                continue;
+            };
+            for field in fields {
+                let text = match values.get(field, 1) {
+                    None => String::new(),
+                    Some(Value::Text(value)) if value.is_plain() => value.as_str().to_owned(),
+                    _ => continue,
+                };
+                texts.insert((table, field), text);
+            }
+        }
+        Some(OtherGlobalValues(Arc::new(texts)))
+    }
+
     /// What the lookups `entry`'s write fires copy (auto-entry.md,
     /// Lookups), read from `source`, the host's records: for each lookup
     /// one of whose match fields the write changes, the copied field on the
@@ -2734,6 +3765,9 @@ impl RecordPlan {
         if !self.has_lookups() {
             return Ok(lookups);
         }
+        lookups.other_globals = self
+            .read_other_globals(|table| source.globals(table).ok())
+            .unwrap_or_default();
         let (row, dirty) = self.written(existing, changes, entry)?;
         for (id, field) in &self.fields {
             let Some(lookup) = &field.lookup else {
@@ -2741,18 +3775,23 @@ impl RecordPlan {
             };
             // A final-key demand can come from a key recalculated by an
             // audit field, even when the original inputs did not fire it.
+            // Text-to-Date keys are plain fields and cannot be recalculated.
+            let final_key_needed =
+                !lookup.text_to_date && keyed.contains_key(&(lookup.from, lookup.to));
             if !self.lookup_allowed(*id, lookup, mode, changes, entry)
-                || !keyed.contains_key(&(lookup.from, lookup.to))
-                    && !self.fires(*id, lookup, mode, &dirty, changes, entry)
+                || !final_key_needed && !self.fires(*id, lookup, mode, &dirty, changes, entry)
             {
                 continue;
             }
             let keys = match keyed.get(&(lookup.from, lookup.to)) {
                 Some(keys) => keys.clone(),
-                None if lookup
-                    .matches
-                    .iter()
-                    .any(|m| self.fields[m].stored_calculation()) =>
+                // Wait for calculated keys to be evaluated. A caller may
+                // supply those final keys on its next read.
+                None if lookup.matches.iter().any(|m| {
+                    let field = &self.fields[m];
+                    field.stored_calculation()
+                        || field.options.auto_entry_calculation() && !field.fresh_key()
+                }) =>
                 {
                     continue
                 }
@@ -2761,6 +3800,8 @@ impl RecordPlan {
             let found = self.first_related(lookup, &keys, source).map_err(|e| {
                 let reason = if e == om_calc::CalcError::CANCELED {
                     "the script was stopped while its related record was read"
+                } else if e.code() == error::UNAVAILABLE && lookup.text_to_date {
+                    "the related text has an unsupported Date lookup form"
                 } else if e.code() == error::UNAVAILABLE {
                     "the related value does not read as its field's type, which OpenMaker \
                      does not copy yet"
@@ -2772,7 +3813,32 @@ impl RecordPlan {
                     format!("Field {}: {reason}. No values were changed.", field.name),
                 )
             })?;
-            if let Some((record, _)) = &found {
+            if let Some((record, value)) = &found {
+                // Refuse while reading the lookup, before it can give a
+                // formula an invalid Date as Text (#235).
+                if lookup.text_to_date
+                    && !value.is_empty()
+                    && om_collate::date_key(value, self.schema.locale.date_order).is_none()
+                    && self
+                        .fields
+                        .values()
+                        .flat_map(PlannedField::formulas)
+                        .any(|formula| {
+                            formula.dependencies.contains(id)
+                                || formula.related.iter().any(|(occurrence, field)| {
+                                    field == id
+                                        && self
+                                            .schema
+                                            .table_of(*occurrence)
+                                            .is_some_and(|table| table.id == self.table)
+                                })
+                        })
+                {
+                    return Err(DataError::with_code(
+                        error::UNAVAILABLE,
+                        format!("Field {}: a record rule reads this invalid looked-up Date. No values were changed.", field.name),
+                    ));
+                }
                 lookups.copied_from.insert(*id, *record);
             }
             lookups
@@ -2876,15 +3942,20 @@ impl RecordPlan {
     ) -> bool {
         self.lookup_allowed(id, lookup, mode, changes, entry)
             && lookup.matches.iter().any(|m| {
-                dirty.contains(m)
-                    || (mode == WriteMode::Create && self.fields[m].stored_calculation())
-                    || {
-                        let inputs = self.match_inputs(*m);
-                        changes.keys().any(|cell| {
-                            self.cell_field(*cell)
-                                .is_some_and(|(field, _)| inputs.contains(&field))
-                        })
-                    }
+                if dirty.contains(m) || changes.contains_key(m) {
+                    return true;
+                }
+                // An auto-entered key can retain its old value even after
+                // an input edit. A stored calculation still follows its inputs.
+                if !self.fields[m].stored_calculation() {
+                    return false;
+                }
+                let inputs = self.match_inputs(*m);
+                mode == WriteMode::Create
+                    || changes.keys().any(|cell| {
+                        self.cell_field(*cell)
+                            .is_some_and(|(field, _)| inputs.contains(&field))
+                    })
             })
     }
 
@@ -3016,13 +4087,18 @@ impl RecordPlan {
             })
     }
 
-    // Include editable inputs of a calculated match field for same-value
-    // writes and Relookup callers. Planning has already rejected cycles.
+    // Include inputs of stored calculations for same-value writes and
+    // Relookup. Auto-enter keys require a value change, so their inputs
+    // cannot relookup by writing the current value back.
     fn match_inputs(&self, field: u64) -> BTreeSet<u64> {
         let mut inputs = BTreeSet::from([field]);
         let mut pending = vec![field];
         while let Some(id) = pending.pop() {
-            for dependency in self.fields[&id].dependencies() {
+            let field = &self.fields[&id];
+            if !field.stored_calculation() {
+                continue;
+            }
+            for dependency in field.dependencies() {
                 if inputs.insert(*dependency) {
                     pending.push(*dependency);
                 }
@@ -3074,6 +4150,7 @@ impl RecordPlan {
         let value = values.get(lookup.copied, 1);
         let unreadable = value.is_some_and(|value| {
             value.is_invalid()
+                || (lookup.text_to_date && matches!(value, Value::Text(text) if !text.is_plain()))
                 || (declared == Some(ValueType::Date)
                     && !value.is_empty()
                     && !matches!(value, Value::Date(_) | Value::DateText(..)))
@@ -3084,6 +4161,12 @@ impl RecordPlan {
         let value = value
             .map(|value| value.to_text(&cx).into_string())
             .unwrap_or_default();
+        let value = if lookup.text_to_date && !value.is_empty() {
+            text_lookup_date(value, &cx)
+                .ok_or_else(|| om_calc::CalcError::from_code(3).expect("nonzero"))?
+        } else {
+            value
+        };
         Ok(Some((record, value)))
     }
 
@@ -3120,10 +4203,15 @@ impl RecordPlan {
             .schema
             .path(from, to)
             .ok_or_else(crate::host::relationship_missing)?;
-        let key = path
-            .first()
-            .and_then(|hop| hop.predicates.first())
-            .map(|p| (p.right, keys.first().cloned().unwrap_or_default()));
+        // Only equality can use an exact value-index lookup. A preceding
+        // inequality is checked by the scan over those candidates.
+        let key = path.first().and_then(|hop| {
+            hop.predicates
+                .iter()
+                .zip(keys)
+                .find(|(predicate, _)| predicate.op == crate::meta::JoinOp::Equal)
+                .map(|(predicate, value)| (predicate.right, value.clone()))
+        });
         let overlay = LookupSource {
             inner: source,
             table: self.table,
@@ -3179,7 +4267,9 @@ impl RecordPlan {
                 polish: Expr::Field(om_formula::Field::new(occurrence, id, true)),
             }),
             dependencies: BTreeSet::from([id]),
+            stored_evaluate: None,
             related: BTreeSet::new(),
+            other_globals: BTreeSet::new(),
             whole: BTreeSet::new(),
             uses: BTreeMap::new(),
             through_unstored: BTreeSet::new(),
@@ -3198,8 +4288,18 @@ impl RecordPlan {
         globals: Option<&RecordValues>,
         remaining: &mut u64,
     ) -> Result<bool, RunError> {
-        if expression.dependencies.is_empty() {
+        if expression.dependencies.is_empty() && expression.other_globals.is_empty() {
             return Ok(false);
+        }
+        for field in &expression.other_globals {
+            let text = session
+                .other_globals
+                .0
+                .get(field)
+                .ok_or_else(missing_other_globals)?;
+            if !text.is_empty() {
+                return Ok(false);
+            }
         }
         for id in expression
             .dependencies
@@ -3224,6 +4324,46 @@ impl RecordPlan {
             }
         }
         Ok(true)
+    }
+
+    fn compile_stored_evaluate_source(
+        &self,
+        field: &PlannedField,
+        expression: &Expression,
+        evaluate: &StoredEvaluate,
+        text: &str,
+    ) -> Result<Expression, RunError> {
+        let unavailable = |reason: &str| {
+            RunError::Unread(DataError::with_code(
+                error::UNAVAILABLE,
+                format!("Field {}: {reason}", field.name),
+            ))
+        };
+        let context = &expression
+            .formula
+            .context
+            .as_ref()
+            .ok_or_else(|| unavailable("a stored Evaluate requires a local context."))?
+            .0;
+        let compiled =
+            compile_stored_evaluate_text(text, self.schema.names(), context, |reference| {
+                reference.occurrence.0 == *context
+                    && reference.repetition == 1
+                    && reference.field.id().is_some_and(|id| {
+                        Some(id) != evaluate.source && expression.dependencies.contains(&id)
+                    })
+            })
+            .map_err(|reason| unavailable(&reason))?;
+        if evaluate
+            .triggers
+            .iter()
+            .any(|id| Some(*id) != evaluate.source && !compiled.dependencies.contains(id))
+        {
+            return Err(unavailable(
+                "a listed stored Evaluate trigger must be read by its expression.",
+            ));
+        }
+        Ok(compiled)
     }
 
     /// Whether field `id` of the table has global storage.
@@ -3279,6 +4419,186 @@ impl RecordPlan {
                     .and_then(|t| t.fields.get(d))
                     .is_some_and(|f| f.global)
             })
+    }
+
+    /// Reject record rules outside their measured creation contexts
+    /// before a create or preview reserves record IDs or serials.
+    pub fn check_creation_context(
+        &self,
+        context: &WriteContext,
+        entry: Entry,
+    ) -> Result<(), DataError> {
+        let unsorted = matches!(context.record_number, Some(RecordNumber::LocalNewRecord(_)));
+        let sorted = matches!(
+            context.record_number,
+            Some(RecordNumber::LocalSortedNewRecord { .. })
+        );
+        if (!self.blank_evaluate_inputs.is_empty()
+            || self
+                .fields
+                .values()
+                .any(|field| field.global_evaluate_input.is_some()))
+            && (!unsorted || !entry.script || entry.imported)
+        {
+            return Err(DataError::with_code(
+                error::UNAVAILABLE,
+                "Global Evaluate auto-entry requires scripted New Record in an unsorted local window.",
+            ));
+        }
+        if !entry.skip_auto_enter && (!unsorted || !entry.script || entry.imported) {
+            if let Some(field) = self
+                .fields
+                .values()
+                .find(|field| field.named_auto_entry.is_some())
+            {
+                return Err(DataError::with_code(
+                    error::UNAVAILABLE,
+                    format!("Field {}: GetField auto-entry requires scripted New Record in an unsorted local window.", field.name),
+                ));
+            }
+        }
+        if !entry.skip_auto_enter && !unsorted {
+            if let Some(field) = self
+                .fields
+                .values()
+                .find(|field| field.global_text_input.is_some())
+            {
+                return Err(DataError::with_code(
+                    error::UNAVAILABLE,
+                    format!(
+                        "Field {}: global Text auto-entry from another global requires unsorted local New Record.",
+                        field.name
+                    ),
+                ));
+            }
+        }
+        let first_related = matches!(
+            context.record_number,
+            Some(RecordNumber::LocalFirstRelated | RecordNumber::LocalFirstRelatedUuid { .. })
+        ) && context.sequence == WriteSequence::Local;
+        if first_related {
+            for field in self.fields.values() {
+                let reads_position = |expression: &Expression| {
+                    context_selectors(&self.schema, &expression.formula.polish)
+                        .contains(&selector::RECORD_NUMBER)
+                };
+                if field.formulas().any(reads_position)
+                    && (!field.stored_calculation()
+                        || field.validation.as_ref().is_some_and(reads_position))
+                {
+                    return Err(DataError::with_code(
+                        error::UNAVAILABLE,
+                        format!(
+                            "Field {}: a first related position is supported only in a stored Number calculation.",
+                            field.name
+                        ),
+                    ));
+                }
+            }
+        }
+        if !entry.skip_auto_enter && (!unsorted || context.sequence == WriteSequence::Unmeasured) {
+            if let Some((result, _, _, _)) = self
+                .grouped_self_joins
+                .iter()
+                .find(|(_, _, _, entry)| *entry == GroupedAutoEntry::Replace)
+            {
+                return Err(DataError::with_code(
+                    error::UNAVAILABLE,
+                    format!(
+                        "Field {}: replacing grouped auto-entry requires ordinary New Record in an unsorted local window.",
+                        self.fields[result].name
+                    ),
+                ));
+            }
+        }
+        let related_self_table = if first_related && entry.script && !entry.imported {
+            self.schema.table(self.table)
+        } else {
+            None
+        };
+        let supports_related_self = |id| {
+            let Some(table) = related_self_table else {
+                return false;
+            };
+            let Some(kind) = table.fields.get(id).and_then(related_number_self) else {
+                return false;
+            };
+            let mut positions = table
+                .fields
+                .values()
+                .filter(|field| stores_record_number(field))
+                .peekable();
+            positions.peek().is_none()
+                || kind == RelatedNumberSelf::KeepIndexed
+                    && matches!(
+                        context.record_number,
+                        Some(RecordNumber::LocalFirstRelatedUuid { .. })
+                    )
+                    && positions
+                        .all(|field| field.options == 0x8008_0000 && field.validation_options == 0)
+        };
+        if let Some((_, field)) = self.fields.iter().find(|(id, field)| {
+            (!entry.skip_auto_enter || field.stored_calculation())
+                && match field.auto_enter_self {
+                    AutoEntrySelf::Unused => false,
+                    AutoEntrySelf::ProposedNumber => {
+                        // The replacing option with the empty-input guard
+                        // off was measured in unsorted New Record only.
+                        !unsorted
+                            && (!sorted || field.options.options & ALWAYS_EVALUATE != 0)
+                            && !supports_related_self(*id)
+                    }
+                    AutoEntrySelf::ProposedText | AutoEntrySelf::ProposedDate => {
+                        (!unsorted && !sorted) || entry.imported
+                    }
+                    AutoEntrySelf::Unsupported => true,
+                }
+        }) {
+            return Err(DataError::with_code(
+                error::UNAVAILABLE,
+                format!(
+                    "Field {}: Self requires a supported formula and local creation context.",
+                    field.name
+                ),
+            ));
+        }
+        if unsorted {
+            return Ok(());
+        }
+        for (field, expression) in self.fields.values().filter_map(|field| {
+            field
+                .expression
+                .as_ref()
+                .filter(|_| field.stored_calculation())
+                .map(|expression| (field, expression))
+        }) {
+            let reason = if !sorted
+                && !(first_related
+                    && matches!(field.options.options, 0x0008_0000 | 0x8008_0000)
+                    && field.options.validation_options == 0)
+                && matches!(
+                    expression.formula.polish,
+                    Expr::Get(selector::RECORD_NUMBER)
+                ) {
+                "a stored record number requires a supported local creation with a known position."
+            } else if expression.stored_evaluate.is_some() {
+                "a stored Evaluate requires ordinary New Record in an unsorted local window."
+            } else {
+                continue;
+            };
+            return Err(DataError::with_code(
+                error::UNAVAILABLE,
+                format!("Field {}: {reason}", field.name),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether a direct Text auto-enter reads the local file's variables.
+    pub fn reads_auto_entry_file_variables(&self) -> bool {
+        self.fields
+            .values()
+            .any(|field| field.auto_entry_file_variable().is_some())
     }
 
     /// The [`CONTEXT_SELECTORS`] the table's auto-entered, stored and
@@ -3389,7 +4709,7 @@ impl RecordPlan {
             return true;
         }
         let node = tree.at(&[table, 3, 5, field]);
-        match list_rule(tree, node, file.value_lists()) {
+        match list_rule(tree, node, file.value_lists(), false) {
             Ok(ListRule::Custom(_)) => true,
             Ok(ListRule::Field { occurrence, .. }) => {
                 file.data_source(occurrence).is_none()
@@ -3462,6 +4782,7 @@ impl RecordPlan {
     /// was (script oracle s17, s18); a value list of a field's values is
     /// the host's ([`Self::value_list_field`]). Empty values pass.
     pub fn check_entry(&self, cell: u64, text: &str, entry: Entry) -> Result<(), DataError> {
+        self.check_global_evaluate_inputs([cell])?;
         let Some(field) = self.cell_field(cell).map(|(id, _)| &self.fields[&id]) else {
             return Ok(());
         };
@@ -3475,6 +4796,31 @@ impl RecordPlan {
             Some((code, requirement)) => Err(self.invalid(field, code, &requirement)),
             None => Ok(()),
         }
+    }
+
+    /// Assignments that could execute formula text are outside this slice.
+    /// A creation checks its supplied cells before taking record IDs or serials.
+    pub fn check_global_evaluate_inputs(
+        &self,
+        cells: impl IntoIterator<Item = u64>,
+    ) -> Result<(), DataError> {
+        if self.blank_evaluate_inputs.is_empty() {
+            return Ok(());
+        }
+        let input = cells
+            .into_iter()
+            .filter_map(|cell| self.cell_field(cell).map(|(field, _)| field))
+            .find(|field| self.blank_evaluate_inputs.contains(field));
+        if let Some(input) = input {
+            return Err(DataError::with_code(
+                error::UNAVAILABLE,
+                format!(
+                    "Field {}: evaluating assigned text in global auto-entry is unsupported.",
+                    self.fields[&input].name
+                ),
+            ));
+        }
+        Ok(())
     }
 
     /// A user's write: the changed cells, encoded for upload.
@@ -3677,6 +5023,24 @@ impl RecordPlan {
             .collect()
     }
 
+    /// A replacing grouped formula with an unset group key reads an empty
+    /// set at New Record, even when the preview cannot read other rows.
+    pub fn preview_creation_fields(
+        &self,
+        supplied: &BTreeMap<u64, Option<String>>,
+    ) -> BTreeSet<u64> {
+        let mut fields = self.preview_fields(false);
+        fields.extend(
+            self.grouped_self_joins
+                .iter()
+                .filter_map(|&(result, group, _, entry)| {
+                    (entry == GroupedAutoEntry::Replace && !supplied.contains_key(&group))
+                        .then_some(result)
+                }),
+        );
+        fields
+    }
+
     /// Preview known changed values of `fields` and their calculation dependencies.
     /// Validation and calculations with incomplete inputs remain deferred until
     /// commit. Failed calculations and their dependents provide no candidate;
@@ -3719,6 +5083,7 @@ impl RecordPlan {
         changes: &BTreeMap<u64, Option<String>>,
         entry: Entry,
     ) -> Result<(BTreeMap<u64, String>, BTreeSet<u64>), DataError> {
+        self.check_global_evaluate_inputs(changes.keys().copied())?;
         let mut row = existing.clone();
         let mut dirty = BTreeSet::new();
         for (id, value) in changes {
@@ -3726,6 +5091,24 @@ impl RecordPlan {
                 DataError::with_code(error::FIELD_MISSING, "A changed field no longer exists.")
             })?;
             let field = &self.fields[&field_id];
+            if field.options.pending_embedded_container_transfer() {
+                return Err(DataError::with_code(
+                    error::UNAVAILABLE,
+                    format!(
+                        "Field {} cannot be changed while its container storage transfer is pending.",
+                        field.name
+                    ),
+                ));
+            }
+            if field.expression.is_some() && field.options.max_repetitions > 1 {
+                return Err(DataError::with_code(
+                    error::UNAVAILABLE,
+                    format!(
+                        "Field {}: direct writes to repeated filenames are unsupported.",
+                        field.name
+                    ),
+                ));
+            }
             // A container's text is its host's reference to the data
             // (containers.md 1.4), set by the client for any writer.
             let allowed = if entry.script {
@@ -3903,11 +5286,23 @@ impl RecordPlan {
             self.compute_inner(mode, existing, changes, environment, entry, Some(&all))?;
         let sources = self.volatile_fields(kept);
         let readers = self.reads_unknown(unknown, &environment.lookups);
+        // Set Field and Browse field exit hold the clamped Date. When
+        // the draft already contains the result, a later date cannot
+        // change that result, unlike other uses of the clock.
+        let changes_with_clock = |id: &u64| {
+            sources.contains(id)
+                && (self.fields[id].auto_enter_self != AutoEntrySelf::ProposedDate
+                    || computed.row.get(id).map_or("", String::as_str)
+                        != changes
+                            .get(id)
+                            .and_then(Option::as_deref)
+                            .unwrap_or_default())
+        };
         let seeds: BTreeSet<u64> = computed
             .evaluated
             .iter()
-            .filter(|id| sources.contains(id) || readers.contains(id))
-            .chain(computed.probed.iter().filter(|id| sources.contains(id)))
+            .filter(|id| changes_with_clock(id) || readers.contains(id))
+            .chain(computed.probed.iter().filter(|id| changes_with_clock(id)))
             .chain(&computed.deferred)
             .copied()
             .collect();
@@ -4115,6 +5510,79 @@ impl RecordPlan {
         volatile
     }
 
+    /// Replacing grouped auto-entry follows an explicit group assignment,
+    /// even when the stored group value is the same (auto-entry.md).
+    pub fn replacing_groups_assigned<'a>(
+        &'a self,
+        changes: &'a BTreeMap<u64, Option<String>>,
+    ) -> impl Iterator<Item = u64> + 'a {
+        self.grouped_self_joins
+            .iter()
+            .filter_map(|&(result, group, _, entry)| {
+                (entry == GroupedAutoEntry::Replace && changes.contains_key(&group))
+                    .then_some(result)
+            })
+    }
+
+    /// Preserve the measured stored result when evaluation is deferred to
+    /// commit. A group set and then cleared is still an assignment, even
+    /// if it would appear unchanged in the final row.
+    fn check_grouped_self_join_write(
+        &self,
+        mode: WriteMode,
+        stored: &BTreeMap<u64, String>,
+        changes: &BTreeMap<u64, Option<String>>,
+        row: &BTreeMap<u64, String>,
+        environment: &RecordEnvironment,
+    ) -> Result<(), DataError> {
+        for &(result, group, key, entry) in &self.grouped_self_joins {
+            let single_line = [stored, row].into_iter().all(|values| {
+                [group, key]
+                    .into_iter()
+                    .all(|id| values.get(&id).is_none_or(|value| single_line_key(value)))
+            });
+            let group_assigned = changes.contains_key(&group);
+            let group_nonempty = row.get(&group).is_some_and(|value| !value.is_empty());
+            let key_assigned = changes.contains_key(&key);
+            let single_group_step = environment.context.sequence
+                == WriteSequence::SingleLocalFieldStep
+                && group_assigned
+                && group_nonempty
+                && changes.len() == 1;
+            let allowed = match entry {
+                GroupedAutoEntry::Keep => {
+                    let stored_group_empty = stored.get(&group).is_none_or(String::is_empty);
+                    let keeps_result = stored.get(&result).is_some_and(|value| !value.is_empty())
+                        && !changes.contains_key(&result);
+                    mode == WriteMode::Update && stored_group_empty && single_group_step
+                        || !group_assigned && !key_assigned && (stored_group_empty || keeps_result)
+                }
+                GroupedAutoEntry::Replace if !changes.contains_key(&result) => match mode {
+                    WriteMode::Create => {
+                        // The earlier values in the recorded sequence are all
+                        // replaced by the evaluation with the final match keys.
+                        (!group_assigned || group_nonempty)
+                            && (!key_assigned
+                                || row.get(&key).is_some_and(|value| !value.is_empty()))
+                    }
+                    WriteMode::Update => !key_assigned && (!group_assigned || single_group_step),
+                },
+                GroupedAutoEntry::Replace => false,
+            };
+            if environment.context.sequence == WriteSequence::Unmeasured || !single_line || !allowed
+            {
+                return Err(DataError::with_code(
+                    error::UNAVAILABLE,
+                    format!(
+                        "Field {}: this grouped self-join is unmeasured for this write sequence or its keys. No values were changed.",
+                        self.fields[&result].name
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// [`Self::compute_values`]'s whole computation: the record's cells as
     /// the write leaves them, those it changed, and those a preview
     /// (`preview`) left out.
@@ -4127,11 +5595,18 @@ impl RecordPlan {
         entry: Entry,
         preview: Option<&BTreeSet<u64>>,
     ) -> Result<Computed, DataError> {
+        if mode == WriteMode::Create {
+            self.check_creation_context(&environment.context, entry)?;
+        }
         let validate = preview.is_none();
         let mut deferred = BTreeSet::new();
         let mut evaluated = BTreeSet::new();
         let mut probed = BTreeSet::new();
+        let mut supplied_dependencies = None;
         let (mut row, mut dirty) = self.written(existing, changes, entry)?;
+        if !entry.skip_auto_enter {
+            self.check_grouped_self_join_write(mode, existing, changes, &row, environment)?;
+        }
         // A write that changes nothing changes nothing, unless it sets a
         // lookup's match field: FileMaker performs the lookup then, also on
         // the value the field had (auto-entry.md, Lookups, battery s41).
@@ -4141,7 +5616,18 @@ impl RecordPlan {
                 .as_ref()
                 .is_some_and(|lookup| self.fires(*id, lookup, mode, &dirty, changes, entry))
         });
-        if mode == WriteMode::Update && dirty.is_empty() && !fires_lookup {
+        let assigned_groups: BTreeSet<_> = self.replacing_groups_assigned(changes).collect();
+        let ordered_entries: BTreeSet<_> = if entry.skip_auto_enter {
+            BTreeSet::new()
+        } else {
+            self.ordered_auto_entries(changes).collect()
+        };
+        if mode == WriteMode::Update
+            && dirty.is_empty()
+            && !fires_lookup
+            && assigned_groups.is_empty()
+            && ordered_entries.is_empty()
+        {
             return Ok(Computed {
                 row,
                 dirty,
@@ -4157,7 +5643,7 @@ impl RecordPlan {
             if preview.is_some_and(|needed| !needed.contains(id)) {
                 continue;
             }
-            if entry.keeps(changes, *id) {
+            if field.auto_enters_global() || entry.keeps(changes, *id) {
                 continue;
             }
             if let Some(variable) = field.options.auto_entry_variable() {
@@ -4219,6 +5705,12 @@ impl RecordPlan {
             }
         }
         let mut session = environment.session();
+        if mode != WriteMode::Create {
+            session.creation_utc_clock = None;
+            session
+                .unanswered
+                .insert(selector::CURRENT_TIME_UTC_MILLISECONDS);
+        }
         session.stored = existing.clone();
         // Each field's turn passes before the next: its value is final then,
         // unless it was left out, or a preview passed over it uncomputed.
@@ -4235,6 +5727,9 @@ impl RecordPlan {
                 continue;
             }
             let field = &self.fields[id];
+            if field.auto_enters_global() {
+                continue;
+            }
             if let Some(lookup) = &field.lookup {
                 if !self.fires(*id, lookup, mode, &dirty, changes, entry) {
                     continue;
@@ -4260,10 +5755,13 @@ impl RecordPlan {
                 let keys = Self::lookup_keys(lookup, &row);
                 match environment.lookups.copied.get(id) {
                     Some((read_keys, found)) if *read_keys == keys => {
-                        if let Some(value) = found
-                            .as_ref()
-                            .filter(|v| lookup.copy_empty || !v.is_empty())
-                        {
+                        let value = match found {
+                            Some(value) => {
+                                Some(value).filter(|v| lookup.copy_empty || !v.is_empty())
+                            }
+                            None => lookup.fallback.as_ref(),
+                        };
+                        if let Some(value) = value {
                             assign(&mut row, &mut dirty, *id, value.clone());
                         }
                     }
@@ -4284,29 +5782,180 @@ impl RecordPlan {
             let Some(expression) = &field.expression else {
                 continue;
             };
-            if !field.stored_calculation() && (entry.skip_auto_enter || entry.keeps(changes, *id)) {
+            if field.named_auto_entry.is_some() {
+                if entry.skip_auto_enter
+                    || mode == WriteMode::Update && !ordered_entries.contains(id)
+                    || mode == WriteMode::Create
+                        && entry.keeps(changes, *id)
+                        && !ordered_entries.contains(id)
+                {
+                    continue;
+                }
+                let result = if entry.script && !entry.imported {
+                    self.ordered_named_value(
+                        (*id, field, expression),
+                        mode,
+                        existing,
+                        changes,
+                        &session,
+                        &environment.context,
+                    )
+                } else {
+                    Err(DataError::with_code(
+                        error::UNAVAILABLE,
+                        format!(
+                            "Field {}: GetField auto-entry requires a scripted write.",
+                            field.name
+                        ),
+                    ))
+                };
+                match result {
+                    Ok(Some(value)) => {
+                        evaluated.insert(*id);
+                        assign(&mut row, &mut dirty, *id, value);
+                    }
+                    Ok(None) => {}
+                    Err(_) if !validate => {
+                        deferred.insert(*id);
+                    }
+                    Err(error) => return Err(error),
+                }
+                continue;
+            }
+            let combined_create = field.creation_date_with_calculation && mode == WriteMode::Create;
+            let uses_self = field.auto_enter_self != AutoEntrySelf::Unused;
+            let keeps = entry.keeps_calculated(changes, *id, uses_self);
+            if !field.stored_calculation() && (entry.skip_auto_enter || (keeps && !combined_create))
+            {
+                continue;
+            }
+            if field.options.max_repetitions > 1 {
+                match self.repeating_filename_updates(*id, expression, &row, &session, mode) {
+                    Ok(updates) => {
+                        if !updates.is_empty() {
+                            evaluated.insert(*id);
+                        }
+                        for (cell, value) in updates {
+                            assign(&mut row, &mut dirty, cell, value);
+                            if dirty.contains(&cell) {
+                                dirty.insert(*id);
+                            }
+                        }
+                    }
+                    Err(_) if !validate => {
+                        deferred.insert(*id);
+                    }
+                    Err(error) => return Err(error.into_error()),
+                }
                 continue;
             }
             let depends_on_deferred = expression
                 .dependencies
                 .iter()
                 .any(|id| deferred.contains(id));
-            let should_evaluate = mode == WriteMode::Create
-                || depends_on_deferred
-                || expression.dependencies.iter().any(|id| dirty.contains(id));
+            let should_evaluate = match &expression.stored_evaluate {
+                Some(evaluate) => evaluate
+                    .triggers
+                    .iter()
+                    .any(|id| dirty.contains(id) || deferred.contains(id)),
+                None => {
+                    mode == WriteMode::Create
+                        || assigned_groups.contains(id)
+                        || depends_on_deferred
+                        || uses_self && changes.contains_key(id)
+                        || expression.dependencies.iter().any(|id| dirty.contains(id))
+                }
+            };
             let can_replace = field.stored_calculation()
                 || field.options.calculation_replaces_existing()
                 || row.get(id).map_or(true, String::is_empty);
             if !should_evaluate || !can_replace {
                 continue;
             }
+            if combined_create {
+                // New Record alone uses the creation date. A held create
+                // can also carry later edits before the first commit. Only
+                // those supplied inputs, not creation defaults, make this
+                // an unmeasured re-evaluation.
+                let affected = supplied_dependencies.get_or_insert_with(|| {
+                    self.computed_from(
+                        changes
+                            .keys()
+                            .filter_map(|cell| self.cell_field(*cell))
+                            .map(|(field, _)| field)
+                            .collect(),
+                    )
+                });
+                if !expression
+                    .dependencies
+                    .iter()
+                    .any(|dep| dep != id && affected.contains(dep))
+                {
+                    continue;
+                }
+            }
             if depends_on_deferred {
                 deferred.insert(*id);
                 continue;
             }
+            if field.auto_enter_self == AutoEntrySelf::Unsupported {
+                return Err(DataError::with_code(
+                    error::UNAVAILABLE,
+                    format!("Field {}: unsupported auto-entry using Self.", field.name),
+                ));
+            }
+            if field.creation_date_with_calculation {
+                if !validate {
+                    deferred.insert(*id);
+                    continue;
+                }
+                return Err(DataError::with_code(
+                    error::UNAVAILABLE,
+                    format!(
+                        "Field {}: recalculating the auto-entry combined with Creation Date is unsupported for this write. No values were changed.",
+                        field.name
+                    ),
+                ));
+            }
             let globals = self.session_globals(*id, expression, &session)?;
             let mut remaining = session.calculation_budget();
             let result = (|| {
+                if let Some(
+                    evaluate @ StoredEvaluate {
+                        source: Some(source),
+                        ..
+                    },
+                ) = &expression.stored_evaluate
+                {
+                    let compiled = self.compile_stored_evaluate_source(
+                        field,
+                        expression,
+                        evaluate,
+                        row.get(source).map_or("", String::as_str),
+                    )?;
+                    return self
+                        .evaluate_repetition(*id, 1, &compiled, &row, &session, &mut remaining)
+                        .map(Some);
+                }
+                if field.options.options & ALWAYS_EVALUATE == 0
+                    && expression.stored_evaluate.as_ref().is_some_and(|evaluate| {
+                        let triggers = &evaluate.triggers;
+                        let empty = |id| row.get(id).is_none_or(String::is_empty);
+                        triggers.iter().all(empty)
+                            && expression
+                                .dependencies
+                                .difference(triggers)
+                                .any(|id| !empty(id))
+                    })
+                {
+                    return Err(RunError::Unread(DataError::with_code(
+                        error::UNAVAILABLE,
+                        format!(
+                            "Field {}: evaluating with all listed fields empty and an unlisted field filled is unsupported.",
+                            field.name
+                        ),
+                    )));
+                }
                 if field.options.options & ALWAYS_EVALUATE == 0
                     && self.all_inputs_empty(
                         expression,
@@ -4381,9 +6030,26 @@ impl RecordPlan {
             let value = text(*id);
             // Whether another record holds the value is the server's to
             // answer, under a lock (the provider's `check_unique`).
+            // A measured related create copies this field's match value.
+            // It can be plain text, with the required and unique checks
+            // still applied.
+            let copied_key = mode == WriteMode::Create
+                && entry.script
+                && !entry.imported
+                && environment.context.sequence == WriteSequence::Local
+                && matches!(
+                    environment.context.record_number,
+                    Some(RecordNumber::LocalFirstRelatedUuid { key }) if key == *id
+                )
+                && field.options.options == 0xa000_0088
+                && field.options.validation_options == COPIED_UUID_KEY_VALIDATION
+                && changes
+                    .get(id)
+                    .is_some_and(|copy| copy.as_deref() == Some(value));
             if field.options.validation_unique()
                 && field.generated_uuid()
                 && dirty.contains(id)
+                && !copied_key
                 && !canonical_uuid(value)
             {
                 return Err(DataError::with_code(
@@ -4571,6 +6237,19 @@ impl RecordPlan {
         if session.written == Written::Unknown {
             return Ok(false);
         }
+        let path = self.schema.path(context, occurrence);
+        let hop = path.as_ref().and_then(|path| path.first());
+        let unequal = hop.is_some_and(grouped_unequal_self_join);
+        if unequal
+            && hop.is_some_and(|hop| {
+                hop.predicates.iter().any(|predicate| {
+                    row.get(&predicate.left)
+                        .is_some_and(|value| !single_line_key(value))
+                })
+            })
+        {
+            return Ok(false);
+        }
         // An empty match value relates nothing (file-metadata.md 4.3, rule
         // 2 [O]): with a match field on the record's side
         // empty, as the write computes it, the related set is empty, the
@@ -4579,18 +6258,14 @@ impl RecordPlan {
         // of a key left out is left out itself, and one read with other keys
         // is not answered. Only a field the record's row holds counts (not a
         // global or unstored calculation, whose value is not in it).
-        let empty_key = self
-            .schema
-            .path(context, occurrence)
-            .and_then(|path| path.first().cloned())
-            .is_some_and(|hop| {
-                hop.predicates.iter().any(|p| {
-                    self.fields.get(&p.left).is_some_and(PlannedField::in_row)
-                        && self
-                            .cells(p.left)
-                            .all(|cell| row.get(&cell).is_none_or(String::is_empty))
-                })
-            });
+        let empty_key = hop.is_some_and(|hop| {
+            hop.predicates.iter().any(|p| {
+                self.fields.get(&p.left).is_some_and(PlannedField::in_row)
+                    && self
+                        .cells(p.left)
+                        .all(|cell| row.get(&cell).is_none_or(String::is_empty))
+            })
+        });
         if empty_key && found.is_empty() {
             return Ok(true);
         }
@@ -4598,12 +6273,12 @@ impl RecordPlan {
         // pending deletes. s47 read committed membership, so a new row
         // with held peers cannot use these reads, even in the fallbacks
         // that are independent of the written row's own membership.
-        if let Written::New(own) = session.written {
+        if unequal || matches!(session.written, Written::New(_)) {
             let others = session.others_held.contains(&self.table)
                 || session
                     .held
                     .as_ref()
-                    .is_some_and(|held| held.holds_other(self.table, own));
+                    .is_some_and(|held| held.holds_other(self.table, session.written.id()));
             if others {
                 return Ok(false);
             }
@@ -4615,15 +6290,11 @@ impl RecordPlan {
                     && (f.given() || f.expression.is_some() && session.settled.contains(field))
             })
         };
-        let final_keys = self
-            .schema
-            .path(context, occurrence)
-            .and_then(|path| path.first().cloned())
-            .is_some_and(|hop| {
-                hop.predicates
-                    .iter()
-                    .all(|p| final_value(&p.left) && final_value(&p.right))
-            });
+        let final_keys = hop.is_some_and(|hop| {
+            hop.predicates
+                .iter()
+                .all(|p| final_value(&p.left) && final_value(&p.right))
+        });
         // Measured: a new record's auto-entry reading a one-hop self-join
         // by final match fields on both sides reads the other records
         // committed with its key, never itself. #1035's native cases (a
@@ -4637,12 +6308,8 @@ impl RecordPlan {
         // first related record read them in creation order. Not measured:
         // reads by place, sorted or non-equality joins with matches, and
         // the stored result when auto-entry keeps its creation-time value.
-        if let (Some(replaces), Written::New(own)) = (auto_entry, session.written) {
-            let hop = self
-                .schema
-                .path(context, occurrence)
-                .and_then(|path| path.first().cloned());
-            let unsorted_equal = hop.as_ref().is_some_and(|hop| {
+        if let (false, Some(replaces), Written::New(own)) = (unequal, auto_entry, session.written) {
+            let unsorted_equal = hop.is_some_and(|hop| {
                 !hop.sorted()
                     && hop
                         .predicates
@@ -4658,7 +6325,7 @@ impl RecordPlan {
                 && !uses.placed
                 && !uses.aggregated.is_empty()
                 && unsorted_equal
-                && hop.as_ref().is_some_and(|hop| {
+                && hop.is_some_and(|hop| {
                     hop.predicates.iter().any(|p| {
                         self.fields
                             .get(&p.left)
@@ -4696,6 +6363,12 @@ impl RecordPlan {
         if related.is_empty() && final_keys {
             return Ok(true);
         }
+        // For the grouped unequal case (#297), the record must be
+        // excluded both as written and as stored. Do not infer its
+        // membership from the cases measured for equality-only joins.
+        if unequal {
+            return Ok(false);
+        }
         let earlier = match session.written {
             Written::New(None) => !found.is_empty(),
             Written::New(Some(id)) | Written::Stored(id) => {
@@ -4703,11 +6376,7 @@ impl RecordPlan {
             }
             Written::Unknown => false,
         };
-        let sorted = self
-            .schema
-            .path(context, occurrence)
-            .and_then(|path| path.first().map(|hop| hop.sorted()))
-            .unwrap_or(true);
+        let sorted = hop.is_none_or(crate::host::Hop::sorted);
         let empty = |field: &u64| {
             row.get(field).is_none_or(String::is_empty)
                 && session.stored.get(field).is_none_or(String::is_empty)
@@ -4796,6 +6465,24 @@ impl RecordPlan {
         repetition: InRepetition,
         remaining: &mut u64,
     ) -> Result<(Value, String), RunError> {
+        let named = self.fields.get(&field).and_then(|field| {
+            field
+                .expression
+                .as_ref()
+                .filter(|entry| std::ptr::eq(*entry, expression))
+                .and(field.named_auto_entry)
+        });
+        if let Some(input) = named {
+            let occurrence = expression.formula.occurrence().unwrap_or_default();
+            let name = row.get(&input).map_or("", String::as_str);
+            if !named_auto_entry::can_read(&self.schema, occurrence, field, name) {
+                let output = &self.fields[&field].name;
+                return Err(RunError::Unread(DataError::with_code(
+                    error::UNAVAILABLE,
+                    format!("Field {output}: GetField auto-entry only reads a plain local Text field by name."),
+                )));
+            }
+        }
         // An answer the write's operation did not supply is never read as
         // empty: the write is refused.
         if let Some(missing) = context_selectors(&self.schema, &expression.formula.polish)
@@ -4858,24 +6545,43 @@ impl RecordPlan {
                     ),
                 ))
             };
-            let (read_keys, found) = session
-                .related
-                .get(&(context, occurrence))
-                .ok_or_else(unread)?;
+            let empty_group = self
+                .fields
+                .get(&field)
+                .and_then(|field| field.expression.as_ref())
+                .is_some_and(|entry| std::ptr::eq(entry, expression))
+                && self
+                    .grouped_self_joins
+                    .iter()
+                    .any(|&(id, group, _, entry)| {
+                        id == field
+                            && entry == GroupedAutoEntry::Replace
+                            && row.get(&group).is_none_or(String::is_empty)
+                    });
+            let (read_keys, found) = if empty_group {
+                // The equality key is empty, so no peer can participate.
+                (keys.as_slice(), &[][..])
+            } else {
+                let (read_keys, found) = session
+                    .related
+                    .get(&(context, occurrence))
+                    .ok_or_else(unread)?;
+                (read_keys.as_slice(), found.as_slice())
+            };
             let Some(table) = self.schema.table_of(occurrence) else {
                 continue;
             };
             // Read with other keys than the write now leaves: a match field
             // the write computed itself. Only a branch that follows the
             // relationship needs it again.
-            if *read_keys != keys {
+            if read_keys != keys.as_slice() {
                 blocked.insert(occurrence);
                 stale.push(((context, occurrence), keys));
                 continue;
             }
             // A self-join, answered only where the written record's own
             // membership cannot change the result (#1035).
-            if table.id == self.table {
+            if table.id == self.table && !empty_group {
                 let uses = expression
                     .uses
                     .get(&occurrence)
@@ -4915,6 +6621,21 @@ impl RecordPlan {
         {
             inner.set_globals(self.table, (*globals).clone());
         }
+        let mut global_values = BTreeMap::<u64, RecordValues>::new();
+        for field in &expression.other_globals {
+            let text = session
+                .other_globals
+                .0
+                .get(field)
+                .ok_or_else(missing_other_globals)?;
+            global_values
+                .entry(field.0)
+                .or_default()
+                .set(field.1, 1, Value::text(text.clone()));
+        }
+        for (table, values) in global_values {
+            inner.set_globals(table, values);
+        }
         let source = RuleSource {
             inner,
             own: self.table,
@@ -4923,6 +6644,25 @@ impl RecordPlan {
             followed: std::cell::RefCell::default(),
         };
         let (mut locals, mut globals) = (Variables::new(), Variables::new());
+        if let Some(snapshot) = &session.file_variables {
+            let name = self.fields.get(&field).and_then(|rule| {
+                rule.expression
+                    .as_ref()
+                    .filter(|e| std::ptr::eq(*e, expression))
+                    .and_then(|_| rule.auto_entry_file_variable())
+            });
+            if let Some((name, value)) =
+                name.and_then(|name| snapshot.0.get(name, 1).map(|value| (name, value)))
+            {
+                if !matches!(value, Value::Text(_)) {
+                    return Err(RunError::Unread(DataError::with_code(
+                        error::UNAVAILABLE,
+                        "A non-Text script variable cannot be auto-entered into Text.",
+                    )));
+                }
+                globals.set(name, 1, value.clone());
+            }
+        }
         // Rules belong to the table's file, including when a root layout
         // edits an imported table. Caller layout/script identity stays outside
         // this record-only evaluation.
@@ -4940,6 +6680,19 @@ impl RecordPlan {
             .map(|f| f as &dyn Fn() -> bool);
         host.limits = session.limits;
         host.file_context = session.file_context;
+        let call = std::cell::Cell::new(0);
+        let sample_clock = || {
+            let index = call.get();
+            call.set(index + 1);
+            session
+                .creation_utc_clock
+                .as_ref()
+                .ok_or(om_calc::CalcError::NOT_SUPPORTED)?
+                .sample(field, index)
+        };
+        if session.creation_utc_clock.is_some() {
+            host.creation_utc_sample = Some(&sample_clock);
+        }
         let (repetition, extend_fields) = match repetition {
             InRepetition::Validation(n) => (n, n > 1),
             InRepetition::Calculation(n) => (n, false),
@@ -4955,7 +6708,7 @@ impl RecordPlan {
             // portal row's does; the record's position in this one-record
             // source is no answer. Without one, a formula reading it was
             // refused above.
-            portal_row_number: session.record_number,
+            portal_row_number: session.record_number.map(RecordNumber::value),
             ..Context::default()
         };
         let result = evaluate_formula_with_calculation_budget(
@@ -5041,6 +6794,62 @@ impl RecordPlan {
         Ok((result.value, text))
     }
 
+    fn repeating_filename_updates(
+        &self,
+        target: u64,
+        expression: &Expression,
+        row: &BTreeMap<u64, String>,
+        session: &Evaluation,
+        mode: WriteMode,
+    ) -> Result<Vec<(u64, String)>, RunError> {
+        let source = *expression
+            .dependencies
+            .first()
+            .expect("measured one-field rule");
+        let field = &self.fields[&target];
+        let mut budget = session.calculation_budget();
+        let mut updates = Vec::new();
+        for repetition in 1..=u32::from(field.options.max_repetitions) {
+            let cell = |id| {
+                cell_of(id, repetition)
+                    .filter(|cell| self.cell_field(*cell) == Some((id, repetition)))
+                    .ok_or_else(|| {
+                        RunError::Unread(DataError::with_code(
+                            error::UNAVAILABLE,
+                            format!("Field {}: ambiguous repetition cell.", field.name),
+                        ))
+                    })
+            };
+            let input = cell(source)?;
+            let proposed = row.get(&input).map_or("", String::as_str);
+            if mode == WriteMode::Create && !proposed.is_empty() {
+                return Err(RunError::Unread(DataError::with_code(
+                    error::UNAVAILABLE,
+                    format!(
+                        "Field {}: creation with a container already set is unsupported.",
+                        field.name
+                    ),
+                )));
+            }
+            if proposed != session.stored.get(&input).map_or("", String::as_str) {
+                let value = if proposed.is_empty() {
+                    String::new()
+                } else {
+                    self.evaluate_repetition(
+                        target,
+                        repetition,
+                        expression,
+                        row,
+                        session,
+                        &mut budget,
+                    )?
+                };
+                updates.push((cell(target)?, value));
+            }
+        }
+        Ok(updates)
+    }
+
     /// The new stored text of repetition `repetition` of calculated field
     /// `id`, evaluated in that repetition (calc-values.md 8.6).
     fn evaluate_repetition(
@@ -5072,17 +6881,46 @@ impl RecordPlan {
             .table(self.table)
             .and_then(|t| t.fields.get(&id));
         let result_type = def.map(|d| d.value_type);
+        let planned = self.fields.get(&id);
+        let proposed = row.get(&id).map_or("", String::as_str);
+        if let Some(field) = planned.filter(|f| f.auto_enter_self == AutoEntrySelf::ProposedDate) {
+            let invalid = || {
+                RunError::Failed(DataError::with_code(
+                    error::UNAVAILABLE,
+                    format!("Field {}: unsupported Date input to Self.", field.name),
+                ))
+            };
+            let today = match session.info.now {
+                Some(now) => now.date(),
+                None if proposed.is_empty() => session.today(),
+                None => return Err(invalid()),
+            };
+            let cx = Ctx::new(&self.schema.locale, today);
+            return date_self::evaluate(proposed, &cx).ok_or_else(invalid);
+        }
+        let proposed_type = planned.and_then(|f| f.auto_enter_self.proposed_type());
+        let self_value = proposed_type.map(|value_type| {
+            let cx = Ctx::new(&self.schema.locale, session.today());
+            stored_value(proposed, value_type, &cx)
+        });
         let repetition = InRepetition::Calculation(repetition);
         self.run(
             id,
             expression,
             row,
             session,
-            None,
+            self_value,
             result_type,
             repetition,
             remaining,
         )
+    }
+
+    /// Whether a new-record preview may replace the supplied value of this cell.
+    pub fn auto_enters_proposed_self(&self, cell: u64) -> bool {
+        self.fields
+            .get(&cell)
+            .is_some_and(|field| field.auto_enter_self.proposed_type().is_some())
     }
 
     /// Whether repetition `repetition` of field `id` passes its validation
@@ -5283,6 +7121,7 @@ fn list_rule(
     tree: &KeyTree<'_>,
     field: Option<&Node<'_>>,
     lists: &[ValueList],
+    defer_dangling: bool,
 ) -> Result<ListRule, String> {
     let reference = field
         .and_then(|n| n.get(FIELD_VALUE_LIST))
@@ -5294,9 +7133,22 @@ fn list_rule(
         .iter()
         .find(|l| l.id == id)
         .cloned()
-        .or_else(|| tree.at(&path).and_then(|n| ValueList::from_node(n)))
-        .ok_or("its value list is missing.")?;
-    Ok(rule_of(list).unwrap_or_else(ListRule::Unchecked))
+        .or_else(|| tree.at(&path).and_then(|n| ValueList::from_node(n)));
+    if let Some(list) = list {
+        return Ok(rule_of(list).unwrap_or_else(ListRule::Unchecked));
+    }
+    // FileMaker kept this reference after deleting the list. The list
+    // accepts no nonempty input when membership is actually checked.
+    if defer_dangling
+        && tree.at(&path).is_none()
+        && matches!(
+            reference.as_ref(),
+            [2, 1, 1..=255, 0, 0, 0, 2, 1, 0, 0, 0, 0, 0xff]
+        )
+    {
+        return Ok(ListRule::Custom(Vec::new()));
+    }
+    Err("its value list is missing.".into())
 }
 
 /// Why record rules cannot check a field's values against value list
@@ -5330,6 +7182,13 @@ fn rule_of(list: ValueList) -> Result<ListRule, String> {
             Err("value lists other than custom values or a field's values are unsupported.".into())
         }
     }
+}
+
+fn missing_other_globals() -> RunError {
+    RunError::Unread(DataError::with_code(
+        error::UNAVAILABLE,
+        "Global fields read by auto-entry were not supplied. No values were changed.",
+    ))
 }
 
 fn assign(row: &mut BTreeMap<u64, String>, dirty: &mut BTreeSet<u64>, id: u64, value: String) {
@@ -5430,6 +7289,8 @@ impl Expression {
             table,
             fields: BTreeMap::new(),
             evaluation_order: Vec::new(),
+            grouped_self_joins: BTreeSet::new(),
+            blank_evaluate_inputs: BTreeSet::new(),
             schema: Arc::new(schema),
         };
         let first = InRepetition::Calculation(1);
@@ -5969,6 +7830,7 @@ fn selector_name(selector: u8) -> &'static str {
         selector::LAYOUT_NUMBER => "Get ( LayoutNumber )",
         selector::RECORD_NUMBER => "Get ( RecordNumber )",
         selector::CURRENT_PRIVILEGE_SET_NAME => "Get ( CurrentPrivilegeSetName )",
+        selector::CURRENT_TIME_UTC_MILLISECONDS => "Get ( CurrentTimeUTCMilliseconds )",
         _ => "Get ( CurrentHostTimestamp )",
     }
 }
@@ -5978,18 +7840,22 @@ const DYNAMIC_REFERENCES: &str =
 
 /// Expression operations the record-only host cannot evaluate faithfully.
 /// Apply this to both the formula and every reachable custom-function body.
-/// `option`: an auto-entered or validation formula, which may also read the
+/// `window_reads`: whether the operation can supply a selector from
 /// [`CONTEXT_SELECTORS`]. `design`: a host's recomputation of stored values,
 /// which answers the Design functions as the file's own calculation does
 /// ([`crate::host::FileHost::file_context`]).
-fn unsupported_rule_operation(expr: &Expr, option: bool, design: bool) -> Option<&'static str> {
+fn unsupported_rule_operation(
+    expr: &Expr,
+    window_reads: bool,
+    design: bool,
+) -> Option<&'static str> {
     match expr {
         Expr::PluginCall { function, .. } if design && is_design_function(*function) => None,
         Expr::PluginCall { .. } => Some("plug-in functions are unsupported in record rules."),
         expr if resolves_names_at_run_time(expr) => Some(DYNAMIC_REFERENCES),
         Expr::Get(selector)
             if !(RECORD_RULE_SELECTORS.contains(selector)
-                || option && CONTEXT_SELECTORS.contains(selector)) =>
+                || window_reads && CONTEXT_SELECTORS.contains(selector)) =>
         {
             Some("unsupported Get() selector.")
         }
@@ -6059,6 +7925,18 @@ fn walk(expr: &Expr, f: &mut dyn FnMut(&Expr)) {
     }
 }
 
+fn reads_script_variable(expr: &Expr) -> bool {
+    match expr {
+        Expr::Variable(_) => true,
+        // SetVariable reads its value and repetition. Its third argument
+        // is only the destination.
+        Expr::Call { op, args } if *op == om_formula::Opcode::SET_VARIABLE => {
+            args.iter().take(2).any(reads_script_variable)
+        }
+        _ => children(expr).into_iter().any(reads_script_variable),
+    }
+}
+
 /// The direct parts of `expr`, in order.
 fn children(expr: &Expr) -> Vec<&Expr> {
     match expr {
@@ -6106,14 +7984,14 @@ pub(crate) fn stored_formula_problem(code: &[u8], context: &[u8]) -> Option<Stri
 /// relationships it reads through are ones the rules follow is the plan's
 /// to say (`related_hop`).
 pub(crate) fn option_formula_problem(code: &[u8], context: &[u8]) -> Option<String> {
-    parse_code_with(code, context, true).err()
+    parse_formula(code, context, FormulaUse::Options).err()
 }
 
 /// [`option_formula_problem`] for a calculated custom message, which the
 /// rules evaluate over the record alone ([`CustomMessage::Calculation`]):
 /// no related field, and no answer only the write's context gives.
 pub(crate) fn message_formula_problem(code: &[u8], context: &[u8]) -> Option<String> {
-    parse_code_with(code, context, false).err()
+    parse_code(code, context).err()
 }
 
 /// The occurrence (its key as the formula holds it) of the first field
@@ -6138,30 +8016,37 @@ pub(crate) fn first_field_occurrence(code: &[u8]) -> Option<Vec<u8>> {
 }
 
 fn parse_code(code: &[u8], context: &[u8]) -> Result<Expression, String> {
-    parse_code_with(code, context, false)
+    parse_formula(code, context, FormulaUse::RecordOnly)
 }
 
-/// Decode a formula; with `related` (an auto-entered or validation
-/// formula), plain reads of other occurrences' fields are collected rather
-/// than refused (aggregates of them are), and the [`CONTEXT_SELECTORS`] are
-/// read.
-fn parse_code_with(code: &[u8], context: &[u8], related_reads: bool) -> Result<Expression, String> {
-    parse_formula(code, context, related_reads, false)
+#[derive(Clone, Copy)]
+enum FormulaUse {
+    RecordOnly,
+    /// At creation, a stored Number calculation can capture the record's
+    /// position (auto-entry.md, "Get ( RecordNumber )").
+    StoredNumber,
+    /// A local stored Text calculation can use Evaluate with explicit
+    /// triggers (auto-entry.md, "Stored Evaluate").
+    LocalStoredText,
+    /// An auto-entered or validation formula can read related fields and
+    /// the operation's [`CONTEXT_SELECTORS`].
+    Options,
+    /// The host's recomputation can answer the Design functions.
+    Recompute,
 }
 
 /// [`parse_code`] for a host's recomputation of a stored calculation, which
 /// also answers the Design functions ([`unsupported_rule_operation`]).
 fn parse_recomputed(code: &[u8], context: &[u8]) -> Result<Expression, String> {
-    parse_formula(code, context, false, true)
+    parse_formula(code, context, FormulaUse::Recompute)
 }
 
-/// [`parse_code_with`], with the Design functions allowed when `design`.
-fn parse_formula(
-    code: &[u8],
-    context: &[u8],
-    related_reads: bool,
-    design: bool,
-) -> Result<Expression, String> {
+/// Decode a formula with the field reads and selectors its caller can answer.
+fn parse_formula(code: &[u8], context: &[u8], usage: FormulaUse) -> Result<Expression, String> {
+    analyze_rule(decode_rule_code(code)?, context, usage)
+}
+
+fn decode_rule_code(code: &[u8]) -> Result<Expr, String> {
     if code.len() > MAX_CODE {
         return Err("calculation is too large.".into());
     }
@@ -6171,7 +8056,7 @@ fn parse_formula(
         depth: MAX_DEPTH,
         nodes: MAX_NODES,
     };
-    let polish = om_formula::polish::decode_with(code, limits).map_err(|e| match e.kind {
+    om_formula::polish::decode_with(code, limits).map_err(|e| match e.kind {
         DecodeErrorKind::Malformed("nesting depth" | "too many nodes") => {
             "calculation complexity exceeds the supported limit.".to_owned()
         }
@@ -6179,7 +8064,17 @@ fn parse_formula(
         DecodeErrorKind::TrailingBytes => "unsupported trailing calculation data.".to_owned(),
         DecodeErrorKind::InvalidOpcode(op) => format!("unsupported calculation opcode {op:#04x}."),
         _ => format!("invalid calculation: {e}."),
-    })?;
+    })
+}
+
+fn analyze_rule(polish: Expr, context: &[u8], usage: FormulaUse) -> Result<Expression, String> {
+    let related_reads = matches!(usage, FormulaUse::Options);
+    let window_reads = related_reads
+        || matches!(
+            (usage, &polish),
+            (FormulaUse::StoredNumber, Expr::Get(selector::RECORD_NUMBER))
+        );
+    let design = matches!(usage, FormulaUse::Recompute);
     let mut dependencies = BTreeSet::new();
     let mut related = BTreeSet::new();
     let mut whole = BTreeSet::new();
@@ -6254,7 +8149,7 @@ fn parse_formula(
                 problem = Some("LookupNext over related fields is unsupported.".into());
             }
             _ => {
-                if let Some(reason) = unsupported_rule_operation(e, related_reads, design) {
+                if let Some(reason) = unsupported_rule_operation(e, window_reads, design) {
                     problem = Some(reason.into());
                 }
             }
@@ -6270,12 +8165,166 @@ fn parse_formula(
             polish,
         }),
         dependencies,
+        stored_evaluate: None,
         related,
+        other_globals: BTreeSet::new(),
         whole,
         uses,
         through_unstored: BTreeSet::new(),
         through_formulas: Vec::new(),
     })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum GroupedAutoEntry {
+    Keep,
+    Replace,
+}
+
+/// Plan the measured local stored Evaluate forms. The listed fields
+/// trigger recalculation independently of the reads in the evaluated text.
+fn parse_stored_evaluate(
+    polish: Expr,
+    context: &[u8],
+    table: &Table,
+    schema: &CalcSchema,
+    options: &FieldOptions,
+) -> Result<Expression, String> {
+    let Expr::Evaluate {
+        args,
+        need_field_ref: 0,
+    } = polish
+    else {
+        return Err("unsupported stored Evaluate form.".into());
+    };
+    let [input, listed @ ..] = args.as_slice() else {
+        return Err("a stored Evaluate requires an expression source.".into());
+    };
+    if listed.is_empty() {
+        return Err("a stored Evaluate requires explicit trigger fields.".into());
+    }
+    let occurrence = Key(context.to_vec())
+        .id()
+        .and_then(|id| schema.occurrence(id))
+        .filter(|occurrence| occurrence.table == table.id)
+        .ok_or("a stored Evaluate requires a local context occurrence.")?;
+    let text_field = |reference: &om_formula::Field| {
+        if reference.occurrence.0 != context || reference.repetition != 1 {
+            return None;
+        }
+        let field = table.field(reference.field.id()?)?;
+        let options = field.decoded_options()?;
+        (field.kind == FieldKind::Normal
+            && field.data_type == DataType::Text
+            && options.options & GLOBAL == 0
+            && options.max_repetitions == 1)
+            .then_some(field.id)
+    };
+    let mut triggers = listed
+        .iter()
+        .map(|trigger| match trigger {
+            Expr::Field(field) | Expr::FieldRef(field) => text_field(field),
+            _ => None,
+        })
+        .collect::<Option<BTreeSet<_>>>()
+        .ok_or("a stored Evaluate trigger must be a local single-repetition Text field.")?;
+
+    let Expr::Text(text) = input else {
+        let Expr::Field(reference) = input else {
+            return Err("unsupported stored Evaluate expression source.".into());
+        };
+        let source = text_field(reference)
+            .ok_or("a stored Evaluate source must be a local single-repetition Text field.")?;
+        // Every permitted data input already has its value before rules
+        // run. Runtime text cannot make this evaluation depend on another
+        // rule, or create a dependency cycle the plan could not check.
+        let given: BTreeSet<u64> = table
+            .fields
+            .iter()
+            .filter(|field| field.kind == FieldKind::Normal && field.data_type == DataType::Text)
+            .filter(|field| {
+                field.decoded_options().is_some_and(|options| {
+                    options.max_repetitions == 1
+                        && options.options & (AUTO_ENTRY_MODES | GLOBAL | UNSTORED | LOOKUP) == 0
+                })
+            })
+            .map(|field| field.id)
+            .collect();
+        if options.options != 0
+            || options.validation_options != 0
+            || !triggers.insert(source)
+            || !triggers.is_subset(&given)
+        {
+            return Err("unsupported stored Evaluate with a field source.".into());
+        }
+        let mut expression = analyze_rule(input.clone(), context, FormulaUse::RecordOnly)?;
+        expression.dependencies = given;
+        expression.stored_evaluate = Some(StoredEvaluate {
+            triggers,
+            source: Some(source),
+        });
+        return Ok(expression);
+    };
+    if text.style.is_some() {
+        return Err("a stored Evaluate requires plain expression text.".into());
+    }
+    let mut names = om_formula::NameTable::default();
+    names.add_occurrence(occurrence.id, &occurrence.name, table.id);
+    for field in &table.fields {
+        names.add_field(table.id, field.id, &field.name);
+    }
+    let mut expression = compile_stored_evaluate_text(&text.value, &names, context, |reference| {
+        text_field(reference).is_some()
+    })?;
+    if !triggers.is_subset(&expression.dependencies) {
+        return Err("a stored Evaluate trigger must be read by its expression.".into());
+    }
+    expression.stored_evaluate = Some(StoredEvaluate {
+        triggers,
+        source: None,
+    });
+    Ok(expression)
+}
+
+fn compile_stored_evaluate_text(
+    text: &str,
+    names: &om_formula::NameTable,
+    context: &[u8],
+    allowed: impl Fn(&om_formula::Field) -> bool,
+) -> Result<Expression, String> {
+    if text.len() > MAX_CODE {
+        return Err("stored Evaluate expression is too large.".into());
+    }
+    let mut parse_context = om_formula::Context::new(names);
+    parse_context.occurrence = Key(context.to_vec()).id();
+    let compiled = om_formula::compile(text, &parse_context)
+        .map_err(|_| "cannot compile a stored Evaluate expression.")?;
+    let space = om_formula::Decimal::parse_literal("32").map(om_formula::Number::Decimal);
+    let mut remaining = MAX_NODES;
+    let mut nodes = vec![&compiled.expr];
+    while let Some(expr) = nodes.pop() {
+        if remaining == 0 {
+            return Err("stored Evaluate expression exceeds the supported limit.".into());
+        }
+        remaining -= 1;
+        match expr {
+            Expr::Field(reference) if allowed(reference) => {}
+            Expr::Text(text) if text.style.is_none() => {}
+            Expr::Call { op, args } if *op == om_formula::Opcode::CONCAT => nodes.extend(args),
+            Expr::Call { op, args }
+                if op.name() == Some("Char")
+                    && matches!(args.as_slice(), [Expr::Number(number)] if Some(number) == space.as_ref()) =>
+                {}
+            _ => return Err("unsupported expression in a stored Evaluate text join.".into()),
+        }
+    }
+    analyze_rule(compiled.expr, context, FormulaUse::RecordOnly)
+}
+
+struct RelatedWriteHop {
+    match_fields: Vec<u64>,
+    /// The equality and inequality keys of the measured self-join.
+    grouped_keys: Option<(u64, u64, GroupedAutoEntry)>,
 }
 
 /// The match fields of this table through which a formula of `table`,
@@ -6285,14 +8334,16 @@ fn parse_formula(
 /// type, text or number: this table's a stored field, not global, which the
 /// write itself may compute (it is read again with that value, #1035), the
 /// other table's a stored one, auto-entered or not (its stored value is
-/// matched; a serial key, #187). Otherwise why not.
+/// matched; a serial key, #187). Measured auto-entry may also read the
+/// first row through the grouped unequal self-join when the membership
+/// check in [`RecordPlan::answers_own`] can settle it. Otherwise why not.
 fn related_hop(
     schema: &CalcSchema,
     fields: &BTreeMap<u64, PlannedField>,
     context: u64,
-    occurrence: u64,
-    field: u64,
-) -> Result<Vec<u64>, &'static str> {
+    (occurrence, field): (u64, u64),
+    grouped: Option<GroupedAutoEntry>,
+) -> Result<RelatedWriteHop, &'static str> {
     use crate::host::FieldClass;
     use crate::meta::JoinOp;
     let to = schema
@@ -6323,7 +8374,15 @@ fn related_hop(
             "calculations over related fields through more than one relationship are unsupported.",
         );
     };
-    if hop.predicates.is_empty() || hop.predicates.iter().any(|p| p.op != JoinOp::Equal) {
+    let grouped = grouped.filter(|_| {
+        schema
+            .occurrence(context)
+            .is_some_and(|from| from.table == to.table)
+            && grouped_unequal_self_join(hop)
+    });
+    if hop.predicates.is_empty()
+        || (grouped.is_none() && hop.predicates.iter().any(|p| p.op != JoinOp::Equal))
+    {
         return Err(
             "calculations over related fields through other than = predicates are unsupported.",
         );
@@ -6335,6 +8394,34 @@ fn related_hop(
              or by a summary or a value list of field values) are unsupported.",
         );
     }
+    let grouped_keys = if let Some(entry) = grouped {
+        let group = hop
+            .predicates
+            .iter()
+            .find(|p| p.op == JoinOp::Equal)
+            .expect("grouped join has an equality key")
+            .left;
+        let key = hop
+            .predicates
+            .iter()
+            .find(|p| p.op == JoinOp::NotEqual)
+            .expect("grouped join has an inequality key")
+            .left;
+        if !fields.get(&group).is_some_and(PlannedField::given) {
+            return Err("the group field of an unequal self-join must be written explicitly.");
+        }
+        if entry == GroupedAutoEntry::Replace
+            && !fields.get(&key).is_some_and(|field| {
+                field.fresh_key()
+                    && field.options.options & !(INDEX_OPTIONS | BOOKKEEPING_OPTIONS) == 0x88
+            })
+        {
+            return Err("the row key of this unequal self-join needs a replacing UUID.");
+        }
+        Some((group, key, entry))
+    } else {
+        None
+    };
     let mut matches = Vec::new();
     for predicate in &hop.predicates {
         // Auto-entered and stored calculation keys participate in the
@@ -6362,9 +8449,37 @@ fn related_hop(
                  number, stored, not global on this table's side.",
             );
         }
+        if grouped.is_some() && ours != Some(ValueType::Text) {
+            return Err("auto-entry through an unequal self-join needs stored text match fields.");
+        }
         matches.push(predicate.left);
     }
-    Ok(matches)
+    Ok(RelatedWriteHop {
+        match_fields: matches,
+        grouped_keys,
+    })
+}
+
+fn single_line_key(value: &str) -> bool {
+    value
+        .split(['\r', '\n'])
+        .filter(|line| !line.is_empty())
+        .nth(1)
+        .is_none()
+}
+
+/// Unsorted, same-field predicates on a group key and a distinct row key.
+/// The caller establishes that both occurrences are of the same table.
+fn grouped_unequal_self_join(hop: &crate::host::Hop) -> bool {
+    use crate::meta::JoinOp::{Equal, NotEqual};
+    let [a, b] = hop.predicates.as_slice() else {
+        return false;
+    };
+    !hop.sorted()
+        && matches!((a.op, b.op), (Equal, NotEqual) | (NotEqual, Equal))
+        && a.left == a.right
+        && b.left == b.right
+        && a.left != b.left
 }
 
 /// The sort language whose text order OpenMaker's collation does not
@@ -6576,6 +8691,53 @@ mod tests {
         );
         assert_eq!(decoded(&prepared, 13), decoded(&prepared, 12));
         assert_eq!(prepared.changed_fields, vec![1, 2, 8, 9, 10, 11, 12, 13]);
+    }
+
+    #[test]
+    fn creation_time_in_text_keeps_the_local_twelve_hour_clock() {
+        let table = Table {
+            id: 0x8002,
+            name: "Example".into(),
+            fields: vec![
+                field(1, FieldKind::Normal, DataType::Text, 0, 0, 0),
+                field(2, FieldKind::Normal, DataType::Text, 1, 1, 0),
+            ],
+        };
+        let tree = KeyTree::default();
+        let system = Locale::en_us();
+        let mut file = CalcSchema::new("Example", system.clone());
+        let plan = RecordPlan::plan(&table, &tree, Some(&file), true, true, Some(&system)).unwrap();
+        let mut clock = environment();
+        clock.time = "1:26:37 AM".into();
+        let created = plan
+            .prepare(
+                WriteMode::Create,
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                &clock,
+            )
+            .unwrap();
+        let created_text = decoded(&created, 2).unwrap();
+        assert_eq!(created_text, "1:26:37 AM");
+
+        clock.time = "1:26:43 AM".into();
+        let updated = plan
+            .prepare(
+                WriteMode::Update,
+                &BTreeMap::from([(2, created_text)]),
+                &BTreeMap::from([(1, Some("Changed".into()))]),
+                &clock,
+            )
+            .unwrap();
+        assert_eq!(updated.changed_fields, [1]);
+
+        assert!(RecordPlan::from_file_schema(&table, &tree, &file).is_err());
+        assert!(RecordPlan::from_desktop_file_schema(&table, &tree, &file, false).is_err());
+        let german = Locale::de_de();
+        assert!(RecordPlan::plan(&table, &tree, Some(&file), true, true, Some(&german)).is_err());
+        assert!(RecordPlan::plan(&table, &tree, Some(&file), true, true, None).is_err());
+        file.locale.twelve_hour = false;
+        assert!(RecordPlan::plan(&table, &tree, Some(&file), true, true, Some(&system)).is_err());
     }
 
     /// A record the window holds unsaved (#1063): its values are known only
@@ -7172,6 +9334,47 @@ mod tests {
     }
 
     #[test]
+    fn a_pending_container_transfer_leaves_other_local_cells_writable() {
+        let tree = KeyTree::default();
+        let file = CalcSchema::new("Items", Locale::en_us());
+        let env = environment();
+        for (options, repetitions, cell) in [(0x6000, 1u16, 2), (0x4000, 24, 2 * 256 + 2)] {
+            let mut container = field(2, FieldKind::Normal, DataType::Container, 0, options, 0);
+            container.options[24..26].copy_from_slice(&repetitions.to_be_bytes());
+            let table = Table {
+                id: 0x8002,
+                name: "Items".into(),
+                fields: vec![
+                    field(1, FieldKind::Normal, DataType::Text, 0, 0, 0),
+                    container,
+                ],
+            };
+            assert!(RecordPlan::from_desktop_file_schema(&table, &tree, &file, false).is_err());
+            let plan = RecordPlan::from_desktop_file_schema(&table, &tree, &file, true).unwrap();
+            let existing =
+                BTreeMap::from([(1, "Before".into()), (cell, "Existing reference".into())]);
+            let changes = BTreeMap::from([(1, Some("Example".into()))]);
+            for (mode, row) in [
+                (WriteMode::Create, &BTreeMap::new()),
+                (WriteMode::Update, &existing),
+            ] {
+                let prepared = plan.prepare(mode, row, &changes, &env).unwrap();
+                assert_eq!(prepared.changed_fields, [1]);
+                assert_eq!(decoded(&prepared, 1).as_deref(), Some("Example"));
+                assert!(!prepared.values.contains_key(&cell));
+            }
+            let refused = plan.compute(
+                WriteMode::Update,
+                &existing,
+                &BTreeMap::from([(cell, None)]),
+                &env,
+                Entry::script(false, false),
+            );
+            assert_eq!(refused.err().and_then(|e| e.code), Some(error::UNAVAILABLE));
+        }
+    }
+
+    #[test]
     fn container_dependencies_plan_and_oversized_cells_fail_before_transport() {
         // A calculation reading a container plans: a write's container
         // reader gives it the data (script oracle s34-containers-calc).
@@ -7190,6 +9393,108 @@ mod tests {
             .unwrap()
             .to_string()
             .contains("single-cell size"));
+    }
+
+    #[test]
+    fn repeated_filenames_follow_only_the_changed_container_repetition() {
+        struct FileNames;
+        impl ContainerReader for FileNames {
+            fn value(&self, _: u64, text: &str) -> Option<om_calc::Container> {
+                Some(om_calc::Container::file(text, vec![1]))
+            }
+
+            fn data(&self, _: u64, _: &[u8]) -> Option<om_calc::eval::StoredContainer> {
+                None
+            }
+        }
+
+        for repetitions in [4u16, 24, 25] {
+            let mut table = table();
+            table.fields.retain(|field| field.id <= 2);
+            let mut attachment = field(3, FieldKind::Normal, DataType::Container, 0, 0, 0);
+            attachment.options[24..26].copy_from_slice(&repetitions.to_be_bytes());
+            let options = if repetitions == 24 { 0x2000_0088 } else { 0x88 };
+            let mut filename = field(4, FieldKind::Normal, DataType::Text, 0, options, 0);
+            filename.options[24..26].copy_from_slice(&repetitions.to_be_bytes());
+            table.fields.extend([attachment, filename]);
+            let formulas = [(4, 5, "GetContainerAttribute ( Field3 ; \"Filename\" )")];
+            let plan = plan_of(&table, &formulas, &[]).unwrap();
+            assert!(plan_with(&table, &formulas, &[], Vec::new(), false).is_err());
+            assert!(plan_of(
+                &table,
+                &[(4, 5, "GetContainerAttribute ( Field3 ; \"Width\" )")],
+                &[]
+            )
+            .is_err());
+            let mut env = environment();
+            env.containers = Some(Arc::new(FileNames));
+            let prepare = |mode, row: &BTreeMap<_, _>, changes: &BTreeMap<_, _>| {
+                plan.prepare(mode, row, changes, &env).unwrap()
+            };
+            let title = BTreeMap::from([(1, Some("One".into()))]);
+            let new = prepare(WriteMode::Create, &BTreeMap::new(), &title);
+            assert_eq!(new.changed_fields, [1]);
+
+            let last_attachment = cell_of(3, u32::from(repetitions)).unwrap();
+            let last_filename = cell_of(4, u32::from(repetitions)).unwrap();
+            let populated = BTreeMap::from([(3, Some("red.png".into()))]);
+            let refused = plan.prepare(WriteMode::Create, &BTreeMap::new(), &populated, &env);
+            assert_eq!(refused.err().and_then(|e| e.code), Some(error::UNAVAILABLE));
+            let unrelated = BTreeMap::from([
+                (3, "red.png".into()),
+                (4, "red.png".into()),
+                (
+                    cell_of(3, u32::from(repetitions - 1)).unwrap(),
+                    "middle.png".into(),
+                ),
+                (
+                    cell_of(4, u32::from(repetitions - 1)).unwrap(),
+                    "middle.png".into(),
+                ),
+            ]);
+            let inserted = prepare(
+                WriteMode::Update,
+                &unrelated,
+                &BTreeMap::from([(last_attachment, Some("green.png".into()))]),
+            );
+            assert_eq!(inserted.changed_fields, [last_attachment, last_filename]);
+            assert_eq!(
+                decoded(&inserted, last_filename).as_deref(),
+                Some("green.png")
+            );
+
+            let mut attached = unrelated;
+            attached.extend([
+                (last_attachment, "green.png".into()),
+                (last_filename, "green.png".into()),
+            ]);
+            let replaced = prepare(
+                WriteMode::Update,
+                &attached,
+                &BTreeMap::from([(last_attachment, Some("blue.png".into()))]),
+            );
+            assert_eq!(replaced.changed_fields, [last_attachment, last_filename]);
+            assert_eq!(
+                decoded(&replaced, last_filename).as_deref(),
+                Some("blue.png")
+            );
+            let cleared = prepare(
+                WriteMode::Update,
+                &attached,
+                &BTreeMap::from([(last_attachment, None)]),
+            );
+            assert_eq!(cleared.changed_fields, [last_attachment, last_filename]);
+            assert_eq!(cleared.values.get(&last_filename), Some(&None));
+            assert_eq!(
+                prepare(WriteMode::Update, &attached, &title).changed_fields,
+                [1]
+            );
+            if repetitions == 4 {
+                let mut mismatched = table;
+                mismatched.fields[2].options[24..26].copy_from_slice(&25u16.to_be_bytes());
+                assert!(plan_of(&mismatched, &formulas, &[]).is_err());
+            }
+        }
     }
 
     #[test]
@@ -7259,7 +9564,7 @@ mod tests {
         formulas: &[(u64, u64, &str)],
         leaves: &[(u64, u64, Vec<u8>)],
     ) -> Result<RecordPlan, DataError> {
-        plan_with(table, formulas, leaves, Vec::new())
+        plan_with(table, formulas, leaves, Vec::new(), true)
     }
 
     /// [`plan_of`] with other keys of the file (value lists).
@@ -7268,6 +9573,7 @@ mod tests {
         formulas: &[(u64, u64, &str)],
         leaves: &[(u64, u64, Vec<u8>)],
         mut entries: Vec<(Vec<Vec<u8>>, Vec<u8>)>,
+        local: bool,
     ) -> Result<RecordPlan, DataError> {
         let path = |field: u64, rest: &[u64]| -> Vec<Vec<u8>> {
             [table.id, 3, 5, field]
@@ -7290,7 +9596,276 @@ mod tests {
             tree.insert(&segments, om_hbam::slot::ChunkKind::Leaf, Some(value))
                 .unwrap();
         }
-        RecordPlan::from_schema(table, &tree)
+        RecordPlan::plan(table, &tree, None, false, local, None)
+    }
+
+    #[test]
+    fn a_named_auto_entry_reads_an_indirect_field_only_on_its_direct_trigger() {
+        let table = Table {
+            id: 0x8002,
+            name: "Example".into(),
+            fields: vec![
+                field(1, FieldKind::Normal, DataType::Text, 0, 0, 0),
+                field(2, FieldKind::Normal, DataType::Text, 0, 0, 0),
+                field(3, FieldKind::Normal, DataType::Text, 0, 0, 0),
+                field(20, FieldKind::Normal, DataType::Text, 0, 0xa8, 0),
+            ],
+        };
+        let mut schema = CalcSchema::new("Example", Locale::en_us());
+        schema.add_table(table.id, &table.name);
+        schema.add_occurrence(0xd0_0002, &table.name, table.id);
+        for field in &table.fields {
+            schema.add_field(
+                table.id,
+                crate::host::FieldDef::data(field.id, &field.name, ValueType::Text),
+            );
+        }
+        schema.add_custom_function(
+            1,
+            om_calc::eval::CustomFunction {
+                name: "ReadNamed".into(),
+                parameters: vec!["name".into()],
+                body: Expr::GetField {
+                    arg: Box::new(Expr::Local(0)),
+                    need_field_ref: 0,
+                },
+            },
+        );
+        let mut context = om_formula::Context::new(schema.names());
+        context.occurrence = Some(0xd0_0002);
+        let formula = om_formula::compile("Field1 & \":\" & ReadNamed ( Field2 )", &context)
+            .unwrap()
+            .expr;
+        let polish = om_formula::polish::encode(&formula);
+        let mut tree = KeyTree::default();
+        let entries = [(4, CONTEXT), (6, polish.as_slice())].map(|(key, bytes)| {
+            (
+                [table.id, 3, 5, 20, 5, key].map(om_hbam::slot::uint_segment),
+                bytes,
+            )
+        });
+        for (path, bytes) in &entries {
+            let segments = path.each_ref().map(|part| KeySegment(part));
+            tree.insert(&segments, om_hbam::slot::ChunkKind::Leaf, Some(bytes))
+                .unwrap();
+        }
+        let plan = RecordPlan::from_desktop_file_schema(&table, &tree, &schema, true).unwrap();
+        let entry = Entry::script(false, false);
+        let mut row = [
+            (1, "one".into()),
+            (2, "Field3".into()),
+            (3, "A1".into()),
+            (20, "one:A1".into()),
+        ]
+        .into();
+        let mut env = environment();
+        env.context.sequence = WriteSequence::Local;
+        let named = BTreeMap::from([(3, Some("A2".into()))]);
+        assert_eq!(
+            plan.compute(WriteMode::Update, &row, &named, &env, entry)
+                .unwrap(),
+            named
+        );
+        row.insert(3, "A2".into());
+        for (assignments, expected) in [
+            (vec![(1, "one")], "one:A2"),
+            (vec![(1, "three"), (3, "A3")], "three:A2"),
+            (vec![(3, "A3"), (1, "three")], "three:A3"),
+            (vec![(1, "three"), (3, "A3"), (1, "three")], "three:A3"),
+        ] {
+            let assignments: Vec<_> = assignments
+                .into_iter()
+                .map(|(cell, value)| (cell, Some(value.into())))
+                .collect();
+            let changes = assignments.iter().cloned().collect();
+            env.context.assignments = Some(Arc::new(assignments));
+            let changed = plan
+                .compute(WriteMode::Update, &row, &changes, &env, entry)
+                .unwrap();
+            assert_eq!(changed[&20].as_deref(), Some(expected));
+        }
+        let qualified_value = Some("Example::Field3".into());
+        env.context.assignments = Some(Arc::new(vec![(2, qualified_value.clone())]));
+        let qualified = BTreeMap::from([(2, qualified_value)]);
+        assert_eq!(
+            plan.compute(WriteMode::Update, &row, &qualified, &env, entry)
+                .unwrap_err()
+                .code,
+            Some(error::UNAVAILABLE)
+        );
+        let mut keep_table = table;
+        keep_table.fields[3] = field(20, FieldKind::Normal, DataType::Text, 0, 0x28, 0);
+        let keep = RecordPlan::from_desktop_file_schema(&keep_table, &tree, &schema, true).unwrap();
+        let mut creation = env;
+        creation.context.record_number = Some(RecordNumber::LocalNewRecord(1));
+        let assignments = vec![
+            (2, Some("Field3".into())),
+            (1, Some("one".into())),
+            (3, Some("A1".into())),
+        ];
+        let edits = assignments.iter().cloned().collect();
+        creation.context.assignments = Some(Arc::new(assignments));
+        for (plan, expected) in [(&keep, ":"), (&plan, "one:")] {
+            let saved = plan
+                .compute(
+                    WriteMode::Create,
+                    &BTreeMap::new(),
+                    &edits,
+                    &creation,
+                    entry,
+                )
+                .unwrap();
+            assert_eq!(saved[&20].as_deref(), Some(expected));
+        }
+        creation.context.assignments = None;
+        assert_eq!(
+            plan.compute(
+                WriteMode::Create,
+                &BTreeMap::new(),
+                &edits,
+                &creation,
+                entry
+            )
+            .unwrap_err()
+            .code,
+            Some(error::UNAVAILABLE)
+        );
+    }
+
+    #[test]
+    fn creation_date_is_used_with_a_calculated_auto_entry_value() {
+        // The closed FileMaker Pro copies held both option words with
+        // selector 0 and a saved formula.
+        for options in [0x0000_0009, 0x0000_0089] {
+            let mut table = table();
+            table
+                .fields
+                .push(field(20, FieldKind::Normal, DataType::Date, 0, options, 0));
+            let mut formulas = base_formulas();
+            formulas.push((20, 5, "Date ( 1 ; 15 ; 2030 )"));
+            let plan = plan_of(&table, &formulas, &[]).unwrap();
+            let environment = environment();
+            let created = plan
+                .prepare(
+                    WriteMode::Create,
+                    &BTreeMap::new(),
+                    &BTreeMap::new(),
+                    &environment,
+                )
+                .unwrap();
+            assert_eq!(
+                decoded(&created, 20).as_deref(),
+                Some(environment.date.as_str())
+            );
+
+            let explicit = "3/3/2031";
+            let saved = plan
+                .prepare_entry(
+                    WriteMode::Create,
+                    &BTreeMap::new(),
+                    &BTreeMap::from([(20, Some(explicit.into()))]),
+                    &environment,
+                    Entry {
+                        keep_written: true,
+                        ..Entry::script(false, false)
+                    },
+                )
+                .unwrap();
+            assert_eq!(decoded(&saved, 20).as_deref(), Some(explicit));
+
+            for extra in [ALWAYS_EVALUATE, 0x100] {
+                *table.fields.last_mut().unwrap() =
+                    field(20, FieldKind::Normal, DataType::Date, 0, options | extra, 0);
+                assert!(plan_of(&table, &formulas, &[])
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains("multiple auto-entry modes"));
+            }
+        }
+    }
+
+    #[test]
+    fn combined_creation_date_refuses_inputs_set_before_first_commit() {
+        let mut table = table();
+        table.fields.retain(|field| field.id <= 2);
+        table.fields.extend([
+            field(20, FieldKind::Normal, DataType::Date, 0, 0x0000_0089, 0),
+            field(21, FieldKind::Calculation, DataType::Number, 0, 0, 0),
+        ]);
+        let environment = environment();
+        let entry = Entry {
+            keep_written: true,
+            ..Entry::script(false, false)
+        };
+        for expression in [
+            "Date ( 1 ; 15 ; 2030 ) + Length ( Field1 )",
+            "Date ( 1 ; 15 ; 2030 ) + Field21",
+        ] {
+            let formulas = [(20, 5, expression), (21, 5, "Length ( Field1 )")];
+            let plan = plan_of(&table, &formulas, &[]).unwrap();
+            let created = plan
+                .prepare_entry(
+                    WriteMode::Create,
+                    &BTreeMap::new(),
+                    &BTreeMap::new(),
+                    &environment,
+                    entry,
+                )
+                .unwrap();
+            assert_eq!(
+                decoded(&created, 20).as_deref(),
+                Some(environment.date.as_str())
+            );
+
+            let result = plan.prepare_entry(
+                WriteMode::Create,
+                &BTreeMap::new(),
+                &BTreeMap::from([(1, Some("abc".into()))]),
+                &environment,
+                entry,
+            );
+            assert_eq!(
+                result.err().and_then(|error| error.code),
+                Some(error::UNAVAILABLE)
+            );
+        }
+    }
+
+    #[test]
+    fn combined_creation_date_refuses_updates_that_would_run_its_calculation() {
+        for (options, target_update, should_refuse) in [
+            (0x0000_0089, (1, Some("abc".into())), true),
+            (0x0000_0009, (20, None), true),
+            (0x0000_0009, (1, Some("abc".into())), false),
+            (0x0000_0089, (2, Some("unrelated".into())), false),
+        ] {
+            let mut table = table();
+            table.fields.retain(|field| field.id <= 2);
+            table
+                .fields
+                .push(field(20, FieldKind::Normal, DataType::Date, 0, options, 0));
+            let formulas = [(
+                20,
+                5,
+                "If ( IsEmpty ( Field20 ) ; Date ( 1 ; 15 ; 2030 ) ; \
+                 Date ( 1 ; 15 ; 2030 ) + Length ( Field1 ) )",
+            )];
+            let plan = plan_of(&table, &formulas, &[]).unwrap();
+            let stored = BTreeMap::from([(1, "previous".into()), (20, "11/26/2026".into())]);
+            let result = plan.prepare_entry(
+                WriteMode::Update,
+                &stored,
+                &BTreeMap::from([target_update]),
+                &environment(),
+                Entry::script(false, false),
+            );
+            if should_refuse {
+                assert_eq!(result.err().unwrap().code, Some(error::UNAVAILABLE));
+            } else {
+                assert_eq!(decoded(&result.unwrap(), 20), None, "date is unchanged");
+            }
+        }
     }
 
     const INITIALS: &str = "Case ( not IsEmpty ( Field2 ) ; Left ( Field2 ; 1 ) ; \
@@ -7352,6 +9927,91 @@ mod tests {
         assert_eq!(decoded(&updated, 22).as_deref(), Some("10/30/2026"));
         // Field 21 reads no field: it stays as it was computed at creation.
         assert!(!updated.values.contains_key(&21));
+    }
+
+    #[test]
+    fn stored_record_number_uses_creation_position_and_keeps_it_on_edit() {
+        let mut table = table();
+        table.fields.push(field(
+            23,
+            FieldKind::Calculation,
+            DataType::Number,
+            0,
+            0x80000,
+            0,
+        ));
+        let mut formulas = base_formulas();
+        formulas.push((23, 5, "Get ( RecordNumber )"));
+        let plan = plan_of(&table, &formulas, &[]).unwrap();
+        let changes = BTreeMap::from([(1, Some("Ada".into()))]);
+        let mut at_creation = environment();
+        at_creation.context.record_number = Some(RecordNumber::LocalNewRecord(3));
+        let created = plan
+            .prepare(WriteMode::Create, &BTreeMap::new(), &changes, &at_creation)
+            .unwrap();
+        assert_eq!(decoded(&created, 23).as_deref(), Some("3"));
+        at_creation.context.record_number = Some(RecordNumber::LocalFirstRelated);
+        at_creation.context.sequence = WriteSequence::Local;
+        let related = plan
+            .prepare(WriteMode::Create, &BTreeMap::new(), &changes, &at_creation)
+            .unwrap();
+        assert_eq!(decoded(&related, 23).as_deref(), Some("1"));
+        at_creation.context.sequence = WriteSequence::Unmeasured;
+        for number in [
+            None,
+            Some(RecordNumber::Window(3)),
+            Some(RecordNumber::LocalFirstRelated),
+        ] {
+            at_creation.context.record_number = number;
+            let error = plan
+                .prepare(WriteMode::Create, &BTreeMap::new(), &changes, &at_creation)
+                .err()
+                .unwrap();
+            assert_eq!(error.code, Some(error::UNAVAILABLE));
+        }
+        let hosted = plan_with(&table, &formulas, &[], Vec::new(), false)
+            .err()
+            .unwrap();
+        assert_eq!(hosted.code, Some(error::UNAVAILABLE));
+
+        let mut row = existing();
+        row.insert(23, "3".into());
+        let edited = plan
+            .prepare(WriteMode::Update, &row, &changes, &environment())
+            .unwrap();
+        assert!(
+            !edited.values.contains_key(&23),
+            "preserve the stored number"
+        );
+
+        at_creation.context.sequence = WriteSequence::Local;
+        for (options, position, supported) in [
+            (0x8008_0000, RecordNumber::LocalFirstRelated, true),
+            (0xc008_0000, RecordNumber::LocalFirstRelated, false),
+            (0x8008_0000, RecordNumber::Window(1), false),
+        ] {
+            at_creation.context.record_number = Some(position);
+            *table.fields.last_mut().unwrap() =
+                field(23, FieldKind::Calculation, DataType::Number, 0, options, 0);
+            let index_plan = plan_of(&table, &formulas, &[]).unwrap();
+            let result =
+                index_plan.prepare(WriteMode::Create, &BTreeMap::new(), &changes, &at_creation);
+            if supported {
+                assert_eq!(decoded(&result.unwrap(), 23).as_deref(), Some("1"));
+            } else {
+                assert_eq!(result.err().unwrap().code, Some(error::UNAVAILABLE));
+            }
+        }
+
+        for (data_type, source) in [
+            (DataType::Number, "Get ( RecordNumber ) + 0"),
+            (DataType::Text, "Get ( RecordNumber )"),
+        ] {
+            *table.fields.last_mut().unwrap() =
+                field(23, FieldKind::Calculation, data_type, 0, 0x80000, 0);
+            *formulas.last_mut().unwrap() = (23, 5, source);
+            assert!(plan_of(&table, &formulas, &[]).is_err(), "{source}");
+        }
     }
 
     /// `Get ( LayoutNumber )`, `Get ( RecordNumber )`,
@@ -7417,7 +10077,12 @@ mod tests {
             host_timestamp: host.clone(),
             // A row typed after two related rows of an unsorted portal
             // (#1038).
-            record_number: Some(3),
+            record_number: Some(RecordNumber::Window(3)),
+            creation_utc_clock: None,
+            sequence: WriteSequence::Unmeasured,
+            assignments: None,
+            file_variables: None,
+            other_globals: None,
         };
         let created = write(known.clone(), WriteMode::Create).unwrap();
         assert_eq!(
@@ -7481,10 +10146,10 @@ mod tests {
         let mut checks = formulas.clone();
         checks.push((24, FIELD_VALIDATION, "Get ( RecordNumber ) > 0"));
         let validated = plan_of(&validated, &checks, &[]).unwrap();
-        let validate = |record_number| {
+        let validate = |record_number: Option<u64>| {
             let environment = RecordEnvironment {
                 context: WriteContext {
-                    record_number,
+                    record_number: record_number.map(RecordNumber::Window),
                     ..known.clone()
                 },
                 ..environment()
@@ -7558,6 +10223,384 @@ mod tests {
         let filled = create(&plan, &[(1, "a")]).unwrap();
         assert_eq!(decoded(&filled, 20).as_deref(), Some("xa"));
         assert_eq!(decoded(&filled, 21).as_deref(), Some("ya"));
+    }
+
+    #[test]
+    fn local_text_self_restores_its_default_when_cleared() {
+        let id = 20;
+        for options in [0x0000_0088, 0xa000_0088] {
+            let table = Table {
+                fields: vec![field(id, FieldKind::Normal, DataType::Text, 0, options, 0)],
+                ..table()
+            };
+            let formula = [(id, 5, r#"If ( IsEmpty ( Self ) ; "Draft" ; Self )"#)];
+            let plan = plan_of(&table, &formula, &[]).unwrap();
+            let entry = Entry::script(false, false);
+            let env = RecordEnvironment {
+                context: WriteContext {
+                    record_number: Some(RecordNumber::LocalNewRecord(2)),
+                    ..WriteContext::default()
+                },
+                ..environment()
+            };
+            let empty = BTreeMap::new();
+            let no_changes = BTreeMap::new();
+            let default = BTreeMap::from([(id, Some("Draft".into()))]);
+            let created = plan.compute(WriteMode::Create, &empty, &no_changes, &env, entry);
+            assert_eq!(created.unwrap(), default);
+            let draft = BTreeMap::from([(id, "Draft".into())]);
+            // Text that looks numeric still reaches Self as text.
+            let proposed = BTreeMap::from([(id, Some("007".into()))]);
+            assert_eq!(
+                plan.compute(WriteMode::Update, &draft, &proposed, &env, entry)
+                    .unwrap(),
+                proposed
+            );
+            let typed = BTreeMap::from([(id, "007".into())]);
+            assert_eq!(
+                plan.compute(
+                    WriteMode::Update,
+                    &typed,
+                    &BTreeMap::from([(id, None)]),
+                    &env,
+                    entry,
+                )
+                .unwrap(),
+                default
+            );
+            let hosted = plan_with(&table, &formula, &[], Vec::new(), false).unwrap();
+            assert_eq!(
+                hosted
+                    .compute(WriteMode::Create, &empty, &no_changes, &env, entry)
+                    .unwrap_err()
+                    .code,
+                Some(error::UNAVAILABLE)
+            );
+        }
+    }
+
+    #[test]
+    fn a_local_date_self_clamp_uses_the_proposed_date() {
+        let table = Table {
+            fields: vec![
+                field(20, FieldKind::Normal, DataType::Date, 0, 0x88, 0),
+                field(21, FieldKind::Normal, DataType::Text, 0, 0, 0),
+            ],
+            ..table()
+        };
+        let formulas = [(
+            20,
+            5,
+            "If ( Self > Get ( CurrentDate ) ; Get ( CurrentDate ) ; Self )",
+        )];
+        let plan = plan_of(&table, &formulas, &[]).unwrap();
+        let mut env = environment();
+        let entry = Entry::script(false, false);
+        for position in [
+            RecordNumber::LocalNewRecord(2),
+            RecordNumber::LocalSortedNewRecord {
+                position: 2,
+                after: 1,
+            },
+        ] {
+            env.context.record_number = Some(position);
+            let note_only = BTreeMap::from([(21, Some("Note only".into()))]);
+            let created = plan
+                .compute(WriteMode::Create, &BTreeMap::new(), &note_only, &env, entry)
+                .unwrap();
+            assert_eq!(created, note_only);
+        }
+        let existing = BTreeMap::from([(20, "10/1/2026".into())]);
+        let known = |_, _, _| false;
+        for (proposed, expected) in [
+            (Some("10/27/2026"), Some("10/27/2026")),
+            (Some("10/28/2026"), Some("10/28/2026")),
+            (Some("10/29/2026"), Some("10/28/2026")),
+            (None, None),
+        ] {
+            let changes = BTreeMap::from([(20, proposed.map(str::to_owned))]);
+            let computed = plan
+                .compute(WriteMode::Update, &existing, &changes, &env, entry)
+                .unwrap();
+            assert_eq!(
+                computed,
+                BTreeMap::from([(20, expected.map(str::to_owned))])
+            );
+            let (pending, unknown) = plan
+                .pending_row(
+                    WriteMode::Update,
+                    &existing,
+                    &changes,
+                    &env,
+                    (entry, (false, false), &known),
+                )
+                .unwrap();
+            assert_eq!(
+                pending.get(&20).map_or("", String::as_str),
+                expected.unwrap_or_default()
+            );
+            assert_eq!(unknown.contains(&20), proposed != expected);
+        }
+        let definitions = plan.schema.table(table.id).unwrap();
+        assert_eq!(
+            check_related_date_self(&definitions.fields[&20], &plan.schema.locale)
+                .unwrap_err()
+                .code,
+            Some(error::UNAVAILABLE)
+        );
+        assert!(check_related_date_self(&definitions.fields[&21], &plan.schema.locale).is_ok());
+        let invalid = BTreeMap::from([(20, Some("not-a-date".into()))]);
+        assert_eq!(
+            plan.compute(WriteMode::Update, &existing, &invalid, &env, entry)
+                .unwrap_err()
+                .code,
+            Some(error::UNAVAILABLE)
+        );
+    }
+
+    #[test]
+    fn a_local_number_auto_entry_reads_the_proposed_self() {
+        let table = Table {
+            id: 0x8002,
+            name: "Items".into(),
+            fields: vec![
+                field(1, FieldKind::Normal, DataType::Text, 0, 0, 0),
+                field(20, FieldKind::Normal, DataType::Number, 0, 0x88, 0),
+                field(21, FieldKind::Normal, DataType::Number, 0, 0x08, 0),
+                field(22, FieldKind::Normal, DataType::Number, 0, 0xa8, 0),
+            ],
+        };
+        let formula = "If ( IsEmpty ( Self ) ; 0 ; Self + 1 )";
+        let formulas = [
+            (20, 5, formula),
+            (21, 5, formula),
+            (22, 5, "If ( IsEmpty ( Self ) ; 0 ; Self )"),
+        ];
+        let hosted = plan_with(&table, &formulas, &[], Vec::new(), false).unwrap();
+        let plan = plan_of(&table, &formulas, &[]).unwrap();
+        let entry = Entry::script(false, false);
+        let held_create = Entry {
+            keep_written: true,
+            ..entry
+        };
+        let env = RecordEnvironment {
+            context: WriteContext {
+                record_number: Some(RecordNumber::LocalNewRecord(1)),
+                ..WriteContext::default()
+            },
+            ..environment()
+        };
+        let empty = BTreeMap::new();
+        let create = plan
+            .compute(
+                WriteMode::Create,
+                &empty,
+                &BTreeMap::new(),
+                &env,
+                held_create,
+            )
+            .unwrap();
+        assert_eq!(
+            create,
+            BTreeMap::from([
+                (20, Some("0".into())),
+                (21, Some("0".into())),
+                (22, Some("0".into())),
+            ])
+        );
+        let propose = BTreeMap::from([
+            (20, Some("25".into())),
+            (21, Some("25".into())),
+            (22, Some("25".into())),
+        ]);
+        let values = plan
+            .compute(WriteMode::Create, &empty, &propose, &env, held_create)
+            .unwrap();
+        assert_eq!(
+            values,
+            BTreeMap::from([
+                (20, Some("26".into())),
+                (21, Some("25".into())),
+                (22, Some("25".into())),
+            ])
+        );
+        let row = BTreeMap::from([(20, "7".into()), (21, "8".into()), (22, "9".into())]);
+        let updated = plan
+            .compute(WriteMode::Update, &row, &propose, &env, entry)
+            .unwrap();
+        assert_eq!(updated, values);
+        let cleared = plan
+            .compute(
+                WriteMode::Update,
+                &row,
+                &BTreeMap::from([(20, None), (21, None), (22, None)]),
+                &env,
+                entry,
+            )
+            .unwrap();
+        assert_eq!(cleared, create);
+        let note = BTreeMap::from([(1, Some("unrelated".into()))]);
+        assert_eq!(
+            plan.compute(WriteMode::Update, &row, &note, &env, entry)
+                .unwrap(),
+            note
+        );
+        let unmeasured = RecordEnvironment {
+            context: WriteContext {
+                record_number: Some(RecordNumber::Window(1)),
+                ..WriteContext::default()
+            },
+            ..environment()
+        };
+        let sorted = WriteContext {
+            record_number: Some(RecordNumber::LocalSortedNewRecord {
+                position: 2,
+                after: 1,
+            }),
+            ..WriteContext::default()
+        };
+        assert_eq!(
+            plan.check_creation_context(&sorted, held_create)
+                .unwrap_err()
+                .code,
+            Some(error::UNAVAILABLE)
+        );
+        for (plan, env, entry) in [
+            (&plan, &unmeasured, held_create),
+            (&hosted, &env, held_create),
+            (&plan, &unmeasured, Entry::import(true)),
+        ] {
+            assert_eq!(
+                plan.compute(WriteMode::Create, &empty, &propose, env, entry)
+                    .unwrap_err()
+                    .code,
+                Some(error::UNAVAILABLE)
+            );
+        }
+        assert_eq!(
+            plan.compute(
+                WriteMode::Create,
+                &empty,
+                &propose,
+                &unmeasured,
+                Entry::import(false)
+            )
+            .unwrap(),
+            propose
+        );
+
+        let text_table = Table {
+            fields: vec![
+                field(1, FieldKind::Normal, DataType::Text, 0, 0, 0),
+                field(20, FieldKind::Normal, DataType::Text, 0, 0x88, 0),
+            ],
+            ..table
+        };
+        let unmeasured_self = plan_of(&text_table, &[(20, 5, "Trim ( Self )")], &[]).unwrap();
+        assert_eq!(
+            unmeasured_self
+                .compute(WriteMode::Update, &row, &note, &env, entry)
+                .unwrap(),
+            note
+        );
+        assert_eq!(
+            unmeasured_self
+                .compute(
+                    WriteMode::Update,
+                    &row,
+                    &BTreeMap::from([(20, Some(" proposed ".into()))]),
+                    &env,
+                    entry
+                )
+                .unwrap_err()
+                .code,
+            Some(error::UNAVAILABLE)
+        );
+    }
+
+    #[test]
+    fn first_related_create_keeps_the_assigned_value_of_an_indexed_self_default() {
+        let mut table = Table {
+            id: 0x8002,
+            name: "Items".into(),
+            fields: vec![
+                field(1, FieldKind::Normal, DataType::Text, 0, 0, 0),
+                field(20, FieldKind::Normal, DataType::Number, 0, 0x8000_0008, 0),
+            ],
+        };
+        let mut formulas = vec![(20, 5, "If ( IsEmpty ( Self ) ; 0 ; Self )")];
+        let entry = Entry {
+            keep_written: true,
+            ..Entry::script(false, false)
+        };
+        let mut env = environment();
+        env.context.record_number = Some(RecordNumber::LocalFirstRelated);
+        env.context.sequence = WriteSequence::Local;
+        for (options, source, assigned_result) in [
+            (0x0000_0088, "If ( IsEmpty ( Self ) ; 0 ; Self + 1 )", "26"),
+            (0x8000_0008, "If ( IsEmpty ( Self ) ; 0 ; Self )", "25"),
+        ] {
+            table.fields[1] = field(20, FieldKind::Normal, DataType::Number, 0, options, 0);
+            formulas[0] = (20, 5, source);
+            let plan = plan_of(&table, &formulas, &[]).unwrap();
+            plan.check_creation_context(&env.context, Entry::script(false, false))
+                .unwrap();
+            for (assigned, expected) in [(None, "0"), (Some("25"), assigned_result)] {
+                let mut changes = BTreeMap::from([(1, Some("linked".into()))]);
+                if let Some(value) = assigned {
+                    changes.insert(20, Some(value.into()));
+                }
+                let computed = plan
+                    .compute(WriteMode::Create, &BTreeMap::new(), &changes, &env, entry)
+                    .unwrap();
+                assert_eq!(computed[&20].as_deref(), Some(expected));
+            }
+        }
+        table.fields.push(field(
+            21,
+            FieldKind::Calculation,
+            DataType::Number,
+            0,
+            0x8008_0000,
+            0,
+        ));
+        formulas.push((21, 5, "Get ( RecordNumber )"));
+        let combined = plan_of(&table, &formulas, &[]).unwrap();
+        assert_eq!(
+            combined
+                .check_creation_context(&env.context, entry)
+                .unwrap_err()
+                .code,
+            Some(error::UNAVAILABLE)
+        );
+        env.context.record_number = Some(RecordNumber::LocalFirstRelatedUuid { key: 1 });
+        let assigned = BTreeMap::from([(20, Some("25".into()))]);
+        let saved = combined
+            .compute(WriteMode::Create, &BTreeMap::new(), &assigned, &env, entry)
+            .unwrap();
+        assert_eq!(saved[&20].as_deref(), Some("25"));
+        assert_eq!(saved[&21].as_deref(), Some("1"));
+
+        table.fields[0] = field(
+            1,
+            FieldKind::Normal,
+            DataType::Text,
+            0,
+            0xa000_0088,
+            COPIED_UUID_KEY_VALIDATION,
+        );
+        formulas.push((1, 5, "Get ( UUID )"));
+        let validated = plan_of(&table, &formulas, &[]).unwrap();
+        let assigned = BTreeMap::from([(1, Some("copied text".into()))]);
+        // A related creation only relaxes the format of its own copied key.
+        env.context.record_number = Some(RecordNumber::LocalFirstRelatedUuid { key: 2 });
+        assert_eq!(
+            validated
+                .compute(WriteMode::Create, &BTreeMap::new(), &assigned, &env, entry)
+                .unwrap_err()
+                .code,
+            Some(error::REQUIRED)
+        );
     }
 
     #[test]
@@ -8142,6 +11185,63 @@ mod tests {
         }
     }
 
+    #[test]
+    fn local_membership_without_a_reference_accepts_written_text() {
+        let table = Table {
+            id: 0x8002,
+            name: "Example".into(),
+            fields: vec![
+                field(6, FieldKind::Normal, DataType::Text, 0, 0, 0),
+                field(7, FieldKind::Normal, DataType::Text, 0, 0, 0x100),
+            ],
+        };
+        // Include the measured field definition, with no member 07.
+        let definition = (7, 2, table.fields[1].options.to_vec());
+        let plan = plan_with(
+            &table,
+            &[],
+            std::slice::from_ref(&definition),
+            Vec::new(),
+            true,
+        )
+        .unwrap();
+        let input = BTreeMap::from([(7, Some("Other".into()))]);
+        for entry in [Entry::default(), Entry::script(false, false)] {
+            plan.check_entry(7, "Other", entry).unwrap();
+            assert_eq!(
+                plan.compute(
+                    WriteMode::Update,
+                    &BTreeMap::new(),
+                    &input,
+                    &environment(),
+                    entry
+                )
+                .unwrap(),
+                input
+            );
+        }
+        assert!(plan_with(
+            &table,
+            &[],
+            std::slice::from_ref(&definition),
+            Vec::new(),
+            false
+        )
+        .is_err());
+        assert!(plan_with(
+            &table,
+            &[],
+            &[definition, (7, FIELD_VALUE_LIST, list_reference(1))],
+            Vec::new(),
+            true
+        )
+        .is_err());
+        let mut strict = table;
+        strict.fields[1].options[12..16].copy_from_slice(&0x104_u32.to_be_bytes());
+        let strict_definition = (7, 2, strict.fields[1].options.to_vec());
+        assert!(plan_with(&strict, &[], &[strict_definition], Vec::new(), true).is_err());
+    }
+
     /// Value list `id` of the catalog `[21, 5, id]`: custom values, or the
     /// values of `field` of occurrence `0xd0_0002`.
     fn value_list(
@@ -8176,6 +11276,83 @@ mod tests {
     /// bookkeeping (as FMUpgradeTool writes it, script oracle s18).
     fn list_reference(id: u8) -> Vec<u8> {
         vec![2, 1, id, 0x90, 0, 0, 2, 1, 0, 0, 0, 0, 0xff]
+    }
+
+    #[test]
+    fn a_dangling_data_entry_list_does_not_block_scripted_or_unrelated_writes() {
+        let table = Table {
+            id: 0x8002,
+            name: "Example".into(),
+            fields: vec![
+                field(6, FieldKind::Normal, DataType::Text, 0, 0, 0),
+                field(7, FieldKind::Normal, DataType::Text, 0, 0, 0x104),
+            ],
+        };
+        // Closed FileMaker definition after deletion of list 1 (#1136).
+        let reference = [(
+            7,
+            FIELD_VALUE_LIST,
+            vec![2, 1, 1, 0, 0, 0, 2, 1, 0, 0, 0, 0, 0xff],
+        )];
+        let plan = plan_with(&table, &[], &reference, Vec::new(), true).unwrap();
+        let script = Entry::script(false, false);
+        let environment = environment();
+        let name = BTreeMap::from([(6, Some("Probe".into()))]);
+        assert_eq!(
+            plan.compute(
+                WriteMode::Create,
+                &BTreeMap::new(),
+                &name,
+                &environment,
+                script
+            )
+            .unwrap(),
+            name
+        );
+        let row = BTreeMap::from([(7, "Red".into())]);
+        let changed = BTreeMap::from([(7, Some("Other".into()))]);
+        assert_eq!(
+            plan.compute(WriteMode::Update, &row, &changed, &environment, script)
+                .unwrap(),
+            changed
+        );
+        assert_eq!(
+            plan.compute(
+                WriteMode::Update,
+                &row,
+                &name,
+                &environment,
+                Entry::default()
+            )
+            .unwrap(),
+            name
+        );
+        assert_eq!(
+            plan.compute(
+                WriteMode::Update,
+                &row,
+                &changed,
+                &environment,
+                Entry::default()
+            )
+            .unwrap_err()
+            .code,
+            Some(error::NOT_IN_LIST)
+        );
+        for text in ["Red", "Other"] {
+            assert_eq!(
+                plan.check_entry(7, text, Entry::default())
+                    .unwrap_err()
+                    .code,
+                Some(error::NOT_IN_LIST)
+            );
+        }
+        assert!(plan_with(&table, &[], &reference, Vec::new(), false).is_err());
+        assert!(plan_with(&table, &[], &[], Vec::new(), true).is_err());
+
+        let mut always = table;
+        always.fields[1].options[12..16].copy_from_slice(&0x504_u32.to_be_bytes());
+        assert!(plan_with(&always, &[], &reference, Vec::new(), true).is_err());
     }
 
     #[test]
@@ -8241,7 +11418,7 @@ mod tests {
         let start = definition.len() - om_scsu::encode_counted(" ").len() - 3;
         definition.splice(start..start + 1, [4, 3, 0xd0, 0, 2]);
         lists.extend(related);
-        let plan = plan_with(&table, &base_formulas(), &leaves, lists).unwrap();
+        let plan = plan_with(&table, &base_formulas(), &leaves, lists, true).unwrap();
         let script = Entry::script(false, false);
         let rep = |field: u64, n: u64| field * 256 + n;
         let check =
@@ -8434,12 +11611,427 @@ mod tests {
         assert!(!updated.values.contains_key(&23));
     }
 
+    #[test]
+    fn checked_blank_data_leaves_the_text_cell_absent_until_assigned() {
+        for options in [0x0000_0004, 0xa000_0004] {
+            let mut table = table();
+            table
+                .fields
+                .push(field(23, FieldKind::Normal, DataType::Text, 0, options, 0));
+            let plan = plan_of(&table, &base_formulas(), &[]).unwrap();
+            assert!(plan.editable_fields().contains("Field23"));
+            let unassigned = create(&plan, &[(1, "First")]).unwrap();
+            assert!(!unassigned.values.contains_key(&23));
+            let assigned = create(&plan, &[(23, "Explicit")]).unwrap();
+            assert_eq!(decoded(&assigned, 23).as_deref(), Some("Explicit"));
+            assert!(plan_with(&table, &base_formulas(), &[], Vec::new(), false).is_err());
+        }
+    }
+
+    #[test]
+    fn inactive_global_replacement_leaves_the_table_writable() {
+        let mut table = table();
+        table.fields.push(field(
+            23,
+            FieldKind::Normal,
+            DataType::Text,
+            0,
+            0x0001_0080,
+            0,
+        ));
+        let mut formulas = base_formulas();
+        formulas.push((23, 5, "\"automatic\""));
+        let plan = plan_of(&table, &formulas, &[]).unwrap();
+        assert!(!plan.has_global_auto_entry(Entry::script(false, false)));
+        let created = create(&plan, &[(1, "Ada")]).unwrap();
+        assert_eq!(decoded(&created, 1).as_deref(), Some("Ada"));
+        assert!(!created.values.contains_key(&23));
+        assert!(plan_with(&table, &formulas, &[], Vec::new(), false).is_err());
+    }
+
+    #[test]
+    fn global_evaluate_auto_entry_supports_only_a_blank_creation_input() {
+        let entry = Entry::script(false, false);
+        let mut environment = environment();
+        environment.context.record_number = Some(RecordNumber::LocalNewRecord(1));
+        let mut globals = RecordValues::default();
+        globals.set(24, 1, Value::text("prior"));
+        for (options, expected) in [(0x0001_0088, Some("")), (0x0001_0008, None)] {
+            let mut table = Table {
+                id: 0x8002,
+                name: "Example".into(),
+                fields: vec![
+                    field(1, FieldKind::Normal, DataType::Text, 0, 0, 0),
+                    field(23, FieldKind::Normal, DataType::Text, 0, 0, 0),
+                    field(24, FieldKind::Normal, DataType::Text, 0, options, 0),
+                ],
+            };
+            let code = polish(&table, "Let ( result = Evaluate ( Field23 ) ; \"\" )");
+            let mut tree = KeyTree::default();
+            let default = om_scsu::encode_scsu("Let ( $$Trace = \"ran\" ; 1 )");
+            let mut with_default = KeyTree::default();
+            with_default
+                .insert(
+                    &[
+                        KeySegment(&[0x80, 2]),
+                        KeySegment(&[3]),
+                        KeySegment(&[5]),
+                        KeySegment(&[23]),
+                        KeySegment(&[0x0d]),
+                    ],
+                    om_hbam::slot::ChunkKind::Leaf,
+                    Some(&default),
+                )
+                .unwrap();
+            let prefix = [
+                KeySegment(&[0x80, 2]),
+                KeySegment(&[3]),
+                KeySegment(&[5]),
+                KeySegment(&[24]),
+                KeySegment(&[5]),
+            ];
+            for (member, value) in [(&[4][..], CONTEXT), (&[6][..], code.as_slice())] {
+                let mut path = prefix.to_vec();
+                path.push(KeySegment(member));
+                for tree in [&mut tree, &mut with_default] {
+                    tree.insert(&path, om_hbam::slot::ChunkKind::Leaf, Some(value))
+                        .unwrap();
+                }
+            }
+            let plan = RecordPlan::plan(&table, &tree, None, true, true, None).unwrap();
+            plan.check_creation_context(&environment.context, entry)
+                .unwrap();
+            let (changes, _) = plan
+                .new_record_globals(entry, &globals, &environment, true)
+                .unwrap();
+            assert_eq!(changes.get(&(24, 1)).map(String::as_str), expected);
+
+            let stored = BTreeMap::from([(23, "Let ( $$Trace = \"ran\" ; 1 )".into())]);
+            let note = BTreeMap::from([(1, Some("edited".into()))]);
+            let changed = plan
+                .compute(WriteMode::Update, &stored, &note, &environment, entry)
+                .unwrap();
+            assert_eq!(changed, note);
+            assert_eq!(
+                plan.check_entry(23, "", entry).unwrap_err().code,
+                Some(error::UNAVAILABLE)
+            );
+            assert!(RecordPlan::plan(&table, &tree, None, true, false, None).is_err());
+            table.fields[1] = field(23, FieldKind::Normal, DataType::Text, 0, 4, 0);
+            assert!(RecordPlan::plan(&table, &with_default, None, true, true, None).is_err());
+        }
+    }
+
+    #[test]
+    fn stored_evaluate_recalculates_for_its_listed_fields_and_text_source() {
+        const OCCURRENCE: u64 = 0xd0_0002;
+        let table = Table {
+            id: 0x8002,
+            name: "People".into(),
+            fields: [
+                (1, "Given", FieldKind::Normal, 0),
+                (2, "Family", FieldKind::Normal, 0),
+                (3, "Note", FieldKind::Normal, 0),
+                (4, "Display", FieldKind::Calculation, 0x80000),
+                (5, "ExpressionText", FieldKind::Normal, 0),
+            ]
+            .into_iter()
+            .map(|(id, name, kind, flags)| {
+                let mut field = field(id, kind, DataType::Text, 0, flags, 0);
+                field.name = name.into();
+                field
+            })
+            .collect(),
+        };
+        let mut file = CalcSchema::new("Example", Locale::en_us());
+        file.add_occurrence(OCCURRENCE, "People", table.id);
+        let code_for = |first| {
+            let formula = Expr::Evaluate {
+                args: vec![
+                    first,
+                    Expr::Field(om_formula::Field::new(OCCURRENCE, 1, false)),
+                    Expr::Field(om_formula::Field::new(OCCURRENCE, 2, false)),
+                ],
+                need_field_ref: 0,
+            };
+            om_formula::polish::encode(&formula)
+        };
+        fn tree_for(code: &[u8]) -> KeyTree<'_> {
+            let mut tree = KeyTree::default();
+            let prefix = [
+                KeySegment(&[0x80, 2]),
+                KeySegment(&[3]),
+                KeySegment(&[5]),
+                KeySegment(&[4]),
+                KeySegment(&[5]),
+            ];
+            for (key, value) in [(&[4][..], CONTEXT), (&[6][..], code)] {
+                let mut path = prefix.to_vec();
+                path.push(KeySegment(key));
+                tree.insert(&path, om_hbam::slot::ChunkKind::Leaf, Some(value))
+                    .unwrap();
+            }
+            tree
+        }
+        let literal = Expr::Text(om_formula::Text {
+            value: "Given & Char ( 32 ) & Family & Char ( 32 ) & Note".into(),
+            style: None,
+        });
+        let code = code_for(literal);
+        let tree = tree_for(&code);
+        let plan = RecordPlan::from_desktop_file_schema(&table, &tree, &file, true).unwrap();
+        let mut environment = environment();
+        assert_eq!(
+            plan.check_creation_context(&environment.context, Entry::default())
+                .unwrap_err()
+                .code,
+            Some(error::UNAVAILABLE),
+        );
+        environment.context.record_number = Some(RecordNumber::LocalSortedNewRecord {
+            position: 2,
+            after: 1,
+        });
+        assert_eq!(
+            plan.check_creation_context(&environment.context, Entry::default())
+                .unwrap_err()
+                .code,
+            Some(error::UNAVAILABLE),
+        );
+        environment.context.record_number = Some(RecordNumber::LocalNewRecord(1));
+        let blank = BTreeMap::new();
+        let created = plan
+            .prepare(WriteMode::Create, &blank, &BTreeMap::new(), &environment)
+            .unwrap();
+        assert!(decoded(&created, 4).is_none());
+
+        let existing =
+            BTreeMap::from([(1, "Pat".into()), (2, "Lee".into()), (4, "Pat Lee ".into())]);
+        let edited = plan
+            .prepare(
+                WriteMode::Update,
+                &existing,
+                &BTreeMap::from([(3, Some("edited".into()))]),
+                &environment,
+            )
+            .unwrap();
+        assert_eq!(edited.changed_fields, [3]);
+
+        let mut existing = existing;
+        existing.insert(3, "edited".into());
+        let recomputed = plan
+            .prepare(
+                WriteMode::Update,
+                &existing,
+                &BTreeMap::from([(2, Some("Kim".into()))]),
+                &environment,
+            )
+            .unwrap();
+        assert_eq!(decoded(&recomputed, 4).as_deref(), Some("Pat Kim edited"));
+        let cleared = plan
+            .prepare(
+                WriteMode::Update,
+                &existing,
+                &BTreeMap::from([(1, None), (2, None)]),
+                &environment,
+            )
+            .err()
+            .unwrap();
+        assert_eq!(cleared.code, Some(error::UNAVAILABLE));
+
+        assert!(RecordPlan::from_file_schema(&table, &tree, &file).is_err());
+        let dynamic_code = code_for(Expr::Field(om_formula::Field::new(OCCURRENCE, 5, false)));
+        let dynamic = tree_for(&dynamic_code);
+        let wrong_options = RecordPlan::from_desktop_file_schema(&table, &dynamic, &file, true)
+            .err()
+            .unwrap();
+        assert_eq!(wrong_options.code, Some(error::UNAVAILABLE));
+        let mut table = table;
+        table.fields[3].options[8..12].copy_from_slice(&0u32.to_be_bytes());
+        let plan = RecordPlan::from_desktop_file_schema(&table, &dynamic, &file, true).unwrap();
+        let hosted = RecordPlan::from_desktop_file_schema(&table, &dynamic, &file, false)
+            .err()
+            .unwrap();
+        assert_eq!(hosted.code, Some(error::UNAVAILABLE));
+        let no_triggers = om_formula::polish::encode(&Expr::Evaluate {
+            args: vec![Expr::Field(om_formula::Field::new(OCCURRENCE, 5, false))],
+            need_field_ref: 0,
+        });
+        let no_triggers =
+            RecordPlan::from_desktop_file_schema(&table, &tree_for(&no_triggers), &file, true)
+                .err()
+                .unwrap();
+        assert_eq!(no_triggers.code, Some(error::UNAVAILABLE));
+        let prepare = |mode, row: &BTreeMap<u64, String>, id, text: &str| {
+            plan.prepare(
+                mode,
+                row,
+                &BTreeMap::from([(id, Some(text.into()))]),
+                &environment,
+            )
+        };
+        let blank = plan
+            .prepare(
+                WriteMode::Create,
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                &environment,
+            )
+            .unwrap();
+        assert!(decoded(&blank, 4).is_none());
+        let first_source = "Given & Char ( 32 ) & Family";
+        let with_source = prepare(WriteMode::Create, &BTreeMap::new(), 5, first_source).unwrap();
+        assert_eq!(decoded(&with_source, 4).as_deref(), Some(" "));
+
+        existing.insert(4, "Pat Lee".into());
+        existing.insert(5, first_source.into());
+        let kept = prepare(WriteMode::Update, &existing, 3, "new note").unwrap();
+        assert_eq!(kept.changed_fields, [3]);
+        let next_source = "Family & Char ( 32 ) & Given & Char ( 32 ) & Note";
+        let recomputed = prepare(WriteMode::Update, &existing, 5, next_source).unwrap();
+        assert_eq!(decoded(&recomputed, 4).as_deref(), Some("Lee Pat edited"));
+        existing.insert(5, next_source.into());
+        let recomputed = prepare(WriteMode::Update, &existing, 2, "Kim").unwrap();
+        assert_eq!(decoded(&recomputed, 4).as_deref(), Some("Kim Pat edited"));
+        let refused = prepare(
+            WriteMode::Update,
+            &existing,
+            5,
+            "Given & Family & Get ( AccountName )",
+        )
+        .err()
+        .unwrap();
+        assert_eq!(refused.code, Some(error::UNAVAILABLE));
+    }
+
+    #[test]
+    fn calculated_auto_entry_refuses_unavailable_script_variables() {
+        let table = Table {
+            id: 0x8002,
+            name: "Items".into(),
+            fields: vec![field(8, FieldKind::Normal, DataType::Text, 0, 0x8, 0)],
+        };
+        let mut file = CalcSchema::new("Example", Locale::en_us());
+        file.add_occurrence(0xd0_0002, "Items", table.id);
+        let bare = Expr::Variable("$$Marker".into());
+        let compound = Expr::Call {
+            op: om_formula::Opcode::CONCAT,
+            args: vec![
+                bare.clone(),
+                Expr::Text(om_formula::Text {
+                    value: "-x".into(),
+                    style: None,
+                }),
+            ],
+        };
+        let destination_only = Expr::Call {
+            op: om_formula::Opcode::SET_VARIABLE,
+            args: vec![Expr::Empty, Expr::Empty, Expr::Variable("$Target".into())],
+        };
+        for (formula, local, snapshots_file_variables) in [
+            (bare.clone(), true, Some(true)),
+            (bare, false, None),
+            (compound, true, None),
+            (Expr::Variable("$Marker".into()), true, None),
+            (destination_only, true, Some(false)),
+        ] {
+            let formula = om_formula::polish::encode(&formula);
+            let mut tree = KeyTree::default();
+            let prefix = [
+                KeySegment(&[0x80, 2]),
+                KeySegment(&[3]),
+                KeySegment(&[5]),
+                KeySegment(&[8]),
+                KeySegment(&[5]),
+            ];
+            for (key, bytes) in [(&[4][..], CONTEXT), (&[6][..], formula.as_slice())] {
+                let mut path = prefix.to_vec();
+                path.push(KeySegment(key));
+                tree.insert(&path, om_hbam::slot::ChunkKind::Leaf, Some(bytes))
+                    .unwrap();
+            }
+            let plan = RecordPlan::from_desktop_file_schema(&table, &tree, &file, local);
+            if let Some(expected) = snapshots_file_variables {
+                assert_eq!(plan.unwrap().reads_auto_entry_file_variables(), expected);
+            } else {
+                let refusal = plan
+                    .err()
+                    .expect("script-variable formula should be refused");
+                assert_eq!(refusal.code, Some(error::UNAVAILABLE));
+                assert!(refusal.message.contains("script variables"));
+            }
+        }
+    }
+
     /// The two lookups FileMaker Pro 26.0.3 saved and ran (auto-entry.md,
     /// Lookups; schema-path.md 5.5): A::k = B::k, copying B::x, "do not
     /// copy" without a match, "don't copy contents if empty" off (field 2)
     /// and on (field 3). Any padding in the definition's key buffers reads
     /// the same; other option bytes or a broken buffer keep the table
     /// read-only, and a write that fires a lookup it did not read fails.
+    #[test]
+    fn local_auto_entry_reads_a_global_from_an_unrelated_table_without_records() {
+        use crate::host::FieldDef;
+
+        let table = Table {
+            id: 0x8002,
+            name: "Requests".into(),
+            fields: vec![field(8, FieldKind::Normal, DataType::Text, 0, 0x8, 0)],
+        };
+        let mut file = CalcSchema::new("Example", Locale::en_us());
+        file.add_table(0x8003, "Settings");
+        let mut marker = FieldDef::data(1, "Marker", ValueType::Text);
+        marker.global = true;
+        file.add_field(0x8003, marker);
+        file.add_occurrence(0xd0_0002, "Requests", table.id);
+        file.add_occurrence(0xd0_0003, "Settings", 0x8003);
+
+        let formula =
+            om_formula::polish::encode(&Expr::Field(om_formula::Field::new(0xd0_0003, 1, true)));
+        let mut tree = KeyTree::default();
+        let prefix = [
+            KeySegment(&[0x80, 2]),
+            KeySegment(&[3]),
+            KeySegment(&[5]),
+            KeySegment(&[8]),
+            KeySegment(&[5]),
+        ];
+        for (child, bytes) in [(&[4][..], CONTEXT), (&[6][..], formula.as_slice())] {
+            let mut path = prefix.to_vec();
+            path.push(KeySegment(child));
+            tree.insert(&path, om_hbam::slot::ChunkKind::Leaf, Some(bytes))
+                .unwrap();
+        }
+        let plan = RecordPlan::from_desktop_file_schema(&table, &tree, &file, true).unwrap();
+        let mut source = MemorySource::new();
+        let mut globals = RecordValues::default();
+        globals.set(1, 1, Value::text("alpha"));
+        source.set_globals(0x8003, globals);
+        let existing = BTreeMap::new();
+        let changes = BTreeMap::new();
+        let mut environment = environment();
+        assert_eq!(
+            plan.prepare(WriteMode::Create, &existing, &changes, &environment)
+                .err()
+                .unwrap()
+                .code,
+            Some(error::UNAVAILABLE)
+        );
+        environment.lookups = plan
+            .read_lookups(
+                WriteMode::Create,
+                &existing,
+                &changes,
+                Entry::default(),
+                &source,
+            )
+            .unwrap();
+        let created = plan
+            .prepare(WriteMode::Create, &existing, &changes, &environment)
+            .unwrap();
+        assert_eq!(decoded(&created, 8).as_deref(), Some("alpha"));
+        assert!(RecordPlan::from_desktop_file_schema(&table, &tree, &file, false).is_err());
+    }
+
     #[test]
     fn exact_lookups_copy_the_first_related_value_as_filemaker_pro_did() {
         use crate::host::{FieldDef, JoinOp, JoinPredicate, RelationshipDef};
@@ -8472,10 +12064,15 @@ mod tests {
                 right: 1,
             }],
         ));
-        let plan_for = |off: &[u8]| {
+        let plan_with_fallback = |off: &[u8], fallback: Option<&str>| {
             let mut on = OFF.to_vec();
             on[1] = 0;
-            let leaves = [(2, 8, off), (2, 0x26, &[0; 4][..]), (3, 8, &on[..])];
+            let mut leaves = vec![(2, 8, off)];
+            let stored = fallback.map(om_scsu::encode_scsu);
+            if let Some(stored) = &stored {
+                leaves.push((2, FIELD_LOOKUP_FALLBACK, stored.as_slice()));
+            }
+            leaves.extend([(2, 0x26, &[0; 4][..]), (3, 8, &on[..])]);
             let paths: Vec<Vec<Vec<u8>>> = leaves
                 .iter()
                 .map(|(field, key, _)| {
@@ -8493,6 +12090,7 @@ mod tests {
             }
             RecordPlan::from_file_schema(&table, &tree, &file)
         };
+        let plan_for = |off: &[u8]| plan_with_fallback(off, None);
         // Assets' form, with this test's keys: FileMaker Pro's dialog shows
         // its settings as ON's (#549), and it reads as the same lookup.
         let assets = [
@@ -8502,8 +12100,8 @@ mod tests {
         let mut on = OFF.to_vec();
         on[1] = 0;
         assert_eq!(
-            format!("{:?}", exact_lookup(&assets).unwrap()),
-            format!("{:?}", exact_lookup(&on).unwrap())
+            format!("{:?}", exact_lookup(&assets, None).unwrap()),
+            format!("{:?}", exact_lookup(&on, None).unwrap())
         );
         assert!(plan_for(&assets)
             .unwrap()
@@ -8533,8 +12131,8 @@ mod tests {
             padded[11..15].copy_from_slice(padding);
             padded[21] = last[i % last.len()];
             assert_eq!(
-                format!("{:?}", exact_lookup(&padded)),
-                format!("{:?}", exact_lookup(OFF)),
+                format!("{:?}", exact_lookup(&padded, None)),
+                format!("{:?}", exact_lookup(OFF, None)),
                 "{padded:02x?}"
             );
         }
@@ -8543,7 +12141,7 @@ mod tests {
             0x00, 0x01, 0x04, 0x03, 0xd0, 0x00, 0x03, 0x00, 0x02, 0x01, 0x17, 0x00, 0x02, 0x00,
             0x00, 0x01, 0x04, 0x03, 0xd0, 0x00, 0x01, 0x00,
         ];
-        let read = exact_lookup(&hosted).unwrap();
+        let read = exact_lookup(&hosted, None).unwrap();
         assert_eq!(
             (read.from, read.to, read.copied, read.copy_empty),
             (0xd0_0001, 0xd0_0003, 0x17, true)
@@ -8570,7 +12168,10 @@ mod tests {
             OFF[..21].to_vec(),
             longer,
         ] {
-            assert!(exact_lookup(&unsupported).is_none(), "{unsupported:02x?}");
+            assert!(
+                exact_lookup(&unsupported, None).is_none(),
+                "{unsupported:02x?}"
+            );
             let refused = plan_for(&unsupported).err().unwrap();
             assert!(refused.to_string().contains("unsupported lookup options"));
         }
@@ -8596,9 +12197,12 @@ mod tests {
             values.set(2, 1, Value::text(x));
             b.put_record(0x8007, id, values);
         }
-        let write = |mode, existing: &[(u64, &str)], k: &str| {
+        let write = |plan: &RecordPlan, mode, existing: &[(u64, &str)], key: Option<&str>| {
             let existing = existing.iter().map(|(f, v)| (*f, v.to_string())).collect();
-            let changes = BTreeMap::from([(1, Some(k.to_string()))]);
+            let changes = key
+                .into_iter()
+                .map(|key| (1, (!key.is_empty()).then(|| key.to_owned())))
+                .collect();
             let mut environment = environment();
             environment.lookups = plan
                 .read_lookups(mode, &existing, &changes, Entry::default(), &b)
@@ -8610,17 +12214,53 @@ mod tests {
         };
         let copied = Some(Some("COPIED_VALUE".to_string()));
         assert_eq!(
-            write(WriteMode::Create, &[], "K_MATCH"),
+            write(&plan, WriteMode::Create, &[], Some("K_MATCH")),
             (copied.clone(), copied)
         );
         let manual = [(1, "K_MATCH"), (2, "MANUAL_OFF"), (3, "MANUAL_ON")];
         assert_eq!(
-            write(WriteMode::Update, &manual, "K_NO_MATCH"),
+            write(&plan, WriteMode::Update, &manual, Some("K_NO_MATCH")),
             (None, None)
         );
         let manual = [(1, "K_NO_MATCH"), (2, "MANUAL_OFF"), (3, "MANUAL_ON")];
         assert_eq!(
-            write(WriteMode::Update, &manual, "K_EMPTY"),
+            write(&plan, WriteMode::Update, &manual, Some("K_EMPTY")),
+            (Some(None), None)
+        );
+
+        let with_fallback = plan_with_fallback(&changed(0, 3), Some("Unknown")).unwrap();
+        assert_eq!(
+            write(
+                &with_fallback,
+                WriteMode::Update,
+                &manual,
+                Some("K_MISSING")
+            ),
+            (Some(Some("Unknown".into())), None)
+        );
+        assert_eq!(
+            write(&with_fallback, WriteMode::Update, &manual, Some("K_EMPTY")),
+            (Some(None), None)
+        );
+
+        assert_eq!(
+            write(&with_fallback, WriteMode::Create, &[], None),
+            (None, None)
+        );
+        assert_eq!(
+            write(&with_fallback, WriteMode::Update, &manual, Some("")),
+            (Some(Some("Unknown".into())), None)
+        );
+        let mut guard = changed(0, 3);
+        guard[1] = 0;
+        let guarded = plan_with_fallback(&guard, Some("Unknown")).unwrap();
+        assert_eq!(
+            write(&guarded, WriteMode::Update, &manual, Some("K_EMPTY")),
+            (None, None)
+        );
+        let blank = plan_for(&changed(0, 3)).unwrap();
+        assert_eq!(
+            write(&blank, WriteMode::Update, &manual, Some("K_MISSING")),
             (Some(None), None)
         );
 
@@ -8730,11 +12370,11 @@ mod tests {
                 right: 1,
             }],
         ));
-        let plan_for = |key_options: u32, variable, key_code: &[u8]| {
+        let plan_for = |key_options: u32, variable, key_code: &[u8], lookup: &[u8]| {
             let leaves: [(u64, &[u64], &[u8]); 3] = [
                 (1, &[5, 4], &[3, 0xd0, 0, 6]),
                 (1, &[5, 6], key_code),
-                (2, &[8], LOOKUP),
+                (2, &[8], lookup),
             ];
             let paths: Vec<Vec<Vec<u8>>> = leaves
                 .iter()
@@ -8756,8 +12396,15 @@ mod tests {
         };
         // A starter's PrimaryKey: Get ( UUID ), replacing, prohibiting
         // modification, indexed.
-        let plan = plan_for(0x8000_0188, 0, &[0x9b, 0x65]).unwrap();
+        let plan = plan_for(0x8000_0188, 0, &[0x9b, 0x65], LOOKUP).unwrap();
         assert!(plan.editable_fields().contains("Field2"));
+        let mut fallback = LOOKUP.to_vec();
+        fallback[0] = 3;
+        let refused_fallback = plan_for(0x8000_0188, 0, &[0x9b, 0x65], &fallback).err();
+        assert_eq!(
+            refused_fallback.and_then(|e| e.code),
+            Some(error::UNAVAILABLE)
+        );
         // Relookup Field Contents' target: not this key, whose auto-entry
         // a write of it could replace (3); not the looked-up field, which
         // no lookup matches through (3); not a field the table lacks (102).
@@ -8774,10 +12421,10 @@ mod tests {
         assert_eq!(refused("Missing").code, Some(error::FIELD_MISSING));
         // Another auto-entry on the key (the creator's account name) keeps
         // the table read-only.
-        let other = plan_for(0x8000_0101, 4, &[0x9b, 0x65]);
+        let other = plan_for(0x8000_0101, 4, &[0x9b, 0x65], LOOKUP);
         assert!(other
             .err()
-            .is_some_and(|e| e.message.contains("auto-entered as Get ( UUID )")));
+            .is_some_and(|e| e.message.contains("stored Text match fields")));
 
         // The key is validated as a generated UUID (509 otherwise).
         const K0: &str = "0F3C1D2E-5A6B-4C7D-8E9F-A0B1C2D3E4F5";
@@ -8833,6 +12480,149 @@ mod tests {
     /// ascending, the one made first. Sorted by an unstored calculation,
     /// which `host::sort` orders as empty, or by text in Japanese, which it
     /// orders otherwise than FileMaker in places, the table stays read-only.
+    #[test]
+    fn a_lookup_uses_the_auto_entered_key_when_it_changes() {
+        use crate::host::{FieldDef, JoinOp, JoinPredicate, RelationshipDef};
+
+        const FROM: u64 = 0xd0_0006;
+        const TO: u64 = 0xd0_0007;
+        let mut file = CalcSchema::new("Lookups", Locale::en_us());
+        file.add_table(0x8007, "Directory");
+        file.add_field(0x8007, FieldDef::data(1, "Key", ValueType::Text));
+        file.add_field(0x8007, FieldDef::data(2, "Label", ValueType::Text));
+        file.add_occurrence(FROM, "Requests", 0x8006);
+        file.add_occurrence(TO, "Directory", 0x8007);
+        file.add_relationship(RelationshipDef::new(
+            4,
+            FROM,
+            TO,
+            vec![JoinPredicate {
+                op: JoinOp::Equal,
+                left: 2,
+                right: 1,
+            }],
+        ));
+        let mut directory = MemorySource::new();
+        for (id, key, label) in [(1, "A", "First"), (2, "B", "Second")] {
+            let mut values = RecordValues::default();
+            values.set(1, 1, Value::text(key));
+            values.set(2, 1, Value::text(label));
+            directory.put_record(0x8007, id, values);
+        }
+
+        let mut names = om_formula::NameTable::default();
+        names.add_occurrence(FROM, "Requests", 0x8006);
+        names.add_field(0x8006, 1, "Field1");
+        let mut compiler = om_formula::Context::new(&names);
+        compiler.occurrence = Some(FROM);
+        let plan_for = |formula, options| {
+            let table = Table {
+                id: 0x8006,
+                name: "Requests".into(),
+                fields: vec![
+                    field(1, FieldKind::Normal, DataType::Text, 0, 0, 0),
+                    field(2, FieldKind::Normal, DataType::Text, 0, options, 0),
+                    field(3, FieldKind::Normal, DataType::Text, 0, LOOKUP, 0),
+                ],
+            };
+            let formula = om_formula::compile(formula, &compiler).unwrap().expr;
+            let encoded = om_formula::polish::encode(&formula);
+            let context = om_formula::Key::from_id(FROM);
+            let definition = crate::field_options::Lookup {
+                from: FROM,
+                to: TO,
+                copied: 2,
+                copy_empty: true,
+                no_match: crate::field_options::NoMatch::DoNotCopy,
+            }
+            .encode()
+            .unwrap();
+            let leaves: [(&[u64], &[u8]); 3] = [
+                (&[2, FIELD_FORMULA, 4], &context.0),
+                (&[2, FIELD_FORMULA, 6], &encoded),
+                (&[3, FIELD_LOOKUP], &definition),
+            ];
+            let paths: Vec<Vec<Vec<u8>>> = leaves
+                .iter()
+                .map(|(suffix, _)| {
+                    [table.id, 3, 5]
+                        .into_iter()
+                        .chain(suffix.iter().copied())
+                        .map(om_hbam::slot::uint_segment)
+                        .collect()
+                })
+                .collect();
+            let mut tree = KeyTree::default();
+            for (keys, (_, value)) in paths.iter().zip(leaves) {
+                let path: Vec<KeySegment<'_>> = keys.iter().map(|key| KeySegment(key)).collect();
+                tree.insert(&path, om_hbam::slot::ChunkKind::Leaf, Some(value))
+                    .unwrap();
+            }
+            RecordPlan::from_file_schema(&table, &tree, &file).unwrap()
+        };
+
+        let write = |plan: &RecordPlan, mode, existing: &[(u64, &str)], input: Option<&str>| {
+            let existing = existing
+                .iter()
+                .map(|(id, text)| (*id, (*text).into()))
+                .collect();
+            let changes = input
+                .into_iter()
+                .map(|text| (1, Some(text.into())))
+                .collect();
+            let mut environment = environment();
+            let needs = Arc::new(RelatedNeeds::default());
+            environment.related_needs = Some(Arc::clone(&needs));
+            let entry = Entry::script(false, false);
+            let mut keyed = BTreeMap::new();
+            for pass in 0..2 {
+                environment.lookups = plan
+                    .read_lookups_with(
+                        mode,
+                        &existing,
+                        &changes,
+                        entry,
+                        &directory,
+                        (&keyed, Written::Unknown),
+                    )
+                    .unwrap();
+                let result = plan.compute(mode, &existing, &changes, &environment, entry);
+                keyed = needs.take();
+                if keyed.is_empty() {
+                    return result.unwrap();
+                }
+                assert_eq!(pass, 0, "lookup reread must use the final key");
+                assert_eq!(result.unwrap_err().code, Some(error::UNAVAILABLE));
+            }
+            unreachable!("each write computes at most one final key");
+        };
+
+        let from_constant = plan_for(r#""A""#, 0x8);
+        let created = write(&from_constant, WriteMode::Create, &[], None);
+        assert_eq!(created.get(&2), Some(&Some("A".into())));
+        assert_eq!(created.get(&3), Some(&Some("First".into())));
+
+        let replace = plan_for("Field1", 0x88);
+        assert!(write(&replace, WriteMode::Create, &[], None).is_empty());
+        let entered = write(&replace, WriteMode::Update, &[], Some("A"));
+        assert_eq!(entered.get(&2), Some(&Some("A".into())));
+        assert_eq!(entered.get(&3), Some(&Some("First".into())));
+
+        let existing = [(1, "A"), (2, "A"), (3, "Prior")];
+        let replaced = write(&replace, WriteMode::Update, &existing, Some("B"));
+        assert_eq!(replaced.get(&2), Some(&Some("B".into())));
+        assert_eq!(replaced.get(&3), Some(&Some("Second".into())));
+        let keep = plan_for("Field1", 0x8);
+        let kept = write(&keep, WriteMode::Update, &existing, Some("B"));
+        assert_eq!(kept, BTreeMap::from([(1, Some("B".into()))]));
+        for plan in [&replace, &keep] {
+            assert_eq!(
+                plan.relookup_target("Field1").unwrap_err().code,
+                Some(error::UNAVAILABLE)
+            );
+        }
+    }
+
     #[test]
     fn sorted_lookups_copy_the_first_record_in_the_sort() {
         use crate::host::{FieldClass, FieldDef, JoinOp, JoinPredicate, RelationshipDef};
@@ -9546,9 +13336,9 @@ mod tests {
     /// Lookups of other types than text copy the related field's stored
     /// text as it is (auto-entry.md, Lookups, battery s43): a price stored
     /// as `12.50` into a number field, text into a number field (which
-    /// reads its digits, 42), and a date into a text field. A time field
-    /// and text into a date field keep the table read-only (`typed_copy`),
-    /// and a related date field holding other text refuses the write.
+    /// reads its digits, 42), and a date into a text field. The separate
+    /// local Text-to-Date case converts dates and can store invalid text
+    /// when no record rule needs to read it as a Date.
     #[test]
     fn typed_lookups_copy_the_stored_text() {
         use crate::host::{FieldDef, JoinOp, JoinPredicate, RelationshipDef};
@@ -9578,14 +13368,19 @@ mod tests {
             }],
         ));
         // A's field 1 the key, then one lookup field per (type, copied).
-        let plan_for = |lookups: &[(DataType, u8)]| {
+        let plan_for = |lookups: &[(DataType, u8)], local, date_dependency: bool| {
             let mut fields = vec![field(1, FieldKind::Normal, DataType::Text, 0, 0, 0)];
             let leaves: Vec<(u64, Vec<u8>)> = lookups
                 .iter()
                 .enumerate()
                 .map(|(i, (data_type, copied))| {
                     let id = 2 + i as u64;
-                    fields.push(field(id, FieldKind::Normal, *data_type, 0, 0x400, 0));
+                    let options = if (*data_type, *copied) == (DataType::Date, 3) {
+                        0x8000_0400
+                    } else {
+                        0x400
+                    };
+                    fields.push(field(id, FieldKind::Normal, *data_type, 0, options, 0));
                     (id, lookup(*copied))
                 })
                 .collect();
@@ -9604,22 +13399,44 @@ mod tests {
                 tree.insert(&path, om_hbam::slot::ChunkKind::Leaf, Some(bytes))
                     .unwrap();
             }
+            let dependent_formula = date_dependency.then(|| {
+                fields.push(field(3, FieldKind::Calculation, DataType::Number, 0, 0, 0));
+                let mut names = om_formula::NameTable::default();
+                names.add_occurrence(0xd0_0006, "A", 0x8006);
+                names.add_field(0x8006, 2, "Field2");
+                let mut context = om_formula::Context::new(&names);
+                context.occurrence = Some(0xd0_0006);
+                let formula = om_formula::compile("IsValid ( Field2 )", &context).unwrap();
+                let context_bytes = [3, 0xd0, 0, 6];
+                let code = om_formula::polish::encode(&formula.expr);
+                (context_bytes, code)
+            });
+            if let Some((context_bytes, code)) = &dependent_formula {
+                for (member, bytes) in [
+                    (&[4][..], context_bytes.as_slice()),
+                    (&[6][..], code.as_slice()),
+                ] {
+                    let path = [&[0x80, 6][..], &[3], &[5], &[3], &[5], member].map(KeySegment);
+                    tree.insert(&path, om_hbam::slot::ChunkKind::Leaf, Some(bytes))
+                        .unwrap();
+                }
+            }
             let table = Table {
                 id: 0x8006,
                 name: "A".into(),
                 fields,
             };
-            RecordPlan::from_file_schema(&table, &tree, &file)
+            RecordPlan::from_desktop_file_schema(&table, &tree, &file, local)
         };
         let locale = Locale::en_us();
         let cx = Ctx::new(&locale, crate::host::session::today(0));
-        let source = |bought: &str| {
+        let source = |bought: &str, name: &str| {
             let mut b = MemorySource::new();
             let mut values = RecordValues::default();
             for (field, text, ty) in [
                 (1, "K", ValueType::Text),
                 (2, "12.50", ValueType::Number),
-                (3, "Widget 42", ValueType::Text),
+                (3, name, ValueType::Text),
                 (4, bought, ValueType::Date),
             ] {
                 values.set(field, 1, crate::host::stored_value(text, ty, &cx));
@@ -9632,15 +13449,19 @@ mod tests {
         let read = |plan: &RecordPlan, b: &MemorySource| {
             plan.read_lookups(WriteMode::Update, &existing, &changes, Entry::default(), b)
         };
-        let plan = plan_for(&[
-            (DataType::Number, 2),
-            (DataType::Number, 3),
-            (DataType::Text, 4),
-            (DataType::Date, 4),
-        ])
+        let plan = plan_for(
+            &[
+                (DataType::Number, 2),
+                (DataType::Number, 3),
+                (DataType::Text, 4),
+                (DataType::Date, 4),
+            ],
+            false,
+            false,
+        )
         .unwrap();
         let mut environment = environment();
-        environment.lookups = read(&plan, &source("1/2/2020")).unwrap();
+        environment.lookups = read(&plan, &source("1/2/2020", "Widget 42")).unwrap();
         let row = plan
             .compute(
                 WriteMode::Update,
@@ -9663,7 +13484,7 @@ mod tests {
         assert_eq!(text(4), "1/2/2020");
         assert_eq!(text(5), "1/2/2020");
         // A related date field holding text that is no date: refused.
-        let refused = read(&plan, &source("Widget 42")).unwrap_err();
+        let refused = read(&plan, &source("Widget 42", "Widget 42")).unwrap_err();
         assert!(
             refused
                 .message
@@ -9671,10 +13492,60 @@ mod tests {
             "{}",
             refused.message
         );
-        // A time field, and text into a date field: read-only.
+        // A time field, and hosted text into a date field: read-only.
         for lookups in [[(DataType::Time, 4)], [(DataType::Date, 3)]] {
-            assert!(plan_for(&lookups).is_err(), "{lookups:?}");
+            assert!(plan_for(&lookups, false, false).is_err(), "{lookups:?}");
         }
+        let plan = plan_for(&[(DataType::Date, 3)], true, false).unwrap();
+        for (input, expected) in [
+            ("2/3/24", Some("2/3/2024")),
+            ("3/14/2025", Some("3/14/2025")),
+            ("not-a-date", Some("not-a-date")),
+            ("", None),
+        ] {
+            environment.lookups = read(&plan, &source("", input)).unwrap();
+            let row = plan
+                .compute(
+                    WriteMode::Update,
+                    &existing,
+                    &changes,
+                    &environment,
+                    Entry::default(),
+                )
+                .unwrap();
+            assert_eq!(row.get(&2).and_then(|v| v.as_deref()), expected);
+        }
+        for input in [
+            "not-a-date 42",
+            "1/2",
+            "1/2/2003 13:00",
+            "1-2-03",
+            "２/３/２４",
+            "not-a-date ４２",
+        ] {
+            assert_eq!(
+                read(&plan, &source("", input)).unwrap_err().code,
+                Some(error::UNAVAILABLE),
+                "{input:?}"
+            );
+        }
+        let plan = plan_for(&[(DataType::Date, 3)], true, true).unwrap();
+        let refusal = read(&plan, &source("", "not-a-date")).unwrap_err();
+        assert_eq!(refusal.code, Some(error::UNAVAILABLE));
+        assert!(refusal
+            .message
+            .contains("a record rule reads this invalid looked-up Date"));
+        environment.lookups = read(&plan, &source("", "2/3/24")).unwrap();
+        let row = plan
+            .compute(
+                WriteMode::Update,
+                &existing,
+                &changes,
+                &environment,
+                Entry::default(),
+            )
+            .unwrap();
+        assert_eq!(row.get(&3).and_then(|value| value.as_deref()), Some("1"));
     }
 
     /// A lookup through two `=` predicates, a replacing `Get ( UUID )` key
@@ -9816,6 +13687,96 @@ mod tests {
             let Err(refused) = plan_of(&table, &base_formulas(), &[]) else {
                 panic!("a calculation with options {options:#x} planned");
             };
+            assert!(
+                refused.message.contains("unsupported field options"),
+                "{refused}"
+            );
+        }
+    }
+
+    #[test]
+    fn local_stored_calculations_accept_measured_retained_replacement_bits() {
+        let mut table = Table {
+            id: 0x8002,
+            name: "Items".into(),
+            fields: vec![
+                field(1, FieldKind::Normal, DataType::Date, 0, 0, 0),
+                field(2, FieldKind::Normal, DataType::Text, 0, 0, 0),
+                field(
+                    3,
+                    FieldKind::Calculation,
+                    DataType::Number,
+                    0,
+                    0x8000_0080,
+                    0,
+                ),
+            ],
+        };
+        for (data_type, options, formula, first, second) in [
+            (
+                DataType::Number,
+                0x8000_0080,
+                "Year ( Field1 )",
+                "2024",
+                "2025",
+            ),
+            (
+                DataType::Text,
+                0x8000_0080,
+                "MonthName ( Field1 )",
+                "December",
+                "January",
+            ),
+            (
+                DataType::Text,
+                0xc000_0080,
+                "MonthName ( Field1 )",
+                "December",
+                "January",
+            ),
+            (
+                DataType::Text,
+                0xc000_0000,
+                "MonthName ( Field1 )",
+                "December",
+                "January",
+            ),
+        ] {
+            table.fields[2] = field(3, FieldKind::Calculation, data_type, 0, options, 0);
+            let formulas = [(3, 5, formula)];
+            let plan = plan_of(&table, &formulas, &[]).unwrap();
+            assert_eq!(decoded(&create(&plan, &[]).unwrap(), 3), None);
+            let made = create(&plan, &[(1, "12/25/2024"), (2, "Test")]).unwrap();
+            assert_eq!(decoded(&made, 3).as_deref(), Some(first));
+            assert!(!plan.editable_fields().contains("Field3"));
+
+            let existing = BTreeMap::from([
+                (1, "12/25/2024".into()),
+                (2, "Test".into()),
+                (3, first.into()),
+            ]);
+            let changed = plan
+                .prepare(
+                    WriteMode::Update,
+                    &existing,
+                    &BTreeMap::from([(1, Some("1/1/2025".into()))]),
+                    &environment(),
+                )
+                .unwrap();
+            assert_eq!(decoded(&changed, 3).as_deref(), Some(second));
+            if options & 0x80 != 0 {
+                assert!(plan_with(&table, &formulas, &[], Vec::new(), false).is_err());
+            }
+        }
+
+        for (data_type, options, formula) in [
+            (DataType::Number, 0x8000_00a0, "Year ( Field1 )"),
+            (DataType::Text, 0xa000_0080, "MonthName ( Field1 )"),
+        ] {
+            table.fields[2] = field(3, FieldKind::Calculation, data_type, 0, options, 0);
+            let refused = plan_of(&table, &[(3, 5, formula)], &[])
+                .err()
+                .expect("the unmeasured option word must refuse planning");
             assert!(
                 refused.message.contains("unsupported field options"),
                 "{refused}"

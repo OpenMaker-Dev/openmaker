@@ -10,6 +10,7 @@ use egui::{
     vec2, CornerRadius, Id, Key, KeyboardShortcut, Modifiers, RichText, Ui, ViewportCommand,
 };
 use om_data::found::FindRequest;
+use om_data::layout_move::{Delta, NudgeDirection, NudgeStep};
 use om_data::scripts::save_records::{Format as SaveFormat, SaveRecords};
 use om_data::{DataError, DataProvider, LocalOpen};
 
@@ -249,7 +250,10 @@ pub(crate) mod shortcuts {
     pub const OPEN: KeyboardShortcut = KeyboardShortcut::new(CMD, Key::O);
     pub const PRINT: KeyboardShortcut = KeyboardShortcut::new(CMD, Key::P);
     pub const CLOSE: KeyboardShortcut = KeyboardShortcut::new(CMD, Key::W);
+    pub const UNDO: KeyboardShortcut = KeyboardShortcut::new(CMD, Key::Z);
+    pub const REDO: KeyboardShortcut = KeyboardShortcut::new(CMD.plus(Modifiers::SHIFT), Key::Z);
     pub const MINIMIZE: KeyboardShortcut = KeyboardShortcut::new(CMD, Key::M);
+    pub const SELECT_ALL: KeyboardShortcut = KeyboardShortcut::new(CMD, Key::A);
     pub const ZOOM_IN: KeyboardShortcut = KeyboardShortcut::new(CMD, Key::Plus);
     pub const ZOOM_IN_ALTERNATE: KeyboardShortcut = KeyboardShortcut::new(CMD, Key::Equals);
     pub const ZOOM_OUT: KeyboardShortcut = KeyboardShortcut::new(CMD, Key::Minus);
@@ -333,6 +337,15 @@ impl LayoutTool {
             self,
             Self::Text | Self::Shape | Self::Field | Self::Button | Self::Panel
         )
+    }
+
+    fn select_all_filter(self) -> Option<om_data::layout_selection::SelectAll> {
+        use om_data::layout_selection::SelectAll;
+        match self {
+            Self::Selection => Some(SelectAll::Layout),
+            Self::Shape => Some(SelectAll::Kind(om_layout::ObjectKind::Rectangle)),
+            _ => None,
+        }
     }
 }
 
@@ -537,6 +550,10 @@ pub(crate) enum Action {
     /// after OnWindowClose (and OnLastWindowClose for the file's last
     /// window, which closes the file).
     CloseWindow,
+    /// A file close's window action held by a trigger or record commit.
+    ContinueCloseWindow(u64),
+    /// The file close's Commit Record held by OnRecordCommit.
+    ContinueCloseCommit(u64),
     SelectLayout(u32),
     GoToRecord(u64),
     GoToPage(u64),
@@ -578,6 +595,7 @@ pub(crate) enum Action {
     /// Edit > Undo, Redo, Cut, Copy, Paste, Clear or Select All in the
     /// field the user is typing in.
     EditField(EditCommand),
+    EditLayoutDraft(crate::layout_canvas::DraftEdit),
     /// The toolbar's Quick Find: Perform Quick Find with the search box's
     /// text.
     QuickFind(String),
@@ -629,6 +647,13 @@ pub(crate) enum Action {
     SetUpLayout(om_data::layout_catalog::LayoutSetupChange),
     /// Layouts > Part Setup...: its dialog, and Part Definition's change.
     PartSetup,
+    /// Insert > Part... (None), or the Part tool used at the layout point
+    /// with this y (in points): Part Definition alone, whose OK adds a part
+    /// as Part Setup's Create does (`PartSetup::creating_alone`).
+    InsertPart(Option<f64>),
+    /// Insert > Field...: an edit box staged and selected on the layout,
+    /// its field chosen in the Inspector (`CanvasState::insert_field`).
+    InsertField,
     SetPartOptions(om_data::layout_placement::PartOptionsChange),
     ConfirmDeleteLayout,
     CancelDeleteLayout,
@@ -639,6 +664,10 @@ pub(crate) enum Action {
     SaveLayout,
     /// Layouts > Revert Layout: drop it.
     RevertLayout,
+    /// Edit > Select All in Layout mode changes the window's selection.
+    SelectAllLayoutObjects,
+    /// An arrow key moves the selection in the current layout draft.
+    NudgeLayoutObjects(Delta),
     /// Delete or Edit > Clear in Layout mode: delete the selected object,
     /// as a change Save Layout stores.
     DeleteLayoutObject,
@@ -650,6 +679,8 @@ pub(crate) enum Action {
     /// The user typed into a field the account's privilege set lets them
     /// enter but not change: FileMaker Pro's alert, the value unchanged.
     RefuseTyping(om_data::EditRefusal),
+    /// An edit box clicked with an empty found set, on the named layout.
+    ClickEmptyField(u64),
     /// A value-list control's command it cannot do here: its alert.
     RefuseChoice(om_data::choice::ChoiceError),
     /// A pop-up menu's Edit…: read the list and open Edit Value List
@@ -713,6 +744,17 @@ pub(crate) enum UnsavedRow {
 }
 
 impl Action {
+    fn is_close_window(&self) -> bool {
+        matches!(self, Self::CloseWindow | Self::ContinueCloseWindow(_))
+    }
+
+    fn close_id(&self) -> Option<u64> {
+        match self {
+            Self::ContinueCloseWindow(id) | Self::ContinueCloseCommit(id) => Some(*id),
+            _ => None,
+        }
+    }
+
     /// The action as it goes on after waiting (for field exit triggers or
     /// a save): a portal click must find its row again.
     pub(crate) fn held(self) -> Action {
@@ -735,13 +777,14 @@ impl Action {
 
     /// Whether the window can still do this once the connection to the
     /// host is lost: close (the file closes window by window), quit,
-    /// dismiss, bring another window to the front, and change only how it
-    /// looks.
+    /// dismiss, bring another window to the front, edit local layout draft
+    /// history, and change only how the window looks.
     fn works_offline(&self) -> bool {
         matches!(
             self,
             Action::CloseFile
                 | Action::CloseWindow
+                | Action::ContinueCloseWindow(_)
                 | Action::ShowHosts
                 | Action::OpenNetworkFile(_)
                 | Action::EditHost(_)
@@ -758,6 +801,8 @@ impl Action {
                 | Action::DismissHostMessage
                 | Action::CloseDisconnectedFile(_)
                 | Action::DiscardEntryCandidates
+                | Action::RevertLayout
+                | Action::EditLayoutDraft(_)
                 | Action::ZoomIn
                 | Action::ZoomOut
                 | Action::ActualSize
@@ -910,6 +955,7 @@ impl Opening {
 /// File > Close or Quit closing the front file, one window at a time.
 #[derive(Clone, Debug, PartialEq)]
 struct Closing {
+    id: u64,
     file: u64,
     /// The file's windows when the close began, closed in turn whichever
     /// window comes to the front meanwhile
@@ -989,9 +1035,10 @@ pub struct OpenMakerApp {
     value_list_edit: Option<(u32, crate::document::value_dialogs::EditDialog)>,
     part_setup: Option<PartSetup>,
     error: Option<String>,
-    /// The error code and message of the last failure `fail` reported, for
-    /// OpenMaker Go to tell a refused account from other failures.
-    failure: Option<(Option<i32>, String)>,
+    /// The last failure `fail` reported, for OpenMaker Go to tell a refused
+    /// account, or a host whose certificate could not be verified, from
+    /// other failures.
+    failure: Option<DataError>,
     /// The host administrators' messages still to show, the first shown
     /// now ([`Self::host_message`]; #156), and when it was first shown
     /// (`InputState::time`).
@@ -1006,6 +1053,7 @@ pub struct OpenMakerApp {
     /// File > Close or Quit under way: each window that closes closes the
     /// next, until a trigger or a save stops it.
     closing: Option<Closing>,
+    next_close_id: u64,
     /// Every window closed for Quit: the root viewport may close now.
     quit_ready: bool,
     /// Quit waits from then for the provider to handle the files' Closes,
@@ -1058,6 +1106,10 @@ pub struct OpenMakerApp {
     /// in it: Shift or Option was held as File > Open was chosen.
     open_file_asking: bool,
     viewport_windows: crate::web_viewer::ViewportWindows,
+    /// The layer of the viewport being drawn: the root's background, or the
+    /// egui window an embedded viewport is shown in. Web viewers hide under
+    /// what egui paints above it (`web_viewers.rs`).
+    viewport_layer: egui::LayerId,
     /// Open the form's file when the app first draws (`open_on_launch`).
     open_on_launch: bool,
     /// The reconnect of a file whose connection was lost (recovery.rs).
@@ -1150,6 +1202,7 @@ impl OpenMakerApp {
             host_message_since: None,
             worker_stopped: false,
             closing: None,
+            next_close_id: 1,
             quit_ready: false,
             quit_waiting: None,
             title: APP_TITLE.to_owned(),
@@ -1179,6 +1232,7 @@ impl OpenMakerApp {
             file_panel: None,
             open_file_asking: false,
             viewport_windows: Default::default(),
+            viewport_layer: egui::LayerId::background(),
             open_on_launch: false,
             reconnect: None,
             open_file: None,
@@ -1325,13 +1379,24 @@ impl OpenMakerApp {
     /// Sends a change of the layout's parts from this window, holding its
     /// canvas until the host answers and the layout is read again
     /// (`LayoutWorkspace::hold_parts`).
+    /// A request the worker does not take holds nothing, and the dialog
+    /// that sent it stops waiting: no answer will come.
     fn send_parts(&mut self, ctx: &egui::Context, sent: PartsSent) {
-        self.w.layout_workspace.hold_parts(sent.clone());
-        let request = match sent {
-            PartsSent::Parts(change) => Request::SetLayoutParts(change),
-            PartsSent::Options(change) => Request::SetPartOptions(change),
+        let request = match &sent {
+            PartsSent::Parts(change) => Request::SetLayoutParts(change.clone()),
+            PartsSent::Options(change) => Request::SetPartOptions(*change),
         };
-        self.request(ctx, request);
+        if self.enqueue_request(ctx, request) {
+            self.w.layout_workspace.hold_parts(sent);
+            return;
+        }
+        let window = self.w.id;
+        if let Some(dialog) = self.part_setup.as_mut().filter(|d| d.window == window) {
+            match &sent {
+                PartsSent::Parts(change) => dialog.parts_answered(change, None),
+                PartsSent::Options(change) => dialog.answered(change, None),
+            };
+        }
     }
 
     /// After the host answers a change Part Setup or a part boundary sent:
@@ -1364,7 +1429,7 @@ impl OpenMakerApp {
     /// Whether Layout mode holds changes not saved yet, or sent with Save
     /// Layout and not answered.
     pub fn layout_unsaved(&self) -> bool {
-        self.w.layout_workspace.has_changes() || self.w.layout_workspace.saving
+        self.w.layout_unsaved()
     }
 
     /// The document window's title (`Get ( WindowName )`).
@@ -1473,7 +1538,10 @@ impl OpenMakerApp {
         // A window's cards are drawn on it, in its viewport
         // (window_styles.rs). Web viewers are children of the viewport's
         // native window: eframe gives out the root's, and the others' are
-        // found as they are shown (`ViewportWindows`).
+        // found as they are shown (`ViewportWindows`). An embedded
+        // viewport is an egui window in the root viewport, drawn in the
+        // root's coordinates: its web viewers are children of the root's
+        // native window, where that egui window shows them.
         let parent = self.native_parent;
         self.viewport_windows
             .begin(parent, !embedded && self.web.hosts_pages());
@@ -1504,7 +1572,7 @@ impl OpenMakerApp {
                 let embedded = class == egui::ViewportClass::EmbeddedWindow;
                 close = ui.input(|i| i.viewport().close_requested());
                 let parent = if embedded {
-                    Err(crate::web_viewer::Unavailable::Window)
+                    parent
                 } else {
                     self.viewport_windows.parent(id, &title)
                 };
@@ -1605,6 +1673,25 @@ impl OpenMakerApp {
                 .session
                 .as_ref()
                 .is_none_or(|session| self.w.document.selected_container(session).is_none())
+    }
+
+    fn layout_history_has_focus(&self, ctx: &egui::Context) -> bool {
+        self.w.mode == Mode::Layout
+            && self.design_allowed()
+            && self.full_menus()
+            && !self.script.busy()
+            && !self.recovery_holds()
+            && !self.dialog_over_document()
+            && !ctx.text_edit_focused()
+    }
+
+    fn layout_history_commands(&self, ctx: &egui::Context) -> (bool, bool) {
+        if !self.layout_history_has_focus(ctx) {
+            return (false, false);
+        }
+        self.w.session.as_ref().map_or((false, false), |session| {
+            self.w.layout_workspace.draft_edits(session)
+        })
     }
 
     fn field_menu_target(&self, ctx: &egui::Context) -> FieldMenuTarget {
@@ -1795,6 +1882,7 @@ impl OpenMakerApp {
             home: self.launcher.has_home(),
             find: &self.w.find,
             toolbar: self.w.show_toolbar,
+            toolbar_toggle_available: self.toolbar_toggle_available(),
             formatting: self.w.show_formatting,
             inspector: self.w.inspector,
             objects: self.w.objects,
@@ -1879,12 +1967,26 @@ impl OpenMakerApp {
             layout_edit: self.w.mode == Mode::Layout
                 && self.w.layout_workspace.has_changes()
                 && !self.w.layout_workspace.saving,
+            layout_revert: self.w.mode == Mode::Layout
+                && self.w.session.as_ref().is_some_and(|session| {
+                    let workspace = &self.w.layout_workspace;
+                    !workspace.saving
+                        && (workspace.has_changes() || workspace.draft_edits(session).1)
+                }),
+            layout_history: if input {
+                self.layout_history_commands(ctx)
+            } else {
+                (false, false)
+            },
+            layout_select_all: input && self.can_select_all_layout_objects(ctx),
             layout_delete: self.w.mode == Mode::Layout
                 && self.design_allowed()
                 && self.w.session.as_ref().is_some_and(|session| {
                     !self.w.layout_workspace.saving
                         && self.w.layout_workspace.selection_count(session) > 0
                 }),
+            insert_part: self.can_insert_part(),
+            insert_field: self.can_insert_field(),
             layout_arrange: match self.w.session.as_ref() {
                 Some(session)
                     if self.w.mode == Mode::Layout
@@ -2196,6 +2298,14 @@ impl OpenMakerApp {
                     toolbar::show(
                         ui,
                         &ToolbarContext {
+                            height: if cfg!(target_os = "macos")
+                                && self.w.mode == Mode::Browse
+                                && self.w.style == crate::scripting::WindowStyle::Document
+                            {
+                                theme::MACOS_BROWSE_TOOLBAR_HEIGHT
+                            } else {
+                                theme::TOOLBAR_HEIGHT
+                            },
                             mode: self.w.mode,
                             session,
                             find: &self.w.find,
@@ -2258,6 +2368,7 @@ impl OpenMakerApp {
                         self.w.document.zoom.percent(),
                         &self.w.uuid,
                     );
+                    window.toolbar_locked = self.w.toolbar_locked;
                     window.style = self.w.style.number();
                     window
                 });
@@ -2533,6 +2644,9 @@ impl OpenMakerApp {
                         None => self.w.document.edited(f),
                     }
             });
+            if let Some((field, _)) = &left {
+                self.apply_auto_entry_on_field_exit(&ctx, field);
+            }
             // The click that left the field: a menu command's, a button's,
             // else the layout background's, which commits the record
             // (#1066).
@@ -2835,6 +2949,28 @@ impl OpenMakerApp {
             self.w
                 .layout_workspace
                 .show_portal_setup(&ctx, self.w.calcs.schema().cloned(), own);
+            self.w.layout_workspace.show_web_viewer_setup(
+                &ctx,
+                self.w.calcs.schema().cloned(),
+                own,
+            );
+            // Changes another client's deletion made impossible to save
+            // stay as unsaved changes (closing and quitting wait for Save
+            // or Revert Layout); the window says why they cannot be saved.
+            // After an alert already shown, on a later frame.
+            if self.error.is_none() && self.w.layout_workspace.take_orphaned_drafts() {
+                self.error = Some(
+                    "Another user deleted objects of this layout that you had changed. Your \
+                     changes to them cannot be saved; choose Revert Layout to discard them."
+                        .into(),
+                );
+            }
+            // The Part tool, single use as the Field tool is: Part
+            // Definition opens, and the tool goes back to Selection.
+            if let Some(at) = self.w.layout_workspace.take_part_tool() {
+                self.w.tool = LayoutTool::Selection;
+                actions.push(Action::InsertPart(Some(at)));
+            }
             // A part boundary dragged with the Selection tool goes to the
             // host at once, as Part Setup's changes do.
             if let Some(resize) = self.w.layout_workspace.take_part_resize() {
@@ -3394,14 +3530,17 @@ impl OpenMakerApp {
     }
 
     /// A File > Close (or, with `quit`, a Quit) of the front file.
-    fn closing_front(&self, quit: bool) -> Closing {
+    fn closing_front(&mut self, quit: bool) -> Closing {
         self.closing_of(self.w.file_id, quit)
     }
 
     /// A File > Close (or, with `quit`, a Quit) of `file`, with the windows
     /// it has now.
-    fn closing_of(&self, file: u64, quit: bool) -> Closing {
+    fn closing_of(&mut self, file: u64, quit: bool) -> Closing {
+        let id = self.next_close_id;
+        self.next_close_id = id.wrapping_add(1);
         Closing {
+            id,
             file,
             windows: self
                 .docs()
@@ -3410,6 +3549,59 @@ impl OpenMakerApp {
                 .collect(),
             quit,
             quiet: false,
+        }
+    }
+
+    /// Check every window the close can discard. A continued close checks
+    /// again because another window can acquire a draft while it waits.
+    fn close_has_unsaved_layouts(&self, action: &Action) -> bool {
+        let file = match action {
+            Action::Quit => None,
+            Action::CloseFile => Some(self.w.file_id),
+            Action::CloseWindow => match self.closing.as_ref().filter(|c| c.file == self.w.file_id)
+            {
+                Some(closing) if closing.quit => None,
+                Some(closing) => Some(closing.file),
+                None => return self.w.layout_unsaved(),
+            },
+            _ => return false,
+        };
+        self.docs().any(|doc| {
+            doc.session.is_some()
+                && file.is_none_or(|file| doc.file_id == file)
+                && doc.layout_unsaved()
+        })
+    }
+
+    fn close_is_current(&self, id: u64) -> bool {
+        self.closing.as_ref().is_some_and(|close| close.id == id)
+    }
+
+    fn commit_is_for_close(&self, id: u64) -> bool {
+        self.w.deferred_action.as_ref().and_then(Action::close_id) == Some(id)
+    }
+
+    fn cancel_close(&mut self, id: Option<u64>) {
+        if id.is_some_and(|id| self.close_is_current(id)) {
+            self.closing = None;
+        }
+    }
+
+    /// Keep a file close's scope when this window waits on a trigger or a
+    /// record save. If the close stops or another file close replaces it,
+    /// the saved action cannot go on as a standalone window close.
+    fn scoped_close_action(&self, action: Action) -> Action {
+        match (&action, self.closing.as_ref()) {
+            (Action::CloseWindow, Some(close)) if close.file == self.w.file_id => {
+                Action::ContinueCloseWindow(close.id)
+            }
+            (Action::CommitRecord, _) => self
+                .w
+                .deferred_action
+                .as_ref()
+                .and_then(Action::close_id)
+                .map_or(action, Action::ContinueCloseCommit),
+            _ => action,
         }
     }
 
@@ -3527,9 +3719,7 @@ impl OpenMakerApp {
             return;
         }
         if front.is_some() {
-            let layout_unsaved =
-                open().any(|doc| doc.layout_workspace.has_changes() || doc.layout_workspace.saving);
-            if layout_unsaved {
+            if open().any(windows::Doc::layout_unsaved) {
                 self.error = Some(LAYOUT_UNSAVED.into());
                 return;
             }
@@ -3616,6 +3806,26 @@ impl OpenMakerApp {
     /// A dialog or alert over the document has the keyboard.
     fn dialog_over_document(&self) -> bool {
         self.dialog_open() || self.host_message_shown()
+    }
+
+    /// A text editor in the canvas, sidebar or Inspector keeps its keys.
+    fn layout_selection_session(&self, ctx: &egui::Context) -> Option<&Session> {
+        self.w.session.as_ref().filter(|session| {
+            self.w.mode == Mode::Layout
+                && matches!(session.geometry, crate::session::Geometry::Loaded(_))
+                && self.w.connection_lost.is_none()
+                && self.design_allowed()
+                && self.full_menus()
+                && !self.w.layout_workspace.saving
+                && !self.dialog_over_document()
+                && !self.script.busy()
+                && self.script.prompt.is_none()
+                && !ctx.text_edit_focused()
+        })
+    }
+
+    fn can_select_all_layout_objects(&self, ctx: &egui::Context) -> bool {
+        self.w.tool.select_all_filter().is_some() && self.layout_selection_session(ctx).is_some()
     }
 
     /// A dialog, alert or confirmation of the app's is open: the host's
@@ -3719,6 +3929,7 @@ impl OpenMakerApp {
         let browse = self.w.mode == Mode::Browse;
         // Delete and Backspace go to a text field that has the keyboard.
         let typing = ui.ctx().egui_wants_keyboard_input();
+        let draft_history = self.layout_history_has_focus(ui.ctx());
         let shown_layout = self.w.session.as_ref().and_then(|session| session.layout);
         let object_selected = self.w.mode == Mode::Layout
             && self
@@ -3726,6 +3937,8 @@ impl OpenMakerApp {
                 .session
                 .as_ref()
                 .is_some_and(|session| self.w.layout_workspace.selection_count(session) > 0);
+        let layout_keys = !egui::Popup::is_any_open(ui.ctx())
+            && self.layout_selection_session(ui.ctx()).is_some();
         let mut commit = false;
         // Insert's shortcuts, into the field entered (the menu's own
         // availability: Editing only keeps them too).
@@ -3827,12 +4040,6 @@ impl OpenMakerApp {
                 actions.push(Action::ScriptWorkspace);
             }
             if self.w.mode == Mode::Layout
-                && self.w.layout_workspace.has_changes()
-                && input.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::S))
-            {
-                actions.push(Action::SaveLayout);
-            }
-            if self.w.mode == Mode::Layout
                 && input.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::N))
             {
                 actions.push(Action::NewLayout);
@@ -3842,12 +4049,74 @@ impl OpenMakerApp {
                     actions.push(Action::DeleteLayout(layout));
                 }
             }
-            if object_selected
-                && !typing
-                && (input.consume_key(Modifiers::NONE, Key::Delete)
-                    || input.consume_key(Modifiers::NONE, Key::Backspace))
-            {
-                actions.push(Action::DeleteLayoutObject);
+            if self.w.mode == Mode::Layout {
+                use crate::layout_canvas::DraftEdit;
+
+                // Keys can share a frame. Route draft commands in input order
+                // so a nudge sees a preceding selection, Undo sees preceding
+                // edits, and Save sees the result.
+                let mut has_selection = object_selected;
+                input.events.retain(|event| {
+                    let egui::Event::Key {
+                        key,
+                        modifiers,
+                        pressed: true,
+                        ..
+                    } = event
+                    else {
+                        return true;
+                    };
+                    let action = match key {
+                        Key::S if modifiers.matches_exact(Modifiers::COMMAND) => Action::SaveLayout,
+                        _ if layout_keys
+                            && self.w.tool.select_all_filter().is_some()
+                            && *key == shortcuts::SELECT_ALL.logical_key
+                            && modifiers.matches_exact(shortcuts::SELECT_ALL.modifiers) =>
+                        {
+                            has_selection = true;
+                            Action::SelectAllLayoutObjects
+                        }
+                        Key::Delete | Key::Backspace
+                            if has_selection && !typing && modifiers.is_none() =>
+                        {
+                            Action::DeleteLayoutObject
+                        }
+                        Key::Z
+                            if draft_history
+                                && modifiers.matches_exact(shortcuts::REDO.modifiers) =>
+                        {
+                            Action::EditLayoutDraft(DraftEdit::Redo)
+                        }
+                        Key::Z
+                            if draft_history
+                                && modifiers.matches_exact(shortcuts::UNDO.modifiers) =>
+                        {
+                            Action::EditLayoutDraft(DraftEdit::Undo)
+                        }
+                        Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown
+                            if layout_keys && has_selection =>
+                        {
+                            let step = match *modifiers {
+                                Modifiers::NONE => NudgeStep::OnePoint,
+                                Modifiers::SHIFT => NudgeStep::TenPoints,
+                                #[cfg(target_os = "macos")]
+                                Modifiers::ALT => NudgeStep::OnePoint,
+                                _ => return true,
+                            };
+                            let direction = match key {
+                                Key::ArrowLeft => NudgeDirection::Left,
+                                Key::ArrowRight => NudgeDirection::Right,
+                                Key::ArrowUp => NudgeDirection::Up,
+                                Key::ArrowDown => NudgeDirection::Down,
+                                _ => return true,
+                            };
+                            Action::NudgeLayoutObjects(direction.delta(step))
+                        }
+                        _ => return true,
+                    };
+                    actions.push(action);
+                    false
+                });
             }
             if let Some(target) = field_target.as_ref().filter(|_| inserts) {
                 // The document may move focus in a later pass (including
@@ -3961,7 +4230,8 @@ impl OpenMakerApp {
                     }
                 }
             }
-            if input.consume_shortcut(&shortcuts::STATUS_TOOLBAR) {
+            if input.consume_shortcut(&shortcuts::STATUS_TOOLBAR) && self.toolbar_toggle_available()
+            {
                 actions.push(Action::ToggleToolbar);
             }
             if self.zooms() {
@@ -4402,6 +4672,10 @@ impl OpenMakerApp {
         self.menu_commands() == om_data::host::privilege_set::MenuCommands::All
     }
 
+    fn toolbar_toggle_available(&self) -> bool {
+        !self.w.toolbar_locked && !self.is_card(self.w.id)
+    }
+
     /// The status toolbar and the layout bar: usable under Editing only
     /// (FileMaker Pro 26.0.3, #137's reading), disabled under Minimum.
     /// Pro's menus keep layout and record navigation under Minimum, but of
@@ -4567,6 +4841,18 @@ impl OpenMakerApp {
 
     fn apply(&mut self, ctx: &egui::Context, action: Action) {
         let action = match action {
+            Action::ContinueCloseCommit(id) => {
+                if !self.close_is_current(id) || !self.commit_is_for_close(id) {
+                    return;
+                }
+                Action::CommitRecord
+            }
+            Action::ContinueCloseWindow(id) => {
+                if !self.close_is_current(id) {
+                    return;
+                }
+                Action::CloseWindow
+            }
             Action::FieldMenuStep(step, flags, target) => {
                 if self.dialog_over_document() || self.field_menu_target(ctx) != *target {
                     return;
@@ -4575,6 +4861,18 @@ impl OpenMakerApp {
             }
             action => action,
         };
+        if self.close_has_unsaved_layouts(&action) {
+            self.error = Some(LAYOUT_UNSAVED.into());
+            // A new close request must not turn an earlier deferred file
+            // close into a standalone window close. Keep the closing scope
+            // until its saved or trigger-approved action reaches this check.
+            if matches!(action, Action::CloseFile | Action::CloseWindow)
+                && (self.script.bypass || !self.close_waits())
+            {
+                self.closing = self.closing.take().filter(|c| c.file != self.w.file_id);
+            }
+            return;
+        }
         // A window's card closes before it (Claris: closing a card's
         // parent first closes the card); closing the file or quitting
         // goes on to the parent once the card has closed.
@@ -4606,6 +4904,18 @@ impl OpenMakerApp {
             return;
         }
         if action == Action::ExportRecords && !(self.can_export_records() && self.exports()) {
+            return;
+        }
+        // Keep a canvas drag (including a layout width or part handle)
+        // intact rather than interleave it with a separate draft edit.
+        if matches!(
+            action,
+            Action::NudgeLayoutObjects(_)
+                | Action::DeleteLayoutObject
+                | Action::Arrange(_)
+                | Action::EditLayoutDraft(_)
+        ) && ctx.dragged_id().is_some()
+        {
             return;
         }
         // Printing the account's set denies does nothing either.
@@ -4689,13 +4999,16 @@ impl OpenMakerApp {
             // triggers: the save it leads to does not run it again.
             self.script.bypass = approved && Self::commits_first(&action);
             // A portal click finds its row again after the save.
-            self.w.deferred_action = Some(action.held());
+            self.w.deferred_action = Some(self.scoped_close_action(action.held()));
             self.apply(ctx, Action::CommitRecord);
             self.script.bypass = false;
             return;
         }
         match action {
-            Action::MenuFieldExit(_) | Action::FieldMenuStep(..) => {
+            Action::MenuFieldExit(_)
+            | Action::FieldMenuStep(..)
+            | Action::ContinueCloseWindow(_)
+            | Action::ContinueCloseCommit(_) => {
                 unreachable!("resolved before dispatch")
             }
             #[cfg(target_os = "macos")]
@@ -5056,6 +5369,9 @@ impl OpenMakerApp {
             }
             Action::SelectLayout(layout_id) => {
                 self.w.document.cancel_pending_focus();
+                if self.w.session.as_ref().and_then(|session| session.layout) != Some(layout_id) {
+                    self.w.layout_workspace.clear_history();
+                }
                 // The layout gone to shows the view it last had in this
                 // window, at once, or the one its definition stores once it
                 // loads (#805). The layout left already has its entry, if
@@ -5134,6 +5450,10 @@ impl OpenMakerApp {
             }
             Action::SetMode(mode) => {
                 if self.w.session.is_some() && mode != self.w.mode {
+                    self.w.layout_workspace.clear_history();
+                    if self.w.mode == Mode::Layout {
+                        self.w.layout_workspace.dismiss_deselected_popovers();
+                    }
                     self.w.document.cancel_pending_focus();
                     if mode == Mode::Preview {
                         if let Some(session) = &mut self.w.session {
@@ -5182,7 +5502,7 @@ impl OpenMakerApp {
 
             // A change with the host: Part Setup would read the layout as
             // it was.
-            Action::PartSetup if self.w.layout_workspace.saving => {
+            Action::PartSetup | Action::InsertPart(_) if self.w.layout_workspace.saving => {
                 self.error = Some(
                     "This layout's last change is still being saved; try again when it is.".into(),
                 );
@@ -5198,6 +5518,7 @@ impl OpenMakerApp {
             | Action::DeleteLayout(_)
             | Action::LayoutSetup
             | Action::PartSetup
+            | Action::InsertPart(_)
                 if self.w.layout_workspace.has_changes() =>
             {
                 self.error = Some(LAYOUT_UNSAVED.into());
@@ -5224,6 +5545,30 @@ impl OpenMakerApp {
             Action::CancelDeleteLayout => self.w.delete_layout = None,
             Action::LayoutSetup => self.open_layout_setup(),
             Action::PartSetup => self.open_part_setup(),
+            Action::InsertField => {
+                if self.can_insert_field() {
+                    if let Some(session) = &self.w.session {
+                        self.w.layout_workspace.insert_field(session);
+                    }
+                }
+            }
+            Action::InsertPart(at) => {
+                // Not over a Part Setup already open, whose request may be
+                // with the host.
+                if self.w.mode != Mode::Layout
+                    || !self.design_allowed()
+                    || self.part_setup.is_some()
+                {
+                    return;
+                }
+                self.open_part_setup();
+                if let Some(dialog) = self.part_setup.take() {
+                    match dialog.creating_alone(at) {
+                        Ok(dialog) => self.part_setup = Some(dialog),
+                        Err(refusal) => self.error = Some(refusal.into()),
+                    }
+                }
+            }
             Action::SetPartOptions(change) => self.send_parts(ctx, PartsSent::Options(change)),
             Action::SetUpLayout(change) => self.request(ctx, Request::LayoutSetup(change)),
             Action::ConfirmDeleteLayout => {
@@ -5252,17 +5597,45 @@ impl OpenMakerApp {
                     self.request(ctx, Request::DeleteLayout(layout));
                 }
             }
-            Action::SaveLayout => self.save_layout(ctx),
+            Action::SaveLayout => {
+                if self.w.layout_workspace.has_changes() {
+                    self.save_layout(ctx);
+                }
+            }
+            Action::EditLayoutDraft(edit) => {
+                if self.layout_history_has_focus(ctx)
+                    && self.w.session.as_ref().is_some_and(|session| {
+                        self.w.layout_workspace.edit_draft(ctx, session, edit)
+                    })
+                {
+                    ctx.request_repaint();
+                }
+            }
             // The field Save Layout sent stays until the host answers.
             Action::RevertLayout if !self.w.layout_workspace.saving => {
-                self.w.layout_workspace.drop_width();
-                self.w.layout_workspace.drop_new_object();
-                self.w.layout_workspace.drop_moves();
-                self.w.layout_workspace.drop_deletions();
-                self.w.layout_workspace.drop_controls();
-                self.w.layout_workspace.drop_words();
+                self.w.layout_workspace.revert();
             }
             Action::RevertLayout => {}
+            Action::SelectAllLayoutObjects => {
+                if let Some(filter) = self
+                    .w
+                    .tool
+                    .select_all_filter()
+                    .filter(|_| self.can_select_all_layout_objects(ctx))
+                {
+                    let session = self.w.session.as_ref().expect("checked layout");
+                    self.w.layout_workspace.select_all(session, filter);
+                    self.w.tool = LayoutTool::Selection;
+                    ctx.request_repaint();
+                }
+            }
+            Action::NudgeLayoutObjects(delta) => {
+                if self.layout_selection_session(ctx).is_some() {
+                    let session = self.w.session.as_ref().expect("checked layout");
+                    self.w.layout_workspace.nudge_selection(session, delta);
+                    ctx.request_repaint();
+                }
+            }
             Action::DeleteLayoutObject if self.w.mode == Mode::Layout => {
                 let Some(session) = &self.w.session else {
                     return;
@@ -5341,7 +5714,24 @@ impl OpenMakerApp {
                 }
             }
             Action::DismissValueLists => self.value_lists = None,
-            Action::ToggleToolbar => self.w.show_toolbar = !self.w.show_toolbar,
+            Action::ToggleToolbar => {
+                if self.toolbar_toggle_available() {
+                    let was_shown = self.w.show_toolbar;
+                    self.w.show_toolbar = !was_shown;
+                    if self.w.style == crate::scripting::WindowStyle::Document
+                        && self.w.mode == Mode::Browse
+                        && self.mobile.is_none()
+                        && !self.w.hidden
+                    {
+                        if let Some(command) = self.w.placement.as_mut().and_then(|placement| {
+                            placement.resize_for_toolbar(was_shown, self.w.show_toolbar)
+                        }) {
+                            self.w.fit = None;
+                            ctx.send_viewport_cmd_to(self.viewport_of(self.w.id), command);
+                        }
+                    }
+                }
+            }
             Action::ToggleFormattingBar => self.w.show_formatting = !self.w.show_formatting,
             Action::RefuseTyping(refusal) => {
                 self.error = Some(refusal.message().into());
@@ -5350,6 +5740,22 @@ impl OpenMakerApp {
                         Some((session.layout?, session.current_record()?.1.id))
                     });
                 self.w.document.hold_focus(record);
+            }
+            Action::ClickEmptyField(layout) => {
+                if self.w.mode == Mode::Browse
+                    && self.w.view == ViewMode::Form
+                    && self.w.connection_lost.is_none()
+                {
+                    if let Some(message) = self
+                        .w
+                        .session
+                        .as_ref()
+                        .filter(|session| session.layout.map(u64::from) == Some(layout))
+                        .and_then(Session::empty_field_alert)
+                    {
+                        self.error = Some(message.into());
+                    }
+                }
             }
             Action::RefuseChoice(error) => self.error = Some(error.message()),
             Action::EditValueList(list) => self.request(ctx, Request::CustomValueList(list)),
@@ -5621,12 +6027,21 @@ impl OpenMakerApp {
     }
 
     fn request(&mut self, ctx: &egui::Context, request: Request) {
+        self.enqueue_request(ctx, request);
+    }
+
+    /// Whether the worker accepted the request into its queue.
+    fn enqueue_request(&mut self, ctx: &egui::Context, request: Request) -> bool {
         // Nothing more goes to a host whose connection is gone.
         if self.w.connection_lost.is_some() && !matches!(request, Request::Close) {
-            return;
+            return false;
         }
-        if let Err(err) = self.worker.send(ctx, self.epoch, self.w.id, request) {
-            self.fail(&err);
+        match self.worker.send(ctx, self.epoch, self.w.id, request) {
+            Ok(()) => true,
+            Err(err) => {
+                self.fail(&err);
+                false
+            }
         }
     }
 
@@ -5634,6 +6049,15 @@ impl OpenMakerApp {
     /// Requests run in order, so the geometry is in by the time the records
     /// are and Form view does not flash the generic field list first.
     fn request_layout(&mut self, ctx: &egui::Context, key: Option<PageKey>) {
+        self.request_layout_with_origin(ctx, key, false);
+    }
+
+    fn request_layout_with_origin(
+        &mut self,
+        ctx: &egui::Context,
+        key: Option<PageKey>,
+        scripted: bool,
+    ) {
         // A layout the account may not see draws `<No Access>` (or the
         // blank opening page) and offers no record commands; it reads its
         // found set's ids and count only, which the toolbar shows, as
@@ -5666,12 +6090,14 @@ impl OpenMakerApp {
                 ctx,
                 Request::RecordCapabilities {
                     layout_id: key.layout_id,
+                    scripted,
                 },
             );
             self.request(
                 ctx,
                 Request::RenderLayout {
                     layout_id: key.layout_id,
+                    scripted,
                 },
             );
             self.request(
@@ -5811,6 +6237,14 @@ impl OpenMakerApp {
         }
     }
 
+    /// A draft remains undoable until Save Layout queues its first write.
+    fn request_layout_save(&mut self, ctx: &egui::Context, request: Request) {
+        if self.enqueue_request(ctx, request) {
+            self.w.layout_workspace.clear_history();
+            self.w.layout_workspace.saving = true;
+        }
+    }
+
     /// Layouts > Save Layout: store the layout's changes with the shared
     /// operations, which plan them as the host does and have the host save
     /// them: the width (`DataProvider::set_layout_width`), moved objects
@@ -5841,8 +6275,7 @@ impl OpenMakerApp {
                 );
                 return;
             };
-            self.w.layout_workspace.saving = true;
-            self.request(
+            self.request_layout_save(
                 ctx,
                 Request::SetLayoutWidth(om_data::layout_placement::LayoutWidthChange {
                     layout,
@@ -5867,8 +6300,7 @@ impl OpenMakerApp {
                     Some("The layout has not loaded yet; save it again when it has.".into());
                 return;
             };
-            self.w.layout_workspace.saving = true;
-            self.request(
+            self.request_layout_save(
                 ctx,
                 Request::SetObjectFrames(om_data::layout_objects::LayoutObjectFrames {
                     layout,
@@ -5906,8 +6338,7 @@ impl OpenMakerApp {
                     Some("The layout has not loaded yet; save it again when it has.".into());
                 return;
             };
-            self.w.layout_workspace.saving = true;
-            self.request(
+            self.request_layout_save(
                 ctx,
                 Request::DeleteObjects(om_data::layout_objects::LayoutObjectDeletion {
                     layout,
@@ -5935,8 +6366,7 @@ impl OpenMakerApp {
                 );
                 return;
             };
-            self.w.layout_workspace.saving = true;
-            self.request(
+            self.request_layout_save(
                 ctx,
                 Request::SetLayoutText(om_data::layout_placement::TextChange {
                     layout,
@@ -5953,6 +6383,10 @@ impl OpenMakerApp {
         }
         if let Some(new_portal) = self.w.layout_workspace.new_portal().cloned() {
             self.save_layout_portal(ctx, new_portal);
+            return;
+        }
+        if let Some(viewer) = self.w.layout_workspace.new_web_viewer().cloned() {
+            self.save_layout_web_viewer(ctx, viewer);
             return;
         }
         if let Some(new_text) = self.w.layout_workspace.new_text().cloned() {
@@ -5993,8 +6427,7 @@ impl OpenMakerApp {
             self.error = Some("The layout has not loaded yet; save it again when it has.".into());
             return;
         };
-        self.w.layout_workspace.saving = true;
-        self.request(
+        self.request_layout_save(
             ctx,
             Request::PlaceLayoutField(om_data::layout_placement::LayoutFieldPlacement {
                 layout,
@@ -6062,8 +6495,7 @@ impl OpenMakerApp {
             );
             return;
         }
-        self.w.layout_workspace.saving = true;
-        self.request(
+        self.request_layout_save(
             ctx,
             Request::SetFieldControl(om_data::layout_objects::FieldControlChange {
                 layout,
@@ -6094,8 +6526,7 @@ impl OpenMakerApp {
             self.error = Some("The layout has not loaded yet; save it again when it has.".into());
             return;
         };
-        self.w.layout_workspace.saving = true;
-        self.request(
+        self.request_layout_save(
             ctx,
             Request::PlaceLayoutText(om_data::layout_placement::LayoutTextPlacement {
                 layout,
@@ -6136,8 +6567,7 @@ impl OpenMakerApp {
             self.error = Some("The layout has not loaded yet; save it again when it has.".into());
             return;
         };
-        self.w.layout_workspace.saving = true;
-        self.request(
+        self.request_layout_save(
             ctx,
             Request::PlaceLayoutButton(om_data::layout_placement::LayoutButtonPlacement {
                 layout,
@@ -6154,6 +6584,44 @@ impl OpenMakerApp {
     /// Save Layout with a new portal: the records, rows and fields Portal
     /// Setup and Add Fields to Portal set, at the revision of the layout it
     /// was drawn on.
+    fn save_layout_web_viewer(
+        &mut self,
+        ctx: &egui::Context,
+        viewer: crate::layout_canvas::NewWebViewer,
+    ) {
+        let Some(setup) = viewer.setup.as_ref() else {
+            self.error = Some(
+                "Set the web viewer's address in Web Viewer Setup, then save the layout.".into(),
+            );
+            return;
+        };
+        let Some(expected) = viewer.revision else {
+            self.error = Some(
+                "This layout cannot be saved here: the window does not know which version of \
+                 it is shown."
+                    .into(),
+            );
+            return;
+        };
+        let Some(layout) = self.w.session.as_ref().and_then(|session| session.layout) else {
+            self.error = Some("The layout has not loaded yet; save it again when it has.".into());
+            return;
+        };
+        self.request_layout_save(
+            ctx,
+            Request::PlaceLayoutWebViewer(om_data::layout_placement::LayoutWebViewerPlacement {
+                layout,
+                viewer: om_data::layout_placement::WebViewerPlacement {
+                    frame: viewer.frame(),
+                    flags: setup.flags,
+                    formatted: setup.formatted.clone(),
+                    polish: setup.polish.clone(),
+                },
+                expected,
+            }),
+        );
+    }
+
     fn save_layout_portal(&mut self, ctx: &egui::Context, portal: crate::layout_canvas::NewPortal) {
         let Some(setup) = portal.setup.as_ref() else {
             self.error = Some(
@@ -6175,8 +6643,7 @@ impl OpenMakerApp {
             self.error = Some("The layout has not loaded yet; save it again when it has.".into());
             return;
         };
-        self.w.layout_workspace.saving = true;
-        self.request(
+        self.request_layout_save(
             ctx,
             Request::PlaceLayoutPortal(om_data::layout_placement::LayoutPortalPlacement {
                 layout,
@@ -6254,12 +6721,11 @@ impl OpenMakerApp {
             self.w.layout_workspace.drop_moves();
             if result.is_err() {
                 self.w.layout_workspace.drop_deletions();
-                self.w.layout_workspace.drop_controls();
-                self.w.layout_workspace.drop_words();
             }
         }
         if let Err(err) = &result {
             self.fail(err);
+            self.note_kept_drafts(err);
         }
         if done {
             self.reread_file_layouts(ctx);
@@ -6298,10 +6764,9 @@ impl OpenMakerApp {
     /// The host's answer to Save Layout's control for the first field object
     /// in [`crate::layout_canvas::ControlChanges`], as
     /// [`Self::objects_framed`]: saved, the next object's control (or the
-    /// new object) is sent on the layout as now stored; refused because the
-    /// layout changed (306), every control change is dropped; either way
-    /// every window of the file reads the layout again. Another refusal
-    /// keeps them, to be changed.
+    /// new object) is sent on the layout as now stored; refused, the control
+    /// and text changes are kept (`note_kept_drafts`), and after a 306 every
+    /// window of the file reads the layout again.
     fn control_set(
         &mut self,
         ctx: &egui::Context,
@@ -6312,16 +6777,12 @@ impl OpenMakerApp {
         let sent = controls.revision;
         let object = controls.objects.keys().next().copied();
         let done = layout_change_done(&result);
-        match (&result, object) {
-            (Ok(_), Some(object)) => self.w.layout_workspace.control_sent(object),
-            (Err(_), _) if done => {
-                self.w.layout_workspace.drop_controls();
-                self.w.layout_workspace.drop_words();
-            }
-            _ => {}
+        if let (Ok(_), Some(object)) = (&result, object) {
+            self.w.layout_workspace.control_sent(object);
         }
         if let Err(err) = &result {
             self.fail(err);
+            self.note_kept_drafts(err);
         }
         if done {
             self.reread_file_layouts(ctx);
@@ -6334,8 +6795,8 @@ impl OpenMakerApp {
     /// The host's answer to Save Layout's words for the first text object
     /// in [`crate::layout_canvas::WordChanges`], as [`Self::control_set`]:
     /// saved, the next text's words (or the new object) are sent on the
-    /// layout as now stored; refused because the layout changed (306),
-    /// every retyped text is dropped; another refusal keeps them.
+    /// layout as now stored; refused, the retyped texts are kept, as the
+    /// controls are.
     fn words_set(
         &mut self,
         ctx: &egui::Context,
@@ -6346,13 +6807,12 @@ impl OpenMakerApp {
         let sent = words.revision;
         let object = words.objects.keys().next().copied();
         let done = layout_change_done(&result);
-        match (&result, object) {
-            (Ok(_), Some(object)) => self.w.layout_workspace.words_sent(object),
-            (Err(_), _) if done => self.w.layout_workspace.drop_words(),
-            _ => {}
+        if let (Ok(_), Some(object)) = (&result, object) {
+            self.w.layout_workspace.words_sent(object);
         }
         if let Err(err) = &result {
             self.fail(err);
+            self.note_kept_drafts(err);
         }
         if done {
             self.reread_file_layouts(ctx);
@@ -6376,13 +6836,10 @@ impl OpenMakerApp {
         let done = layout_change_done(&result);
         if done {
             self.w.layout_workspace.drop_deletions();
-            if result.is_err() {
-                self.w.layout_workspace.drop_controls();
-                self.w.layout_workspace.drop_words();
-            }
         }
         if let Err(err) = &result {
             self.fail(err);
+            self.note_kept_drafts(err);
         }
         if done {
             self.reread_file_layouts(ctx);
@@ -6483,6 +6940,62 @@ impl OpenMakerApp {
         ));
     }
 
+    /// Whether Insert > Part... can open Part Definition now: Layout mode
+    /// with design access, the layout read with its revision, no unsaved
+    /// change and nothing with the host, no Part Setup open, and a kind of
+    /// part Part Definition adds that the layout lacks. `InsertPart` checks
+    /// again when it runs.
+    fn can_insert_part(&self) -> bool {
+        let Some(session) = self.w.session.as_ref() else {
+            return false;
+        };
+        let (
+            crate::session::Geometry::Loaded(geometry),
+            crate::session::RenderState::Loaded(document),
+        ) = (&session.geometry, &session.render)
+        else {
+            return false;
+        };
+        self.w.mode == Mode::Layout
+            && self.design_allowed()
+            // As `apply` refuses it: no connection, edits held for a
+            // reconnect, or a script running.
+            && self.w.connection_lost.is_none()
+            && !self.recovery_holds()
+            && !self.script.busy()
+            && session.layout.is_some()
+            && geometry.revision.is_some()
+            && !self.w.layout_workspace.saving
+            && !self.w.layout_workspace.has_changes()
+            && self.part_setup.is_none()
+            && om_data::layout_placement::ADDABLE_PARTS
+                .iter()
+                .any(|kind| !document.layout.parts.iter().any(|p| p.part_type == *kind))
+    }
+
+    /// Whether Insert > Field... can add an edit box now: Layout mode with
+    /// design access, the layout read with its revision, nothing being
+    /// saved, and no button, text or portal being placed, as for a field
+    /// dragged from the Fields pane. `InsertField` checks again when it
+    /// runs.
+    fn can_insert_field(&self) -> bool {
+        let Some(session) = self.w.session.as_ref() else {
+            return false;
+        };
+        let crate::session::Geometry::Loaded(geometry) = &session.geometry else {
+            return false;
+        };
+        self.w.mode == Mode::Layout
+            && self.design_allowed()
+            && self.w.connection_lost.is_none()
+            && !self.recovery_holds()
+            && !self.script.busy()
+            && session.layout.is_some()
+            && geometry.revision.is_some()
+            && !self.w.layout_workspace.saving
+            && self.w.layout_workspace.can_insert_field()
+    }
+
     /// Part Setup over the layout the window shows in Layout mode: its
     /// parts as the window read them, and the fields of the layout's table a
     /// sub-summary may be sorted by.
@@ -6524,6 +7037,7 @@ impl OpenMakerApp {
                 part_type: part.part_type,
                 flags: part.flags,
                 page_break_after: part.page_break_after,
+                height: part.height,
                 sorted_by: part
                     .break_field()
                     .ok()
@@ -6618,13 +7132,30 @@ impl OpenMakerApp {
 
     /// Show an error and stop waiting on whatever the Hosts dialog was doing.
     /// A lost connection shows as the banner instead.
+    /// After Save Layout's refusal: text and control changes are never what
+    /// a refused save drops. They stay unsaved (closing waits for Save or
+    /// Revert Layout), and the alert says so.
+    fn note_kept_drafts(&mut self, err: &DataError) {
+        let workspace = &self.w.layout_workspace;
+        let kept =
+            !workspace.words().objects.is_empty() || !workspace.controls().objects.is_empty();
+        if kept && !err.lost {
+            if let Some(error) = self.error.as_mut() {
+                error.push_str(
+                    " Your unsaved text and control changes are kept; Revert Layout discards \
+                     them.",
+                );
+            }
+        }
+    }
+
     fn fail(&mut self, err: &DataError) {
         if err.lost && self.w.session.is_some() {
             self.lose_connection(err);
             return;
         }
         self.error = Some(err.message.clone());
-        self.failure = Some((err.code, err.message.clone()));
+        self.failure = Some(err.clone());
         self.status = ConnectStatus::Idle;
         self.opening = None;
     }
@@ -6665,6 +7196,13 @@ impl OpenMakerApp {
                 Err(PollError::Stopped) => {
                     if !self.worker_stopped {
                         self.worker_stopped = true;
+                        // No answer will come for what waits on one.
+                        self.part_setup = None;
+                        // Hidden windows too, which Quit counts.
+                        let ids: Vec<u32> = self.docs().map(|d| d.id).collect();
+                        for id in ids {
+                            self.with_window(id, |app| app.w.layout_workspace.abandon_parts());
+                        }
                         self.fail(&worker::stopped_error());
                     }
                     break;
@@ -6699,12 +7237,22 @@ impl OpenMakerApp {
             .filter(|d| d.file_id == file)
             .map(|d| d.id)
             .collect();
+        // Part Setup waits on an answer that will not come.
+        if self
+            .part_setup
+            .as_ref()
+            .is_some_and(|dialog| ids.contains(&dialog.window))
+        {
+            self.part_setup = None;
+        }
         for id in ids {
             self.with_window(id, |app| {
                 if app.w.file_id != file {
                     return;
                 }
                 app.w.connection_lost = Some(err.message.clone());
+                // Nor does a held parts change get its answer or read.
+                app.w.layout_workspace.abandon_parts();
                 let doc = &mut app.w;
                 let restored = doc
                     .session
@@ -7105,7 +7653,11 @@ impl OpenMakerApp {
                 let Some(session) = self.w.session.as_mut() else {
                     return;
                 };
-                if let Err(err) = session.accept_geometry(layout_id, result) {
+                let read = session.accept_geometry(layout_id, result);
+                let shows = session.layout;
+                // The read a parts change's answer asked for has come.
+                self.w.layout_workspace.layout_read(layout_id, shows);
+                if let Err(err) = read {
                     self.fail(&err);
                 }
             }
@@ -7220,9 +7772,9 @@ impl OpenMakerApp {
                     Err(err) => {
                         // The action the save held goes; closing the file
                         // stops with this window open.
-                        self.w.deferred_action = None;
+                        let deferred = self.w.deferred_action.take();
                         self.w.document.cancel_pending_focus();
-                        self.closing = None;
+                        self.cancel_close(deferred.as_ref().and_then(Action::close_id));
                         if !self.recheck_refused_save(ctx, layout_id, record_id, &err) {
                             self.fail(&err);
                         }
@@ -7555,6 +8107,9 @@ impl OpenMakerApp {
             }
             Reply::LayoutButtonPlaced(result) => self.layout_object_placed(ctx, result.map(|_| ())),
             Reply::LayoutPortalPlaced(result) => self.layout_object_placed(ctx, result.map(|_| ())),
+            Reply::LayoutWebViewerPlaced(result) => {
+                self.layout_object_placed(ctx, result.map(|_| ()))
+            }
             Reply::LayoutTextPlaced(result) => self.layout_object_placed(ctx, result.map(|_| ())),
             Reply::ObjectsFramed(result) => self.objects_framed(ctx, result),
             Reply::LayoutWidthSet(result) => self.width_set(ctx, result),
@@ -7570,7 +8125,7 @@ impl OpenMakerApp {
                 let revision = result.as_ref().ok().map(|set| set.revision);
                 self.w.layout_workspace.parts_answered(
                     &PartsSent::Options(sent),
-                    layout_change_done(&result),
+                    layout_may_have_changed(&result),
                     revision,
                 );
                 let window = self.w.id;
@@ -7587,7 +8142,7 @@ impl OpenMakerApp {
                 let revision = result.as_ref().ok().map(|set| set.revision);
                 self.w.layout_workspace.parts_answered(
                     &PartsSent::Parts(sent.clone()),
-                    layout_change_done(&result),
+                    layout_may_have_changed(&result),
                     revision,
                 );
                 let window = self.w.id;
@@ -7677,6 +8232,17 @@ impl eframe::App for OpenMakerApp {
 /// answer (no code): the change is dropped and the layout read again,
 /// showing what the host stores. Another refusal keeps the change, to be
 /// changed.
+/// Whether the layout may have changed with a layout change's answer:
+/// saved, or refused because it changed meanwhile (306). Any other refusal
+/// wrote nothing (the host saves a change whole or not at all), so the
+/// layout is read again at the same revision.
+fn layout_may_have_changed<T>(result: &Result<T, DataError>) -> bool {
+    match result {
+        Ok(_) => true,
+        Err(err) => !err.lost && err.code == Some(om_data::layout_placement::CONFLICT),
+    }
+}
+
 fn layout_change_done<T>(result: &Result<T, DataError>) -> bool {
     match result {
         Ok(_) => true,
@@ -7705,6 +8271,52 @@ mod tests {
         fn remove(&mut self) -> Result<(), DataError> {
             Ok(())
         }
+    }
+
+    /// A parts change the host refuses without writing (no code, or a
+    /// code other than 306) leaves the layout at the revision the window
+    /// shows, so the canvas hold ends with the answer instead of waiting
+    /// for a new revision that never comes (#1048's review); a change that
+    /// may have changed it waits for the read its answer asks for.
+    #[test]
+    fn a_parts_change_refused_without_writing_ends_the_canvas_hold() {
+        use om_data::layout_placement::{PartChange, PartsChange, CONFLICT};
+        let sent = PartsSent::Parts(PartsChange {
+            layout: 1,
+            expected: [1; 32],
+            change: PartChange::Add {
+                part_type: 1,
+                size: 110.0,
+            },
+        });
+        for (result, holds) in [
+            (Err(DataError::new("refused")), false),
+            (Err(DataError::with_code(3, "refused")), false),
+            (Err(DataError::connection_lost("gone")), false),
+            (Err(DataError::with_code(CONFLICT, "changed")), true),
+            (Ok(()), true),
+        ] {
+            let mut workspace = crate::content::LayoutWorkspace::default();
+            workspace.hold_parts(sent.clone());
+            let revision = result.as_ref().ok().map(|()| [2; 32]);
+            workspace.parts_answered(&sent, layout_may_have_changed(&result), revision);
+            assert_eq!(workspace.saving, holds, "{result:?}");
+            // The read the answer asks for ends the hold, at whatever
+            // revision: a 306 whose read could not reach the host's new
+            // catalog shows the old one (#1048's second review).
+            workspace.layout_read(1, Some(1));
+            assert!(!workspace.saving, "{result:?}");
+        }
+        // A window that went to another layout before the answer reads
+        // that one: its read ends the hold too, and another layout's read
+        // while it still shows the changed one does not.
+        let mut workspace = crate::content::LayoutWorkspace::default();
+        workspace.hold_parts(sent.clone());
+        workspace.parts_answered(&sent, true, None);
+        workspace.layout_read(2, Some(1));
+        assert!(workspace.saving);
+        workspace.layout_read(2, Some(2));
+        assert!(!workspace.saving);
     }
 
     #[test]
@@ -8705,7 +9317,9 @@ mod tests {
     #[test]
     fn file_close_goes_through_the_windows_it_began_with_and_stops_at_new_ones() {
         let ctx = egui::Context::default();
-        let close = || scripts::Held::Action(Action::CloseWindow, 1);
+        let close = |app: &OpenMakerApp| {
+            scripts::Held::Action(app.scoped_close_action(Action::CloseWindow), 1)
+        };
         let mut app = two_record_windows();
         app.w.file_id = 1;
         app.windows[0].file_id = 1;
@@ -8715,6 +9329,7 @@ mod tests {
         // As a trigger leaves it: File > Close began with windows 1 and 2,
         // and file 2's window, which the trigger opened, is in front.
         app.closing = Some(Closing {
+            id: 0,
             file: 1,
             windows: vec![1, 2],
             quit: false,
@@ -8734,6 +9349,7 @@ mod tests {
             app.w.file_id = 1;
             app.windows[0].file_id = 1;
             app.closing = Some(Closing {
+                id: 0,
                 file: 1,
                 windows: vec![1],
                 quit: false,
@@ -8763,7 +9379,7 @@ mod tests {
             width: None,
             height: None,
         });
-        app.resume_held(&ctx, 1, close(), true, None);
+        app.resume_held(&ctx, 1, close(&app), true, None);
         assert_eq!(app.window_ids(), [1, 4, 2]);
         assert!(app.closing.is_none());
 
@@ -8775,7 +9391,7 @@ mod tests {
             app.windows[0].file_id = app.w.file_id;
             app.closing = Some(app.closing_front(false));
             app.remove_window(1);
-            app.resume_held(&ctx, 1, close(), proceed, None);
+            app.resume_held(&ctx, 1, close(&app), proceed, None);
             assert_eq!(app.w.session.is_none(), proceed, "proceed {proceed}");
             assert!(app.closing.is_none(), "proceed {proceed}");
         }
@@ -8796,6 +9412,7 @@ mod tests {
         app.w.file_id = 2;
         app.windows[0].file_id = 1;
         let closing = Closing {
+            id: 0,
             file: 1,
             windows: vec![2],
             quit: false,
@@ -8846,6 +9463,171 @@ mod tests {
             assert!(app.docs().all(|doc| doc.session.is_none()), "{how}");
             assert!(app.quit_ready || app.quit_waiting.is_some(), "{how}");
         }
+    }
+
+    #[test]
+    fn layout_close_protects_drafts_in_affected_windows() {
+        let ctx = egui::Context::default();
+        let mut app = two_record_windows();
+        app.w.file_id = 1;
+        let draft = &mut app.windows[0];
+        draft.file_id = 1;
+        draft.mode = Mode::Layout;
+        draft.layout_workspace.stage_field(
+            draft.session.as_ref().unwrap(),
+            crate::layout_canvas::NewField {
+                left: 20.0,
+                top: 30.0,
+                width: 100.0,
+                height: 22.0,
+                field: None,
+                label: false,
+                control: 0,
+                value_list: None,
+                revision: None,
+            },
+        );
+        app.apply(&ctx, Action::CloseFile);
+        assert_eq!(app.error.as_deref(), Some(LAYOUT_UNSAVED));
+        assert_eq!(app.window_ids(), [1, 2]);
+
+        // Quit checks other files, including hidden windows, before closing
+        // the clean front file. Closing that file alone is still allowed.
+        app.windows[0].file_id = 2;
+        app.windows[0].hidden = true;
+        app.error = None;
+        app.apply(&ctx, Action::Quit);
+        assert_eq!(app.error.as_deref(), Some(LAYOUT_UNSAVED));
+        assert_eq!(app.docs().filter(|doc| doc.session.is_some()).count(), 2);
+        app.error = None;
+        app.apply(&ctx, Action::CloseFile);
+        assert!(app.error.is_none());
+        assert_eq!(app.docs().filter(|doc| doc.session.is_some()).count(), 1);
+
+        app.with_window(2, |app| app.apply(&ctx, Action::CloseWindow));
+        assert_eq!(app.error.as_deref(), Some(LAYOUT_UNSAVED));
+        assert!(app.docs().any(|doc| doc.id == 2 && doc.layout_unsaved()));
+    }
+
+    #[test]
+    fn reverting_a_disconnected_layout_draft_allows_close() {
+        let ctx = egui::Context::default();
+        let mut app = OpenMakerApp::new(Box::new(om_data::mock::MockProvider::new()));
+        app.w = window_with_records(1, &["Ada"]);
+        app.w.mode = Mode::Layout;
+        app.w.layout_workspace.stage_field(
+            app.w.session.as_ref().unwrap(),
+            crate::layout_canvas::NewField {
+                left: 20.0,
+                top: 30.0,
+                width: 100.0,
+                height: 22.0,
+                field: None,
+                label: false,
+                control: 0,
+                value_list: None,
+                revision: None,
+            },
+        );
+        app.lose_connection(&DataError::new("Connection lost"));
+        assert!(app.w.connection_lost.is_some());
+        app.apply(&ctx, Action::CloseWindow);
+        assert_eq!(app.error.as_deref(), Some(LAYOUT_UNSAVED));
+        assert!(app.w.session.is_some() && app.layout_unsaved());
+
+        app.apply(&ctx, Action::DismissAlert);
+        app.apply(&ctx, Action::RevertLayout);
+        assert!(!app.layout_unsaved());
+        app.apply(&ctx, Action::CloseWindow);
+        assert!(app.w.session.is_none());
+        assert!(app.error.is_none());
+    }
+
+    #[test]
+    fn layout_close_rechecks_the_file_after_a_deferred_commit() {
+        let ctx = egui::Context::default();
+        for repeat in [Action::CloseFile, Action::CloseWindow] {
+            let mut app = two_record_windows();
+            app.windows[0].file_id = app.w.file_id;
+            app.closing = Some(app.closing_front(false));
+            app.w.deferred_action = Some(app.scoped_close_action(Action::CloseWindow));
+            app.w.document.pending = true;
+            app.windows[0].layout_workspace.saving = true;
+
+            app.with_window(2, |app| app.apply(&ctx, repeat));
+            assert_eq!(app.error.as_deref(), Some(LAYOUT_UNSAVED));
+            assert!(app.closing.is_some());
+
+            app.w.document.pending = false;
+            let deferred = app.w.deferred_action.take().unwrap();
+            app.resume_saved_action(&ctx, deferred);
+            assert_eq!(app.window_ids(), [1, 2]);
+            assert!(app.closing.is_none());
+            assert!(app.windows[0].layout_workspace.saving);
+        }
+    }
+
+    #[test]
+    fn layout_close_continuation_does_not_outlive_its_file_close() {
+        let ctx = egui::Context::default();
+        let mut app = two_record_windows();
+        app.w.file_id = 1;
+        app.windows[0].file_id = 1;
+        let mut other = window_with_records(3, &["Zed"]);
+        other.file_id = 2;
+        app.windows.push(other);
+
+        app.closing = Some(app.closing_front(false));
+        let deferred = app.scoped_close_action(Action::CloseWindow);
+        app.w.deferred_action = Some(deferred.clone());
+        let held_commit = app.scoped_close_action(Action::CommitRecord);
+        app.w.document.pending = true;
+        app.windows[0].layout_workspace.saving = true;
+        app.with_window(3, |app| app.apply(&ctx, Action::CloseFile));
+        assert_eq!(app.window_ids(), [1, 2]);
+        assert!(app.closing.is_none());
+
+        app.w.document.pending = false;
+        app.resume_saved_action(&ctx, deferred.clone());
+        assert_eq!(app.window_ids(), [1, 2]);
+        assert!(app.windows[0].layout_workspace.saving);
+
+        // Another close of the original file cannot adopt that action,
+        // including while its own close trigger is still running.
+        app.windows[0].layout_workspace.saving = false;
+        let replacement = app.closing_front(false);
+        app.closing = Some(replacement.clone());
+        app.script.running = true;
+        app.resume_saved_action(&ctx, deferred.clone());
+        assert_eq!(app.window_ids(), [1, 2]);
+        assert_eq!(app.closing.as_ref(), Some(&replacement));
+
+        let replacement_action = Action::ContinueCloseWindow(replacement.id);
+        app.w.deferred_action = Some(replacement_action.clone());
+        app.resume_held(&ctx, 1, scripts::Held::Action(held_commit, 1), false, None);
+        assert_eq!(app.closing.as_ref(), Some(&replacement));
+        assert_eq!(app.w.deferred_action, Some(replacement_action));
+
+        // An old save's refusal cannot cancel the replacement either.
+        let refuse_save = |app: &mut OpenMakerApp, deferred| {
+            app.w.deferred_action = Some(deferred);
+            app.on_response(
+                &ctx,
+                worker::Response {
+                    epoch: app.epoch,
+                    window: app.w.id,
+                    reply: Reply::Updated {
+                        layout_id: 1,
+                        record_id: 1,
+                        result: Err(DataError::new("refused")),
+                    },
+                },
+            );
+        };
+        refuse_save(&mut app, deferred);
+        assert_eq!(app.closing, Some(replacement.clone()));
+        refuse_save(&mut app, Action::ContinueCloseWindow(replacement.id));
+        assert!(app.closing.is_none());
     }
 
     /// While a script runs or pauses, Escape on the app's alert (a pause's
@@ -8927,7 +9709,6 @@ mod tests {
     /// runs with no close under way, Quit waits for it.
     #[test]
     fn quit_waits_for_a_pending_close_and_a_running_script() {
-        let close = || scripts::Held::Action(Action::CloseWindow, 1);
         for (how, close_box, proceed) in [
             ("menu, veto", false, false),
             ("close box, veto", true, false),
@@ -8937,6 +9718,7 @@ mod tests {
             let mut app = two_record_windows();
             app.windows[0].file_id = app.w.file_id;
             app.closing = Some(app.closing_front(false));
+            let close = scripts::Held::Action(app.scoped_close_action(Action::CloseWindow), 1);
             app.script.running = true;
             if close_box {
                 let mut input = egui::RawInput::default();
@@ -8955,10 +9737,11 @@ mod tests {
             assert!(app.closing.as_ref().is_some_and(|c| c.quit), "{how}");
             // The trigger ends.
             app.script.running = false;
-            app.resume_held(&ctx, 1, close(), proceed, None);
+            app.resume_held(&ctx, 1, close, proceed, None);
             let quit = app.quit_ready || app.quit_waiting.is_some();
             assert_eq!(quit, proceed, "{how}");
             assert_eq!(app.w.session.is_none(), proceed, "{how}");
+            assert!(app.closing.is_none(), "{how}");
         }
 
         let ctx = egui::Context::default();
@@ -8979,6 +9762,223 @@ mod tests {
         app.launch_after_close = Some((Launch::Hosts, app.w.file_id));
         app.on_script_event(&ctx, crate::scripting::ScriptEvent::Quit);
         assert!(app.launch_after_close.is_none());
+    }
+
+    #[test]
+    fn layout_selection_shortcuts_keep_text_focus_and_stage_moves_until_save() {
+        let mut app = OpenMakerApp::with_license_store(
+            Box::new(om_data::mock::MockProvider::new()),
+            Box::new(NoLicense),
+        );
+        app.w = window_with_records(1, &["Ada"]);
+        app.w.mode = Mode::Layout;
+        let session = app.w.session.as_mut().unwrap();
+        let old_frame = om_data::GeomRect {
+            left: 20.0,
+            top: 30.0,
+            right: 40.0,
+            bottom: 60.0,
+        };
+        session.geometry = crate::session::Geometry::Loaded(om_data::LayoutGeometry {
+            objects: vec![om_data::ObjectGeom {
+                key: 1,
+                movable: true,
+                rect: old_frame,
+                selection: om_data::layout_selection::Target::Object(
+                    om_layout::ObjectKind::Rectangle,
+                ),
+                ..Default::default()
+            }],
+            revision: Some([1; 32]),
+            ..Default::default()
+        });
+        app.w.layout_workspace.stage_field(
+            session,
+            crate::layout_canvas::NewField {
+                left: 50.0,
+                top: 30.0,
+                width: 20.0,
+                height: 30.0,
+                field: None,
+                label: false,
+                control: 0,
+                value_list: None,
+                revision: Some([1; 32]),
+            },
+        );
+        let ctx = egui::Context::default();
+        let key = |key, modifiers| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        let input = || egui::RawInput {
+            events: vec![
+                key(Key::A, Modifiers::COMMAND),
+                key(Key::ArrowRight, Modifiers::NONE),
+                key(
+                    Key::ArrowRight,
+                    if cfg!(target_os = "macos") {
+                        Modifiers::ALT
+                    } else {
+                        Modifiers::NONE
+                    },
+                ),
+                key(Key::ArrowUp, Modifiers::SHIFT),
+                key(Key::ArrowLeft, Modifiers::CTRL),
+            ],
+            ..Default::default()
+        };
+        let mut text = String::from("Layout text");
+        let editor = Id::unique("layout-test-text");
+        let mut frame = |app: &mut OpenMakerApp, input, edit| {
+            ctx.run_ui(input, |ui| {
+                let mut actions = Vec::new();
+                app.shortcuts(ui, &mut actions);
+                if edit {
+                    ui.add(egui::TextEdit::singleline(&mut text).id(editor))
+                        .request_focus();
+                }
+                for action in actions {
+                    app.apply(ui.ctx(), action);
+                }
+            })
+            .drop_without_applying_deltas();
+        };
+        frame(&mut app, egui::RawInput::default(), true);
+        frame(&mut app, input(), true);
+        let session = app.w.session.as_ref().unwrap();
+        assert_eq!(app.w.layout_workspace.selection_count(session), 1);
+        assert!(app.w.layout_workspace.moved().frames.is_empty());
+        assert_eq!(app.w.layout_workspace.new_field().unwrap().left, 50.0);
+        assert_eq!(app.w.layout_workspace.new_field().unwrap().top, 30.0);
+
+        ctx.memory_mut(|m| m.surrender_focus(editor));
+        frame(&mut app, input(), false);
+        let session = app.w.session.as_ref().unwrap();
+        assert_eq!(app.w.layout_workspace.selection_count(session), 2);
+        assert_eq!(app.w.layout_workspace.new_field().unwrap().left, 52.0);
+        assert_eq!(app.w.layout_workspace.new_field().unwrap().top, 20.0);
+        assert_eq!(
+            app.w.layout_workspace.moved().frames[&1],
+            om_data::GeomRect {
+                left: 22.0,
+                top: 20.0,
+                right: 42.0,
+                bottom: 50.0,
+            }
+        );
+        let undo = key(Key::Z, shortcuts::UNDO.modifiers);
+        let redo = key(Key::Z, shortcuts::REDO.modifiers);
+        frame(
+            &mut app,
+            egui::RawInput {
+                events: vec![undo.clone()],
+                ..Default::default()
+            },
+            false,
+        );
+        assert_eq!(app.w.layout_workspace.new_field().unwrap().top, 30.0);
+        assert_eq!(app.w.layout_workspace.moved().frames[&1].top, 30.0);
+        assert_eq!(app.w.layout_workspace.moved().frames[&1].left, 22.0);
+        frame(
+            &mut app,
+            egui::RawInput {
+                events: vec![undo, redo.clone(), redo],
+                ..Default::default()
+            },
+            false,
+        );
+        assert_eq!(app.w.layout_workspace.new_field().unwrap().left, 52.0);
+        assert_eq!(app.w.layout_workspace.new_field().unwrap().top, 20.0);
+        assert_eq!(app.w.layout_workspace.moved().frames[&1].left, 22.0);
+        assert_eq!(app.w.layout_workspace.moved().frames[&1].top, 20.0);
+
+        app.apply(&ctx, Action::RevertLayout);
+        assert!(!app.w.layout_workspace.has_changes());
+        let save = egui::RawInput {
+            events: vec![
+                key(Key::A, Modifiers::COMMAND),
+                key(Key::ArrowRight, Modifiers::NONE),
+                key(Key::S, Modifiers::COMMAND),
+            ],
+            ..Default::default()
+        };
+        ctx.run_ui(save, |ui| {
+            let mut actions = Vec::new();
+            app.shortcuts(ui, &mut actions);
+            assert_eq!(
+                actions,
+                [
+                    Action::SelectAllLayoutObjects,
+                    Action::NudgeLayoutObjects(Delta { dx: 1.0, dy: 0.0 }),
+                    Action::SaveLayout
+                ]
+            );
+        })
+        .drop_without_applying_deltas();
+        app.apply(&ctx, Action::SelectTool(LayoutTool::Shape));
+        assert!(app.can_select_all_layout_objects(&ctx));
+        let mut shape_input = input();
+        shape_input.events.truncate(1);
+        frame(&mut app, shape_input, false);
+        let session = app.w.session.as_ref().unwrap();
+        assert_eq!(app.w.tool, LayoutTool::Selection);
+        assert_eq!(app.w.layout_workspace.selection_count(session), 1);
+    }
+
+    #[test]
+    fn a_refused_layout_save_keeps_history_undoable_offline() {
+        use crate::layout_canvas::DraftEdit;
+
+        let ctx = egui::Context::default();
+        let mut app = OpenMakerApp::with_license_store(
+            Box::new(om_data::mock::MockProvider::new()),
+            Box::new(NoLicense),
+        );
+        app.w = window_with_records(1, &["Ada"]);
+        app.w.mode = Mode::Layout;
+        let session = app.w.session.as_mut().unwrap();
+        session.geometry = crate::session::Geometry::Loaded(om_data::LayoutGeometry {
+            revision: Some([1; 32]),
+            ..Default::default()
+        });
+        app.w.layout_workspace.stage_field(
+            session,
+            crate::layout_canvas::NewField {
+                left: 20.0,
+                top: 30.0,
+                width: 100.0,
+                height: 22.0,
+                field: None,
+                label: false,
+                control: 0,
+                value_list: None,
+                revision: Some([1; 32]),
+            },
+        );
+        for _ in 0..2 {
+            app.apply(&ctx, Action::NudgeLayoutObjects(Delta { dx: 1.0, dy: 0.0 }));
+        }
+        assert_eq!(app.w.layout_workspace.new_field().unwrap().left, 22.0);
+        app.apply(&ctx, Action::SaveLayout);
+        assert_eq!(
+            app.error.as_deref(),
+            Some("Choose the field to place in the Inspector, then save the layout.")
+        );
+        assert!(!app.w.layout_workspace.saving);
+        app.apply(&ctx, Action::DismissAlert);
+        assert_eq!(app.layout_history_commands(&ctx), (true, false));
+
+        app.lose_connection(&DataError::new("Connection lost"));
+        assert_eq!(app.layout_history_commands(&ctx), (true, false));
+        app.apply(&ctx, Action::EditLayoutDraft(DraftEdit::Undo));
+        assert_eq!(app.w.layout_workspace.new_field().unwrap().left, 21.0);
+        assert_eq!(app.layout_history_commands(&ctx), (true, true));
+        app.apply(&ctx, Action::EditLayoutDraft(DraftEdit::Redo));
+        assert_eq!(app.w.layout_workspace.new_field().unwrap().left, 22.0);
     }
 
     #[test]

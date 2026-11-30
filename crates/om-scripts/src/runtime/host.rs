@@ -823,6 +823,10 @@ pub trait ScriptHost:
     /// server session's copy of a schema another client saved.
     fn before_step(&mut self) {}
 
+    /// The owning file's globals after a step, before its delayed actions
+    /// and triggers read a data source.
+    fn file_variables_changed(&mut self, _file: FileId, _variables: &Variables) {}
+
     /// An error that ends the run, which the host met before or while the
     /// last step ran, taken: a server session's read of its file that
     /// failed (OpenMaker's rule for a storage failure). Asked before and
@@ -1063,6 +1067,10 @@ pub trait Fields {
     /// Set Field (76).
     fn set_field(&mut self, _field: FieldRef, _value: Value) -> HostResult {
         Err(HostError::Unsupported)
+    }
+    /// Assign a Show Custom Dialog input, with no Set Field step origin.
+    fn set_dialog_field(&mut self, field: FieldRef, value: Value) -> HostResult {
+        self.set_field(field, value)
     }
     /// Set Field By Name (147): `Table::Field`, as calculated.
     fn set_field_by_name(&mut self, _name: &str, _value: Value) -> HostResult {

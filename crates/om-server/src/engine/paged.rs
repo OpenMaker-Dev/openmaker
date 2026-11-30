@@ -13,9 +13,12 @@
 //! through a pin's roots, or [`om_store::page::MemStore`]. Every page it
 //! reads is checked by the hash its parent holds (`om_store::tree`), and a
 //! page that does not read or check is a [`ReadError::Unreadable`] naming
-//! the path read, never data. It gives owned values and holds a page only
-//! while a call reads it: each call opens the version again from its root,
-//! which the page store's cache answers. It answers every read as the file
+//! the path read, never data. It gives owned values. It holds its
+//! version's root page, read and checked when it opens, and the pages from
+//! the root to the leaf where its last listing or subtree read stood, from
+//! which the next is sought rather than from the root (#767); every other
+//! page is read when a call needs it, which the page store's cache
+//! answers. It answers every read as the file
 //! engine's view of the same file does, page for page: the same children,
 //! subtrees and walk steps in each call, the same "more may follow"
 //! (a listing looks one child past a full page to say), the same limits
@@ -25,18 +28,23 @@
 //! own (docs/server-storage-format.md 2.8): from the stamps index pages
 //! hold, never false when something under the path changed.
 //!
-//! **A read that fails partway.** A call that has already given some
-//! children, subtrees or walk steps when a read fails ends there and gives
-//! them, with "more may follow" (`Ok(true)`, or the walk's place to resume
-//! after the last step given), as the trait lets a view give fewer than it
-//! was asked for. A failed look-ahead past a full page of children answers
-//! "more" too, never "no more". So nothing is lost and nothing is made up:
-//! the next call starts after what was given and reaches the failed read
-//! first, which fails it with [`ReadError::Unreadable`], or reads what is
-//! there if the read now succeeds. A call whose first read fails fails.
-//! The readers of views read a short page with "more" as such: the
-//! iterators ask for the next page, and `security`'s one-child probe asks
-//! for one child, which this view gives or fails on.
+//! **A read that fails partway** fails the call, whatever it has given
+//! before it ([`ReadError::Unreadable`]). It never ends a page that a next
+//! call would continue: that call would start after the last item given,
+//! and a read that failed on a fault of the tree's order (a cursor that
+//! would go back, or a leaf whose keys lie outside the range its
+//! separators give it, `om_store::tree::Cursor`) is not met again from
+//! there, so the items after it would be left out without an error (review
+//! of #1166; #1180). A download that is going to fail fails. The look past a full
+//! page of children, which asks only whether more follow, fails for the
+//! child it looks at and not for those before it (#1200): it reads no
+//! child's value (`om_store::tree::Children::more`), so a value that
+//! cannot be read fails the page that gives that child; and when the look
+//! cannot read a page at all (missing, unreadable, damaged, or not the
+//! page and version its parent names), the page answers that more follow,
+//! since the next call reads that page again before it gives anything and
+//! fails there (`met_again`). A fault of order, or of any other check of
+//! the tree's own, met by the look still fails the call.
 //!
 //! **Import.** [`import`] reads an `.fmp12` with `om_hbam`'s streaming
 //! reader ([`NodeStream`]) and puts every node, with its kind and value,
@@ -117,24 +125,34 @@ use std::borrow::Cow;
 use std::fmt;
 use std::io::{Read as IoRead, Seek};
 use std::ops::Bound;
+use std::sync::{Mutex, PoisonError};
 
 use om_hbam::stream::NodeStream;
 use om_hbam::writer::{index_entry_cost, MAX_INDEX_ENTRY, MAX_INLINE_VALUE};
 use om_hbam::OwnedNode;
-use om_store::page::{EntryPages, MemStore, PageStore, Root, TreeName};
-use om_store::tree::{self, key, Edit, Node, Tree};
+use om_store::page::{EntryPages, Fault, MemStore, PageFault, PageStore, Root, TreeName};
+use om_store::tree::{self, key, Cursor, Edit, Node, Place, Tree};
 
 use super::export::{self, ExportError, Exported, Progress, Target};
 use super::view::{owned_path, Child, Direction, Head, ReadError, Step, Version, View, NO_LIMIT};
 
 /// One version of a file's tree in a page store (the module doc). A call
-/// whose read fails after it has given something gives that with "more may
-/// follow", never "no more", and the next call fails on the same read (the
-/// module doc, "A read that fails partway").
+/// whose read fails fails, whatever it has given before it, but for a look
+/// past a full page that could not read a page (the module doc, "A read
+/// that fails partway").
 pub struct PagedView<'s, S: ?Sized> {
-    store: &'s S,
-    root: Root,
+    /// The version, its root page read and checked once, at the open.
+    tree: Tree<'s, S>,
     version: Version,
+    /// Where the last listing or subtree read stood in the version (#767):
+    /// the next is sought from there rather than from the root, so that an
+    /// index entry read at a key a listing has just given, and the
+    /// listing's next page, read none of the pages on the way again. After
+    /// a page of children it is the first child's place, after a subtree
+    /// where its walk ended, at the next key. Each choice is the one a
+    /// descent from the root makes ([`Place`]), so the answers are the
+    /// same from any place.
+    place: Mutex<Option<Place>>,
 }
 
 impl<'s, S: PageStore + ?Sized> PagedView<'s, S> {
@@ -143,15 +161,23 @@ impl<'s, S: PageStore + ?Sized> PagedView<'s, S> {
     pub fn open(store: &'s S, root: Root) -> Result<Self, ReadError> {
         let tree = Tree::open(store, root).map_err(|e| unreadable(&[], &e))?;
         Ok(PagedView {
-            store,
-            root,
             version: tree.last_entry(),
+            tree,
+            place: Mutex::new(None),
         })
     }
 
-    /// The version, opened again from its root for one call.
-    fn tree(&self, path: &[&[u8]]) -> Result<Tree<'s, S>, ReadError> {
-        Tree::open(self.store, self.root).map_err(|e| unreadable(path, &e))
+    /// The place the last read left, taken for one read.
+    fn take_place(&self) -> Option<Place> {
+        self.place
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    }
+
+    /// Keeps where a read ended, for the next.
+    fn keep_place(&self, place: Option<Place>) {
+        *self.place.lock().unwrap_or_else(PoisonError::into_inner) = place;
     }
 
     /// Whether the root has a child.
@@ -167,10 +193,22 @@ impl<'s, S: PageStore + ?Sized> PagedView<'s, S> {
     /// The subtree at `path` (the module doc of `super::view`, "Limits"),
     /// built from a walk of its keys, every list with exactly as many places
     /// as children so that it is counted as the file engine's tree of the
-    /// same file is.
+    /// same file is. The walk starts from where the view's last read stood.
     fn build(
         &self,
         tree: &Tree<'s, S>,
+        path: &[&[u8]],
+        limit: Limit,
+    ) -> Result<Option<OwnedNode>, ReadError> {
+        let mut items = tree.walk(path).starting_at(self.take_place());
+        let built = Self::build_from(&mut items, path, limit);
+        self.keep_place(items.place());
+        built
+    }
+
+    /// [`PagedView::build`]'s subtree, from the walk `items` of its keys.
+    fn build_from(
+        items: &mut Cursor<'_, 's, S>,
         path: &[&[u8]],
         limit: Limit,
     ) -> Result<Option<OwnedNode>, ReadError> {
@@ -200,7 +238,6 @@ impl<'s, S: PageStore + ?Sized> PagedView<'s, S> {
             Ok(())
         };
         let mut stack: Vec<OwnedNode> = Vec::new();
-        let mut items = tree.walk(path);
         if path.is_empty() {
             // The root is the file's list itself: no key, no value, never
             // written as a push (as `om_hbam::KeyTree` makes it).
@@ -367,6 +404,53 @@ fn unreadable(path: &[&[u8]], error: &tree::Error) -> ReadError {
     }
 }
 
+/// Whether more children follow a full page of `given` (the module doc, "A
+/// read that fails partway"), from the look past its last child, `looked`
+/// ([`tree::Children::more`]), which reads no child's value. A look that
+/// could not read a page ([`met_again`]) answers that more follow when the
+/// page gave a child, and leaves the failure to the next call; any other
+/// failure, a fault of order among them, fails the call.
+fn more_after(
+    looked: Result<bool, tree::Error>,
+    path: &[&[u8]],
+    given: usize,
+) -> Result<bool, ReadError> {
+    match looked {
+        Ok(more) => Ok(more),
+        Err(e) if given > 0 && met_again(&e) => Ok(true),
+        Err(e) => Err(unreadable(path, &e)),
+    }
+}
+
+/// Whether the next page of a listing is certain to meet `error`, which a
+/// look past a full page met, rather than leave out what lies past it: a
+/// page the store does not have, could not read, or whose bytes do not
+/// check or are not the page and version its parent names
+/// (`om_store::page::Fault`). The next page starts with the seek the look
+/// made, from the same bound, and a seek makes the choices of a descent
+/// from the root wherever it starts (`om_store::tree::Place`): it goes
+/// down to the same leaf, compares the same items there and goes on to
+/// the same next leaf, checking each leaf it enters against the same
+/// separators (#1180), so it reads that page again before it gives a
+/// child, and fails there; or, after a read that failed once and not
+/// again, it reads on to the child the look went for. A fault of
+/// order (an item that does not move on, or a leaf outside its separators'
+/// range, `om_store::tree::Cursor`) is `Fault::Malformed`, as every other
+/// fault of the tree's own checks is; those fail the call.
+fn met_again(error: &tree::Error) -> bool {
+    matches!(
+        error,
+        tree::Error::Page(PageFault {
+            fault: Fault::Missing
+                | Fault::Io(_)
+                | Fault::Damaged
+                | Fault::Misplaced { .. }
+                | Fault::Stale { .. },
+            ..
+        })
+    )
+}
+
 /// A subtree whose keys do not make a tree: a node without its parent.
 fn orphan(path: &[&[u8]]) -> ReadError {
     ReadError::Unreadable {
@@ -388,10 +472,10 @@ impl<S: PageStore + ?Sized> View for PagedView<'_, S> {
     }
 
     fn node(&self, path: &[&[u8]]) -> Result<Option<Head<'_>>, ReadError> {
-        let tree = self.tree(path)?;
+        let tree = &self.tree;
         if path.is_empty() {
             return Ok(Some(Head {
-                list: self.root_has_children(&tree)?,
+                list: self.root_has_children(tree)?,
                 value: None,
             }));
         }
@@ -403,9 +487,9 @@ impl<S: PageStore + ?Sized> View for PagedView<'_, S> {
         path: &[&[u8]],
         limit: usize,
     ) -> Result<Option<Cow<'_, OwnedNode>>, ReadError> {
-        let tree = self.tree(path)?;
+        let tree = &self.tree;
         Ok(self
-            .build(&tree, path, Limit::Memory(limit))?
+            .build(tree, path, Limit::Memory(limit))?
             .map(Cow::Owned))
     }
 
@@ -418,8 +502,8 @@ impl<S: PageStore + ?Sized> View for PagedView<'_, S> {
         path: &[&[u8]],
         work: om_query::program::Size,
     ) -> Result<Option<Cow<'_, OwnedNode>>, ReadError> {
-        let tree = self.tree(path)?;
-        Ok(self.build(&tree, path, Limit::Work(work))?.map(Cow::Owned))
+        let tree = &self.tree;
+        Ok(self.build(tree, path, Limit::Work(work))?.map(Cow::Owned))
     }
 
     fn children_page<'v>(
@@ -430,24 +514,34 @@ impl<S: PageStore + ?Sized> View for PagedView<'_, S> {
         max: usize,
         out: &mut Vec<Child<'v>>,
     ) -> Result<bool, ReadError> {
-        let tree = self.tree(path)?;
-        let mut children = tree.children(path, from, store_direction(direction));
-        for given in 0..max {
-            match children.next() {
-                None => return Ok(false),
-                Some(Ok((segment, node))) => out.push(Child {
-                    segment: Cow::Owned(segment),
-                    head: head(node),
-                }),
-                // The children before it are given; the next page reaches
-                // it first.
-                Some(Err(_)) if given > 0 => return Ok(true),
-                Some(Err(e)) => return Err(unreadable(path, &e)),
+        let tree = &self.tree;
+        let mut children = tree
+            .children(path, from, store_direction(direction))
+            .starting_at(self.take_place());
+        let mut first = None;
+        let more = 'page: {
+            for given in 0..max {
+                match children.next() {
+                    None => break 'page Ok(false),
+                    Some(Ok((segment, node))) => {
+                        if given == 0 {
+                            first = children.place();
+                        }
+                        out.push(Child {
+                            segment: Cow::Owned(segment),
+                            head: head(node),
+                        });
+                    }
+                    Some(Err(e)) => break 'page Err(unreadable(path, &e)),
+                }
             }
-        }
-        // A full page: more follow if another child does (one that does
-        // not read is for the next page to reach).
-        Ok(children.next().is_some())
+            more_after(children.more(), path, max)
+        };
+        // Kept at the first child given, where a reader of the children's
+        // entries starts; the walk of the last entry ends where the next
+        // page starts. With none given, where the listing stopped.
+        self.keep_place(first.or_else(|| children.place()));
+        more
     }
 
     fn subtrees_page<'v>(
@@ -459,28 +553,25 @@ impl<S: PageStore + ?Sized> View for PagedView<'_, S> {
         limit: usize,
         out: &mut Vec<Cow<'v, OwnedNode>>,
     ) -> Result<bool, ReadError> {
-        let tree = self.tree(path)?;
+        let tree = &self.tree;
         let mut children = tree.children(path, from, store_direction(direction));
-        for given in 0..max {
+        for _ in 0..max {
             let segment = match children.next() {
                 None => return Ok(false),
                 Some(Ok((segment, _))) => segment,
-                Some(Err(_)) if given > 0 => return Ok(true),
                 Some(Err(e)) => return Err(unreadable(path, &e)),
             };
             let mut child_path = path.to_vec();
             child_path.push(&segment);
-            match self.build(&tree, &child_path, Limit::Memory(limit)) {
+            match self.build(tree, &child_path, Limit::Memory(limit)) {
                 Ok(Some(node)) => out.push(Cow::Owned(node)),
                 Ok(None) => return Err(orphan(&child_path)),
                 // A subtree past the limit fails the page, as the file
-                // engine's view fails it: so would the next page.
-                Err(e @ ReadError::TooLarge { .. }) => return Err(e),
-                Err(_) if given > 0 => return Ok(true),
+                // engine's view fails it.
                 Err(e) => return Err(e),
             }
         }
-        Ok(children.next().is_some())
+        more_after(children.more(), path, max)
     }
 
     fn walk_page<'v>(
@@ -490,7 +581,7 @@ impl<S: PageStore + ?Sized> View for PagedView<'_, S> {
         max: usize,
         out: &mut Vec<Step<'v>>,
     ) -> Result<Option<Vec<Vec<u8>>>, ReadError> {
-        let tree = self.tree(path)?;
+        let tree = &self.tree;
         let base = path.len();
         let max = max.max(1);
         let mut given = 0;
@@ -509,7 +600,7 @@ impl<S: PageStore + ?Sized> View for PagedView<'_, S> {
                         depth: 0,
                         segment: Cow::Owned(Vec::new()),
                         head: Head {
-                            list: self.root_has_children(&tree)?,
+                            list: self.root_has_children(tree)?,
                             value: None,
                         },
                     });
@@ -549,7 +640,6 @@ impl<S: PageStore + ?Sized> View for PagedView<'_, S> {
             let (depth, segment, node) = match lent {
                 None => return Ok(None),
                 Some(Ok(item)) => item,
-                Some(Err(_)) if given > 0 => return Ok(have_last.then(|| resume(&last))),
                 Some(Err(e)) => return Err(unreadable(path, &e)),
             };
             let Some(below) = depth.checked_sub(base) else {
@@ -572,7 +662,7 @@ impl<S: PageStore + ?Sized> View for PagedView<'_, S> {
     }
 
     fn changed_since(&self, path: &[&[u8]], since: Version) -> Result<bool, ReadError> {
-        self.tree(path)?
+        self.tree
             .changed_since(path, since)
             .map_err(|e| unreadable(path, &e))
     }

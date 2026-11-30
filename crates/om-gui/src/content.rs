@@ -68,49 +68,82 @@ pub(crate) fn browse(
             return;
         }
     }
+    if view == ViewMode::Table {
+        table(ui, session, document, calc, actions);
+        commit_canvas_click(&background, session, document, actions);
+        return;
+    }
     let Some(page) = loaded_page(ui, session) else {
         return;
     };
-    // Table view, and the views of a layout not drawn, move Tab through
-    // the current record's cells (`DocumentState::text_edit`).
+    // The views of a layout not drawn move Tab through the current
+    // record's cells (`DocumentState::text_edit`).
     document.resolve_tab(ui, session, false);
     document.settle_completions(ui);
     match view {
-        ViewMode::Form => match &session.geometry {
+        ViewMode::List => list_view(ui, session, page, document, calc, actions),
+        // Form view; Table view went above.
+        _ => match &session.geometry {
             Geometry::Loaded(geometry) => geometry_view(ui, geometry, document),
             Geometry::Loading => padded(ui, |ui| {
                 ui.spinner();
             }),
             Geometry::Unavailable => form_view(ui, session, document, calc, actions),
         },
-        ViewMode::List => list_view(ui, session, page, document, calc, actions),
-        ViewMode::Table => {
-            // Zoomed as Form and List view are: the grid, its header and its
-            // scroll areas in the document's zoom layer.
-            let factor = document.zoom.factor();
-            // The last column fills the width the table's previous frame
-            // left: at a new zoom the table is laid out once more before it
-            // shows, or it keeps the old zoom's width until the next input.
-            let shown = ui.scope_id().with("table zoom");
-            if ui.data(|data| data.get_temp::<f32>(shown)) != Some(factor) {
-                ui.data_mut(|data| data.insert_temp(shown, factor));
-                ui.ctx().request_discard("Table view zoom changed");
-            }
-            crate::document::zoom::show(ui, ui.available_size() / factor, factor, |ui| {
-                // The canvas below the rows, in their layer (the window's
-                // canvas is under it): a click there that no cell takes
-                // commits the record.
-                let canvas = ui.interact(
-                    ui.max_rect(),
-                    ui.scope_id().with("table_canvas"),
-                    Sense::click(),
-                );
-                table_view(ui, session, page, document, calc, actions);
-                commit_canvas_click(&canvas, session, document, actions);
-            });
-        }
     }
     commit_canvas_click(&background, session, document, actions);
+}
+
+/// Browse's Table view: the found set's grid, and on a drawn layout the
+/// parts its Table View Properties include around it
+/// (`document::show_table`), zoomed as Form and List view are.
+fn table(
+    ui: &mut Ui,
+    session: &Session,
+    document: &mut crate::document::DocumentState,
+    calc: Option<&crate::calc::Evaluator<'_>>,
+    actions: &mut Vec<Action>,
+) {
+    // The grid, its header, its scroll areas and the parts in the
+    // document's zoom layer.
+    let factor = document.zoom.factor();
+    // The last column fills the width the table's previous frame
+    // left: at a new zoom the table is laid out once more before it
+    // shows, or it keeps the old zoom's width until the next input.
+    let shown = ui.scope_id().with("table zoom");
+    if ui.data(|data| data.get_temp::<f32>(shown)) != Some(factor) {
+        ui.data_mut(|data| data.insert_temp(shown, factor));
+        ui.ctx().request_discard("Table view zoom changed");
+    }
+    crate::document::zoom::show(ui, ui.available_size() / factor, factor, |ui| {
+        // The canvas below the rows, in their layer (the window's
+        // canvas is under it): a click there that no cell takes
+        // commits the record.
+        let canvas = ui.interact(
+            ui.max_rect(),
+            ui.scope_id().with("table_canvas"),
+            Sense::click(),
+        );
+        let grid = |ui: &mut Ui,
+                    document: &mut crate::document::DocumentState,
+                    actions: &mut Vec<Action>| {
+            let Some(page) = loaded_page(ui, session) else {
+                return;
+            };
+            // Table view moves Tab through the current record's cells
+            // (`DocumentState::text_edit`).
+            document.resolve_tab(ui, session, false);
+            document.settle_completions(ui);
+            table_view(ui, session, page, document, calc, actions);
+        };
+        match &session.render {
+            crate::session::RenderState::Loaded(layout) => {
+                crate::document::show_table(ui, session, layout, document, calc, actions, grid)
+            }
+            _ => grid(ui, document, actions),
+        }
+        commit_canvas_click(&canvas, session, document, actions);
+    });
 }
 
 fn commit_canvas_click(
@@ -1216,6 +1249,8 @@ pub(crate) struct LayoutWorkspace {
     /// Portal Setup or Add Fields to Portal, open over the window for the
     /// new portal.
     portal_setup: Option<crate::portal_setup::PortalSetup>,
+    /// Web Viewer Setup, open over the window for the new web viewer.
+    web_viewer_setup: Option<crate::web_viewer_setup::WebViewerSetupDialog>,
     /// Save Layout's placement is with the host.
     pub saving: bool,
     /// Double-click locking applies only to the Field tool.
@@ -1250,7 +1285,60 @@ struct PartsHold {
     answered: bool,
 }
 
+impl PartsHold {
+    fn layout(&self) -> u32 {
+        self.sent.at().0
+    }
+}
+
 impl LayoutWorkspace {
+    pub(crate) fn clear_history(&mut self) {
+        self.canvas.clear_history();
+    }
+
+    pub(crate) fn draft_edits(&self, session: &Session) -> (bool, bool) {
+        if self.saving || self.setting_up_button() {
+            return (false, false);
+        }
+        self.canvas.draft_edits(session)
+    }
+
+    pub(crate) fn edit_draft(
+        &mut self,
+        ctx: &egui::Context,
+        session: &Session,
+        edit: crate::layout_canvas::DraftEdit,
+    ) -> bool {
+        if self.saving || self.setting_up_button() {
+            return false;
+        }
+        self.canvas.edit_draft(ctx, session, edit)
+    }
+
+    pub(crate) fn revert(&mut self) {
+        self.clear_history();
+        self.drop_width();
+        self.drop_new_object();
+        self.drop_moves();
+        self.drop_deletions();
+        self.drop_controls();
+        self.drop_words();
+    }
+
+    /// Whether Insert > Field... can add an edit box to the layout.
+    pub(crate) fn can_insert_field(&self) -> bool {
+        self.canvas.can_insert_field()
+    }
+
+    /// Insert > Field...: an edit box staged and selected where
+    /// `CanvasState::insert_field` puts it.
+    pub(crate) fn insert_field(&mut self, session: &Session) {
+        let before = self.canvas.checkpoint();
+        if self.canvas.insert_field(session) {
+            self.canvas.record_command(before);
+        }
+    }
+
     /// The next field draft to send on explicit Save Layout.
     pub(crate) fn new_field(&self) -> Option<&crate::layout_canvas::NewField> {
         self.canvas.new_field()
@@ -1262,13 +1350,38 @@ impl LayoutWorkspace {
     }
 
     pub(crate) fn clear_selection(&mut self) {
-        if !self.saving {
+        if self.saving {
+            self.dismiss_deselected_popovers();
+        } else {
             self.canvas.clear_selection();
         }
     }
 
+    pub(crate) fn dismiss_deselected_popovers(&mut self) {
+        self.canvas.dismiss_deselected_popovers();
+    }
+
     pub(crate) fn selection_count(&self, session: &Session) -> usize {
         self.canvas.selection_count(session)
+    }
+
+    pub(crate) fn select_all(
+        &mut self,
+        session: &Session,
+        filter: om_data::layout_selection::SelectAll,
+    ) {
+        self.canvas.select_all(session, filter);
+    }
+
+    pub(crate) fn nudge_selection(
+        &mut self,
+        session: &Session,
+        delta: om_data::layout_move::Delta,
+    ) {
+        let before = self.canvas.checkpoint();
+        if self.canvas.nudge_selection(session, delta) {
+            self.canvas.record_command(before);
+        }
     }
 
     /// How many selected objects Arrange's Align, Distribute and Resize To
@@ -1284,7 +1397,12 @@ impl LayoutWorkspace {
         session: &Session,
         arrangement: om_data::layout_arrange::Arrangement,
     ) -> Result<bool, om_data::layout_placement::Refusal> {
-        self.canvas.arrange(session, arrangement)
+        let before = self.canvas.checkpoint();
+        let changed = self.canvas.arrange(session, arrangement)?;
+        if changed {
+            self.canvas.record_command(before);
+        }
+        Ok(changed)
     }
 
     pub(crate) fn take_field_finished(&mut self) -> bool {
@@ -1310,6 +1428,18 @@ impl LayoutWorkspace {
         self.canvas.take_part_resize()
     }
 
+    /// Whether a read found unsaved changes to objects the layout no longer
+    /// has, since the last call; the changes stay until Revert Layout.
+    pub(crate) fn take_orphaned_drafts(&mut self) -> bool {
+        self.canvas.take_orphaned_drafts()
+    }
+
+    /// Where the Part tool was used on the layout since the last call: the
+    /// layout point's y, in points.
+    pub(crate) fn take_part_tool(&mut self) -> Option<f64> {
+        self.canvas.take_part_tool()
+    }
+
     /// The portal drawn with the Portal tool and not yet saved.
     pub(crate) fn new_portal(&self) -> Option<&crate::layout_canvas::NewPortal> {
         self.canvas.new_portal()
@@ -1321,6 +1451,62 @@ impl LayoutWorkspace {
             || self.new_button().is_some()
             || self.new_text().is_some()
             || self.new_portal().is_some()
+            || self.new_web_viewer().is_some()
+    }
+
+    /// The web viewer drawn with the Web Viewer tool and not yet saved.
+    pub(crate) fn new_web_viewer(&self) -> Option<&crate::layout_canvas::NewWebViewer> {
+        self.canvas.new_web_viewer()
+    }
+
+    /// Web Viewer Setup, opened when the Web Viewer tool has drawn a viewer
+    /// or the new viewer is double clicked; `schema` and the layout's
+    /// occurrence `own` compile its address. OK sets the viewer's address
+    /// and options; Cancel on a viewer not set up yet drops it, as nothing
+    /// could place it.
+    pub(crate) fn show_web_viewer_setup(
+        &mut self,
+        ctx: &egui::Context,
+        schema: Option<std::sync::Arc<om_data::host::CalcSchema>>,
+        own: Option<u64>,
+    ) {
+        use crate::web_viewer_setup::{WebViewerSetupAnswer, WebViewerSetupDialog};
+        if self.canvas.take_web_viewer_setup() && !self.saving && self.web_viewer_setup.is_none() {
+            if let Some(viewer) = self.canvas.new_web_viewer() {
+                self.web_viewer_setup = Some(WebViewerSetupDialog::new(
+                    viewer.setup.as_ref(),
+                    schema,
+                    own,
+                ));
+            }
+        }
+        if self.canvas.new_web_viewer().is_none() {
+            self.web_viewer_setup = None;
+        }
+        let Some(setup) = &mut self.web_viewer_setup else {
+            return;
+        };
+        match setup.show(ctx) {
+            WebViewerSetupAnswer::Open => {}
+            WebViewerSetupAnswer::Cancel => {
+                self.web_viewer_setup = None;
+                if self
+                    .canvas
+                    .new_web_viewer()
+                    .is_some_and(|v| v.setup.is_none())
+                {
+                    self.canvas.drop_new_object();
+                }
+            }
+            WebViewerSetupAnswer::Done(choice) => {
+                self.web_viewer_setup = None;
+                let before = self.canvas.checkpoint();
+                if let Some(viewer) = self.canvas.new_web_viewer_mut() {
+                    viewer.setup = Some(choice);
+                    self.canvas.record_command(before);
+                }
+            }
+        }
     }
 
     /// Revert Layout, or the host's answer to Save Layout. Revert waits
@@ -1329,11 +1515,14 @@ impl LayoutWorkspace {
         self.canvas.drop_new_object();
         self.button_setup = None;
         self.portal_setup = None;
+        self.web_viewer_setup = None;
     }
 
     /// Whether Button Setup, Portal Setup or Add Fields to Portal is open.
     pub(crate) fn setting_up_button(&self) -> bool {
-        self.button_setup.is_some() || self.portal_setup.is_some()
+        self.button_setup.is_some()
+            || self.portal_setup.is_some()
+            || self.web_viewer_setup.is_some()
     }
 
     /// Portal Setup, then Add Fields to Portal, opened when the Portal tool
@@ -1377,8 +1566,10 @@ impl LayoutWorkspace {
             }
             PortalSetupAnswer::Done(choice) => {
                 self.portal_setup = None;
+                let before = self.canvas.checkpoint();
                 if let Some(portal) = self.canvas.new_portal_mut() {
                     portal.setup = Some(choice);
+                    self.canvas.record_command(before);
                 }
             }
         }
@@ -1420,10 +1611,12 @@ impl LayoutWorkspace {
                 action,
             }) => {
                 self.button_setup = None;
+                let before = self.canvas.checkpoint();
                 if let Some(button) = self.canvas.new_button_mut() {
                     button.label = label;
                     button.step = Some(step);
                     button.action = action;
+                    self.canvas.record_command(before);
                 }
             }
         }
@@ -1523,6 +1716,7 @@ impl LayoutWorkspace {
     /// window's, so it lasts when Part Setup closes before the answer (as
     /// another window coming forward closes it).
     pub(crate) fn hold_parts(&mut self, sent: PartsSent) {
+        self.clear_history();
         self.saving = true;
         self.parts_hold = Some(PartsHold {
             sent,
@@ -1532,21 +1726,46 @@ impl LayoutWorkspace {
 
     /// The host answered `sent`, leaving the layout at `revision` when it
     /// saved it: when it is this window's held change, the hold ends now if
-    /// the layout is not read again (`rereads` false: refused, or the
-    /// connection is gone) or is where it was, else once it is read again.
+    /// the layout cannot have changed (`changed` false: refused without
+    /// writing, or the connection is gone) or is where it was, else once it
+    /// is read again at another revision. A refusal that wrote nothing is
+    /// read again at the revision the hold waits to leave, so it ends now.
     pub(crate) fn parts_answered(
         &mut self,
         sent: &PartsSent,
-        rereads: bool,
+        changed: bool,
         revision: Option<om_data::layout_placement::Revision>,
     ) {
         let Some(hold) = self.parts_hold.as_mut().filter(|h| h.sent == *sent) else {
             return;
         };
-        if rereads && revision != Some(sent.at().1) {
+        if changed && revision != Some(sent.at().1) {
             hold.answered = true;
         } else {
             self.parts_hold = None;
+            self.saving = false;
+        }
+    }
+
+    /// The window read layout `layout` again: an answered hold on it ends,
+    /// whatever revision the read gave. A refusal (306) whose read could
+    /// not reach the host's new catalog still shows the old revision, which
+    /// [`Self::release_parts`] would wait on for good.
+    /// A window that went to another layout meanwhile reads that one; its
+    /// read ends the hold too (`shows`: the layout the window shows now).
+    pub(crate) fn layout_read(&mut self, layout: u32, shows: Option<u32>) {
+        if self.parts_hold.as_ref().is_some_and(|hold| {
+            hold.answered && (hold.layout() == layout || shows != Some(hold.layout()))
+        }) {
+            self.parts_hold = None;
+            self.saving = false;
+        }
+    }
+
+    /// No answer or read will come for a held change (the connection or
+    /// the worker is gone): the hold ends.
+    pub(crate) fn abandon_parts(&mut self) {
+        if self.parts_hold.take().is_some() {
             self.saving = false;
         }
     }
@@ -1572,7 +1791,15 @@ impl LayoutWorkspace {
     /// Delete the entire supported selection as an unsaved change. Validation
     /// precedes mutation, so a mixed unsupported set cannot lose only a subset.
     pub(crate) fn delete_selected(&mut self, session: &Session) -> bool {
-        !self.saving && self.canvas.delete_selection(session)
+        if self.saving {
+            return false;
+        }
+        let before = self.canvas.checkpoint();
+        let changed = self.canvas.delete_selection(session);
+        if changed {
+            self.canvas.record_command(before);
+        }
+        changed
     }
 
     /// The new field or button and the moved and deleted objects the
@@ -1682,6 +1909,12 @@ pub(crate) fn layout(
     document: &mut crate::document::DocumentState,
 ) {
     let LayoutPanels { inspector, objects } = panels;
+    state.canvas.synchronize(session);
+    let before = if state.saving {
+        None
+    } else {
+        state.canvas.checkpoint()
+    };
     document.scroll.begin_paint(session);
     let full = ui.max_rect();
     let left_width = if objects {
@@ -1708,7 +1941,8 @@ pub(crate) fn layout(
         let frozen = state.saving
             || state.new_button().is_some()
             || state.new_text().is_some()
-            || state.new_portal().is_some();
+            || state.new_portal().is_some()
+            || state.new_web_viewer().is_some();
         if let Some(index) = state.objects.show(
             &mut child,
             session,
@@ -1730,7 +1964,7 @@ pub(crate) fn layout(
         &mut child,
         session,
         tool,
-        fields,
+        (fields, schema),
         &mut state.canvas,
         state.saving,
         document,
@@ -1781,6 +2015,7 @@ pub(crate) fn layout(
                 selected.as_ref(),
                 shown,
                 (editable, view.as_ref()),
+                state.canvas.selection_notice(),
             );
             if let (Some(object), Some(frame)) = (&selected, edit.frame) {
                 state
@@ -1793,6 +2028,9 @@ pub(crate) fn layout(
                     .set_control(object.key, control, view.stored, revision);
             }
         }
+    }
+    if !state.saving {
+        state.canvas.record_frame(before, ui.ctx());
     }
     ui.allocate_rect(full, Sense::hover());
 }
@@ -1928,6 +2166,7 @@ mod tests {
             width: 400.0,
             height: 300.0,
             parts: vec![om_data::PartGeom {
+                identity: None,
                 kind_name: "Body".into(),
                 top: 0.0,
                 height: 300.0,
@@ -2018,7 +2257,14 @@ mod tests {
         assert_eq!(state.canvas.fields().len(), 2);
         let second = &state.canvas.fields()[1];
         assert_eq!((second.left, second.top), (200.0, 100.0));
-        state.drop_new_object();
+        assert!(state.edit_draft(&ctx, &session, crate::layout_canvas::DraftEdit::Undo));
+        assert_eq!(state.canvas.fields(), std::slice::from_ref(&drawn));
+        assert!(state.edit_draft(&ctx, &session, crate::layout_canvas::DraftEdit::Redo));
+        assert_eq!(state.canvas.fields().len(), 2);
+        state.rebase([7; 32], [8; 32]);
+        assert_eq!(state.draft_edits(&session), (false, false));
+        assert_eq!(state.new_field().unwrap().revision, Some([8; 32]));
+        state.revert();
         assert!(
             state.canvas.fields().is_empty(),
             "Revert discards every addition"

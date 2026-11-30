@@ -348,14 +348,20 @@ host refusing a later file, after an earlier file's commit leaves that earlier
 file committed (record-writes.md, "A script's transaction across files").
 A script's Delete Record inside one is held there too; the user's own edits
 and deletions on such a layout while the script is paused are refused
-([#411](https://github.com/OpenMaker-Dev/openmaker/issues/411)), and so is the
+([#411](https://github.com/OpenMaker-Dev/openmaker/issues/411)), except that
+a save holding a related record's edits, and the Records menu's New Record
+and Duplicate Record, are held in the transaction (record-writes.md, "A
+script's transaction across files"); refused too is the
 user's typing into a later repetition there when its save would enter a
 script's open transaction; the draft is kept.
-A script's write to the layout's related records in other tables of a related
-file (Set Field into a related field, a portal row's creation, Delete Portal
-Row) goes to the file that owns them, as from a layout of this file's table;
-Browse does not edit those related records yet on these layouts
-([#43](https://github.com/OpenMaker-Dev/openmaker/issues/43)).
+The layout's related records in other tables, of this file or of a related
+file, are edited in Browse and written by a script (Set Field into a related
+field, a portal row's creation, Delete Portal Row) as on a layout of this
+file's table: each goes to the file that owns it
+([#43](https://github.com/OpenMaker-Dev/openmaker/issues/43)). Insert into
+the container of such a related record of another file's table can fail
+with 3 there outside a transaction
+([#957](https://github.com/OpenMaker-Dev/openmaker/issues/957)).
 Import Records on such a layout imports into its table through the owning
 file, as that file's own Import Records would, and a new row's record joins
 the window's found set. The layout is none of the owning file's, so an
@@ -826,12 +832,19 @@ Open items:
   ([#96](https://github.com/OpenMaker-Dev/openmaker/issues/96)). Set
   Web Viewer and Perform JavaScript in Web Viewer need a native web viewer
   (the `web-viewer` feature on Linux, under X11 or, on a Wayland session,
-  XWayland, and on macOS; Browse in Form or List view; layout-model.md
-  9.6); elsewhere
+  XWayland, and on macOS; Browse in Form or List view, or in Table view
+  in a part its Table View Properties include; layout-model.md 9.6);
+  elsewhere
   they fail with 116 (no live web
-  viewer) rather than succeed. The error codes for a page still loading (5),
-  a missing or throwing function (5) and a viewer that is not shown (116)
-  are inferred, not measured on FileMaker Pro. On the desktop:
+  viewer) rather than succeed. On macOS, a `data:text/html,` address that
+  starts with literal markup after the comma keeps its hashes in the HTML
+  when the viewer loads it (layout-model.md 9.6). The error codes for a
+  page still loading (5), a missing or throwing function (5) and a viewer
+  that is not shown (116) are inferred, not measured on FileMaker Pro. A page's
+  `FileMaker.PerformScript` works in its main frame, and in a frame of the
+  page's own origin through `parent.FileMaker`; another site's frame in the
+  page cannot start a script (layout-model.md 9.6; FileMaker Pro's scope
+  for frames is unmeasured). On the desktop:
   - Set Field two or more relationships away creates the far record under
     the first available stored record at each hop. FileMaker's s49 runs
     measured two hops with at most one middle record. A missing middle

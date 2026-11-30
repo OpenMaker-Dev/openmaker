@@ -48,9 +48,11 @@ pub enum Command {
     PlaceField(PlaceFieldParams),
     SetObjectFrames(ObjectFramesParams),
     ArrangeObjects(ArrangeObjectsParams),
+    MoveObjects(MoveObjectsParams),
     DeleteObjects(DeleteObjectsParams),
     PlaceText(PlaceTextParams),
     PlacePortal(PlacePortalParams),
+    PlaceWebViewer(PlaceWebViewerParams),
     DuplicateLayout(DuplicateLayoutParams),
     DeleteLayout(DeleteLayoutParams),
     LayoutSetup(LayoutSetupParams),
@@ -124,9 +126,11 @@ impl Command {
             Command::PlaceField(_) => &catalog::PLACE_FIELD,
             Command::SetObjectFrames(_) => &catalog::SET_OBJECT_FRAMES,
             Command::ArrangeObjects(_) => &catalog::ARRANGE_OBJECTS,
+            Command::MoveObjects(_) => &catalog::MOVE_OBJECTS,
             Command::DeleteObjects(_) => &catalog::DELETE_OBJECTS,
             Command::PlaceText(_) => &catalog::PLACE_TEXT,
             Command::PlacePortal(_) => &catalog::PLACE_PORTAL,
+            Command::PlaceWebViewer(_) => &catalog::PLACE_WEB_VIEWER,
             Command::DuplicateLayout(_) => &catalog::DUPLICATE_LAYOUT,
             Command::DeleteLayout(_) => &catalog::DELETE_LAYOUT,
             Command::LayoutSetup(_) => &catalog::LAYOUT_SETUP,
@@ -596,6 +600,25 @@ pub struct ArrangeObjectsParams {
     pub expected_revision: String,
 }
 
+/// Move a selection of top-level objects by an offset in layout points.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct MoveObjectsParams {
+    /// The layout, as for `get_layout`.
+    #[serde(default)]
+    pub layout: Option<String>,
+    #[serde(default)]
+    pub layout_name: Option<String>,
+    /// One or more distinct `layout_object` references from `get_layout`.
+    pub objects: Vec<String>,
+    /// Horizontal offset in points, positive to the right.
+    pub dx: f64,
+    /// Vertical offset in points, positive down.
+    pub dy: f64,
+    /// The layout revision the offset applies to, from `get_layout`.
+    pub expected_revision: String,
+}
+
 /// A text to place on a layout's body on its own, as the Text tool places
 /// one.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq)]
@@ -608,6 +631,37 @@ pub struct PlaceTextParams {
     pub layout_name: Option<String>,
     /// One line of at most 1,000 characters.
     pub text: String,
+    /// Whole points left and top, inside the body part and the layout's
+    /// width, not over a group, portal, tab or slide control, popover or
+    /// button bar.
+    pub frame: FrameParams,
+    /// The layout's `revision` from get_layout: required, so nothing is
+    /// placed on a layout that changed unseen.
+    pub expected_revision: String,
+}
+
+/// A web viewer to place on a layout's body, as FileMaker Pro's Web Viewer
+/// tool and Web Viewer Setup make one with a custom web address.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct PlaceWebViewerParams {
+    /// The layout, as for `get_layout`.
+    #[serde(default)]
+    pub layout: Option<String>,
+    #[serde(default)]
+    pub layout_name: Option<String>,
+    /// The web address: calculation text, as Specify Calculation takes it,
+    /// such as `"https://example.com/?q=" & Website`. Unqualified field
+    /// names are fields of the layout's table occurrence.
+    pub address: String,
+    /// Web Viewer Setup's options to turn on (true) or off (false), by
+    /// name: allow_interaction, display_in_find_mode, display_progress_bar,
+    /// display_status_messages, encode_url, allow_javascript_scripts. The
+    /// others keep FileMaker Pro's defaults for a new viewer (interaction,
+    /// progress bar, status messages and encoding on). Only combinations
+    /// FileMaker Pro was seen to store are written; others are refused.
+    #[serde(default)]
+    pub options: Option<std::collections::BTreeMap<String, bool>>,
     /// Whole points left and top, inside the body part and the layout's
     /// width, not over a group, portal, tab or slide control, popover or
     /// button bar.
@@ -917,7 +971,8 @@ pub struct LayoutSetupParams {
     pub include_in_layout_menus: Option<bool>,
     /// Layout Setup's General options to turn on (true) or off (false), by
     /// name: "save_record_changes", "show_field_frames",
-    /// "delineate_fields", "show_record_indicator", "enable_quick_find".
+    /// "delineate_fields", "show_record_indicator", "show_field_alerts",
+    /// "enable_quick_find".
     /// Options not named keep their state.
     #[serde(default)]
     pub options: Option<std::collections::BTreeMap<String, bool>>,

@@ -30,8 +30,10 @@ pub mod found;
 pub mod host;
 pub mod layout_arrange;
 pub mod layout_catalog;
+pub mod layout_move;
 pub mod layout_objects;
 pub mod layout_placement;
+pub mod layout_selection;
 pub mod library_uses;
 pub mod meta;
 pub mod new_file;
@@ -46,7 +48,7 @@ mod step_names;
 pub mod summary;
 pub mod summary_field;
 pub mod value_lists;
-pub use browse::{HostBrowser, HostListing, ListingError, ListingFailure};
+pub use browse::{HostBrowser, HostListing, ListingError, ListingFailure, UntrustedHost};
 pub use schema::{
     arrange, unused_name, Arrangement, DatabaseSchema, FieldColumn, OccurrenceBox, OccurrenceShows,
     RelationshipMatch, RelationshipSide, SchemaCapabilities, SchemaChange, SchemaField,
@@ -131,6 +133,20 @@ pub struct HostMessage {
     pub server_name: String,
 }
 
+/// The operation creating a record through the desktop's write path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecordCreation {
+    /// The window's ordinary New Record command or script step.
+    NewRecord,
+    /// A duplicate, related row, preview, or other write.
+    Other,
+}
+
+/// The local window's direct Set Field assignments in execution order.
+/// A repeated assignment remains a separate step, even when its value
+/// matches the stored value.
+pub type ScriptAssignments = std::sync::Arc<Vec<(u64, Option<String>)>>;
+
 /// A script's write of one record (Set Field and the other field steps,
 /// committed by Commit Records or by leaving the record): the rules a
 /// script's writes follow apply, not a user's (`rules::Entry::script`;
@@ -170,14 +186,10 @@ pub struct ScriptWrite {
     /// when the caller does not know it, which refuses a write whose formula
     /// reads it.
     pub privilege_set: Option<String>,
-    /// The record's `Get ( RecordNumber )` as the window answers it for the
-    /// write's auto-entered and validation formulas
-    /// (`rules::WriteContext::record_number`), given only where FileMaker's
-    /// answer is known (#1038: a row typed into the creation row of a portal
-    /// that neither sorts nor filters is its place among the portal's
-    /// related records, after those related before the save). `None`
-    /// refuses a write whose formula evaluates it.
-    pub record_number: Option<u64>,
+    /// The position the window supplies for this write's `Get ( RecordNumber )`
+    /// with the operation that established it ([`rules::RecordNumber`]).
+    /// A stored Number calculation requires ordinary local New Record.
+    pub record_number: Option<rules::RecordNumber>,
     /// The preview of this new record its window made before writing it
     /// ([`DataProvider::preview_new_record`], #1047): the write reuses the
     /// serial numbers the preview reserved and the clock and UUID it read,
@@ -187,6 +199,12 @@ pub struct ScriptWrite {
     /// write (3); the window previews the row again. `None` for any other
     /// write.
     pub prepared: Option<PreparedId>,
+    /// This existing-record write is the result of one field-setting
+    /// script step, rather than a record's accumulated draft.
+    pub single_field_step: bool,
+    /// The ordered assignments for the local GetField auto-entry rule.
+    /// None means there is no complete direct Set Field sequence.
+    pub assignments: Option<ScriptAssignments>,
 }
 
 /// A record of the window's that the host does not have as the window
@@ -243,6 +261,13 @@ pub struct PendingValues {
     /// such value, and every field computed from one. Such a field reads as
     /// nothing known, never as its value in `values` or as empty.
     pub unknown: std::collections::BTreeSet<u64>,
+    /// Pending results that must fail with error 3 when the preview cannot
+    /// evaluate them. Reading a prior stored value would affect the script.
+    pub unavailable: std::collections::BTreeSet<u64>,
+    /// Script-assigned Number cells whose supported auto-entry uses the
+    /// proposed value as Self. A script reads the computed value in
+    /// `values` for these cells while the raw assignment is still pending.
+    pub proposed_self: std::collections::BTreeSet<u64>,
 }
 
 /// Record operations supported for one layout's underlying table.
@@ -418,7 +443,7 @@ pub struct LayoutGeometry {
     pub width: f64,
     /// Layout height in points: the bottom of the lowest part.
     pub height: f64,
-    /// Parts, top to bottom.
+    /// Parts in provider order, each with its own position and identity.
     pub parts: Vec<PartGeom>,
     /// Objects in stacking order, back-most first; a container comes before
     /// the objects inside it.
@@ -434,12 +459,23 @@ pub struct LayoutGeometry {
 /// One layout part: a band across the layout.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PartGeom {
+    /// The stored part targeted by a resize. Synthetic bands have no identity.
+    pub identity: Option<PartIdentity>,
     /// The part type for display, e.g. "Header" or "Body".
     pub kind_name: String,
     /// Top edge in layout coordinates (points).
     pub top: f64,
     /// Height in points.
     pub height: f64,
+}
+
+/// A stored part within the layout whose geometry was read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PartIdentity {
+    /// The part's key in the layout member.
+    pub key: u64,
+    /// The stored part type, such as Header or Body.
+    pub part_type: i32,
 }
 
 /// One layout object.
@@ -457,6 +493,12 @@ pub struct ObjectGeom {
     /// The object's key in the layout's object store (0 when it is not a
     /// stored object).
     pub key: u64,
+    /// How this object participates in the Select All command.
+    pub selection: layout_selection::Target,
+    /// The object's role in a marquee over the layout.
+    pub marquee: layout_selection::MarqueeRole,
+    /// Whether FileMaker stores this object as locked in Layout mode.
+    pub locked: bool,
     /// Whether Layout mode can move and resize it
     /// ([`layout_objects::movable`]): a top-level object without contents.
     pub movable: bool,
@@ -622,6 +664,9 @@ pub struct DataError {
     /// cannot key (#571): an import ends at such a row rather than
     /// skipping it as a row FileMaker refused.
     pub unsupported: bool,
+    /// The host's certificate could not be verified: what to ask the user
+    /// about it before connecting anyway ([`UntrustedHost`]).
+    pub untrusted: Option<Box<UntrustedHost>>,
 }
 
 /// What a commit did in one file whose records it held (#1006).
@@ -674,6 +719,7 @@ impl DataError {
             lost: false,
             commit: Vec::new(),
             unsupported: false,
+            untrusted: None,
         }
     }
 
@@ -685,6 +731,7 @@ impl DataError {
             lost: false,
             commit: Vec::new(),
             unsupported: false,
+            untrusted: None,
         }
     }
 
@@ -705,6 +752,7 @@ impl DataError {
             lost: true,
             commit: Vec::new(),
             unsupported: false,
+            untrusted: None,
         }
     }
 }
@@ -1477,6 +1525,17 @@ pub trait DataProvider: Send {
         }
     }
 
+    /// Write a record with its creation operation, for write rules that
+    /// depend on how the record was created. A provider without those
+    /// rules uses its ordinary write path.
+    fn write_record_with_creation(
+        &mut self,
+        write: &ScriptWrite,
+        _creation: RecordCreation,
+    ) -> Result<Record, DataError> {
+        self.write_record(write)
+    }
+
     /// Set Field's own checks of `text` (the value as the step gives it)
     /// entered into `cell` of `table` (a field's id, or `F * 256 + n`):
     /// the rules FileMaker checks as a value is entered (maximum
@@ -1487,6 +1546,18 @@ pub trait DataProvider: Send {
     /// applies. A provider without rules accepts every value.
     fn check_entry(&mut self, _table: u64, _cell: u64, _text: &str) -> Result<(), DataError> {
         Ok(())
+    }
+
+    /// Check whether a cell assignment is supported through a relationship,
+    /// including clearing it and writing it through a portal.
+    fn check_related_entry(&mut self, _table: u64, _cell: u64) -> Result<(), DataError> {
+        Ok(())
+    }
+
+    /// Whether this table uses ordered Set Field auto-entry, and whether
+    /// a same-value assignment to this cell must open the record.
+    fn ordered_script_entry(&mut self, _table: u64, _cell: u64) -> (bool, bool) {
+        (false, false)
     }
 
     /// Whether this provider implements the import write with import entry
@@ -1866,6 +1937,23 @@ pub trait DataProvider: Send {
         ))
     }
 
+    /// Place a web viewer on a layout's body, as FileMaker Pro's Web Viewer
+    /// tool and Web Viewer Setup do ([`layout_placement::plan_web_viewer`],
+    /// #896), as [`DataProvider::place_layout_field`] places a field:
+    /// planned against the layout as stored, then saved by the host, which
+    /// checks the options, the address's fields, the account, the layout's
+    /// lock and the revision. A provider that cannot edit layouts refuses
+    /// (code 3).
+    fn place_layout_web_viewer(
+        &mut self,
+        _place: layout_placement::LayoutWebViewerPlacement,
+    ) -> Result<layout_placement::PlacedLayoutWebViewer, DataError> {
+        Err(DataError::with_code(
+            3,
+            "This provider cannot edit layouts.",
+        ))
+    }
+
     /// Place a portal on a layout's body, as FileMaker Pro's Portal tool,
     /// Portal Setup and Add Fields to Portal do
     /// ([`layout_placement::plan_portal`], authoring operation 21), as
@@ -1908,6 +1996,23 @@ pub trait DataProvider: Send {
             "This provider cannot read the file's security.",
         ))
     }
+    /// Keep `value`, a page format (script-steps.md 11.6), as the open
+    /// file's page setup `[2, 87]` in place of `expected`, what the caller
+    /// read there (`None`: nothing). FileMaker Pro writes it at Page
+    /// Setup's OK in a file on this computer, and sends nothing for a
+    /// hosted file (file-format.md 3.8). The file's setup is kept, with an error, when
+    /// it is not `expected` or is one that may not be replaced
+    /// ([`meta::replaceable_page_format`]). `Ok(true)` once it is stored
+    /// and read back; `Ok(false)` for a hosted file, with nothing sent, and
+    /// from a provider with no files of its own.
+    fn store_page_format(
+        &mut self,
+        _expected: Option<&[u8]>,
+        _value: &[u8],
+    ) -> Result<bool, DataError> {
+        Ok(false)
+    }
+
     /// The open file's schema for calculations (fields, relationships,
     /// custom functions), `None` when this provider cannot describe it.
     fn calc_schema(&mut self) -> Result<Option<std::sync::Arc<host::CalcSchema>>, DataError> {
@@ -1992,6 +2097,22 @@ pub trait DataProvider: Send {
         Ok(None)
     }
 
+    /// Capabilities for a layout shown by a script. Merely deciding
+    /// whether a field is editable need not open an unset variable source.
+    fn record_capabilities_for_layout(
+        &mut self,
+        layout_id: u32,
+        _scripted: bool,
+    ) -> Result<RecordCapabilities, DataError> {
+        self.record_capabilities(layout_id)
+    }
+
+    /// Layout metadata needed while a script runs. Related objects can
+    /// wait for an actual read when their variable source has no path.
+    fn render_script_layout(&mut self, layout_id: u32) -> Result<Option<RenderLayout>, DataError> {
+        self.render_layout(layout_id)
+    }
+
     /// List hosted files on a server (before opening one). May be empty if the
     /// provider is already scoped to a single file.
     fn list_files(&mut self, host: &str, port: u16) -> Result<Vec<HostedFile>, DataError>;
@@ -2007,6 +2128,14 @@ pub trait DataProvider: Send {
     /// The stored external FileMaker sources of this file, in their native ids.
     fn database_sources(&mut self) -> Result<Vec<file_refs::FileDataSource>, DataError> {
         Ok(Vec::new())
+    }
+
+    /// The open file's script globals, for variable-backed data sources.
+    fn set_file_variables(&mut self, _variables: &calc::eval::Variables) {}
+
+    /// The current text of a local data-source path variable, if set.
+    fn local_source_variable(&self, _name: &str) -> Option<&str> {
+        None
     }
 
     /// The open file's value lists, as File > Manage > Value Lists and the
@@ -2096,10 +2225,10 @@ pub trait DataProvider: Send {
         None
     }
 
-    /// Where `file`, a plain file name a data source or Open File gives,
-    /// is when the open file is one on this computer: beside it, in its
-    /// folder, as [`Self::open_peer`] opens it. `None` for a hosted file
-    /// (peers are on its host) or a name that is not plain.
+    /// Where a data source's local peer is, as [`Self::open_peer`] opens it.
+    /// A plain name is relative to the current file's folder. A stored path
+    /// variable can supply a platform path. `None` for a hosted file or an
+    /// unsupported path.
     fn local_peer_path(&self, _file: &str) -> Option<std::path::PathBuf> {
         None
     }

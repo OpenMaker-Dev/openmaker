@@ -101,6 +101,8 @@ fn script(
         privilege_set: None,
         record_number: None,
         prepared: None,
+        single_field_step: false,
+        assignments: None,
     })
 }
 #[test]

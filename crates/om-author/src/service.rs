@@ -36,12 +36,14 @@ use om_data::choice::{self as value_choice, ChoiceError, ChoiceTarget, Unavailab
 use om_data::field_catalog::{self, NewField, Refusal, ScalarType};
 use om_data::host::{CalcSchema, LayoutKind};
 use om_data::layout_catalog;
+use om_data::layout_move;
 use om_data::layout_objects::{self, ObjectFrame};
 use om_data::layout_placement::{self, Label, Placement};
 use om_data::security_catalog::{AccountKind, RecordAccess, EDITING_UNSUPPORTED};
 use om_data::value_lists::{CatalogList, FieldSource, ListSource, OccurrenceSource};
 use om_data::{
-    DataProvider, DatabaseSchema, FieldKind, SchemaField, SchemaFieldKind, Script, ScriptKind,
+    DataProvider, DatabaseSchema, FieldKind, GeomRect, SchemaField, SchemaFieldKind, Script,
+    ScriptKind,
 };
 use om_hbam::design_paths::{self, is_stamp, Kind, Revision};
 use om_hbam::slot::uint_segment;
@@ -57,9 +59,10 @@ use crate::api::{
     ChooseParams, Command, CompletionParams, CreateFieldParams, CreateFileParams,
     CreateLayoutParams, DeleteLayoutParams, DeleteObjectsParams, DuplicateLayoutParams, EditParams,
     ErrorKind, FieldControlParams, FieldParams, FieldType, FrameParams, InspectParams,
-    LayoutParams, LayoutSetupParams, LayoutWidthParams, ObjectFramesParams, OtherParams, Part,
-    PartOptionsParams, PlaceFieldParams, PlacePortalParams, PlaceTextParams, PlacementParams,
-    RunScriptParams, ScriptParams, TextParams, ValueListParams, ValueListValuesParams, API_VERSION,
+    LayoutParams, LayoutSetupParams, LayoutWidthParams, MoveObjectsParams, ObjectFramesParams,
+    OtherParams, Part, PartOptionsParams, PlaceFieldParams, PlacePortalParams, PlaceTextParams,
+    PlaceWebViewerParams, PlacementParams, RunScriptParams, ScriptParams, TextParams,
+    ValueListParams, ValueListValuesParams, API_VERSION,
 };
 use crate::catalog::{self, CommandSpec, Grant, Needs};
 use crate::refs::{self, reference};
@@ -314,6 +317,7 @@ fn grant_availability(grant: Grant, authoring: &Authoring) -> Value {
         | Grant::FieldControls
         | Grant::PartOptions
         | Grant::TextEditing
+        | Grant::WebViewers
         | Grant::ValueLists => availability(authoring),
     }
 }
@@ -528,6 +532,10 @@ struct LoadedLayout {
     id: u64,
     name: String,
     member: OwnedNode,
+    /// The layout catalog's index `[4, 1]`, from the same download as
+    /// `member`: its entry holds the layout's words when the member does not
+    /// (`layout_catalog::layout_word`, #977).
+    index: Option<OwnedNode>,
     revision: Revision,
     /// The occurrence it shows records of, and that occurrence's table of
     /// this file.
@@ -544,6 +552,27 @@ fn frame_json(frame: &Rect) -> Value {
         "width": frame.width(),
         "height": frame.height(),
     })
+}
+
+fn layout_edit_refusal(refusal: layout_placement::Refusal) -> AuthorError {
+    let kind = match refusal {
+        layout_placement::Refusal::Invalid(_) => ErrorKind::InvalidRequest,
+        layout_placement::Refusal::Unsupported(_) => ErrorKind::Unsupported,
+    };
+    AuthorError::new(kind, refusal.to_string())
+}
+
+fn object_frame_conflict(layout: &str, current: &Revision, expected: &Revision) -> AuthorError {
+    AuthorError::new(
+        ErrorKind::Conflict,
+        format!(
+            "{layout} changed since the revision the objects were moved on; nothing was written."
+        ),
+    )
+    .with_details(json!({
+        "current_revision": revision_text(current),
+        "expected_revision": revision_text(expected),
+    }))
 }
 
 fn rect(frame: &FrameParams) -> Rect {
@@ -701,8 +730,10 @@ impl Service {
             Command::CreateLayout(params) => self.create_layout(params),
             Command::SetObjectFrames(params) => self.set_object_frames(params),
             Command::ArrangeObjects(params) => self.arrange_objects(params),
+            Command::MoveObjects(params) => self.move_objects(params),
             Command::DeleteObjects(params) => self.delete_objects(params),
             Command::PlaceText(params) => self.place_text(params),
+            Command::PlaceWebViewer(params) => self.place_web_viewer(params),
             Command::PlacePortal(params) => self.place_portal(params),
             Command::DuplicateLayout(params) => self.duplicate_layout(params),
             Command::DeleteLayout(params) => self.delete_layout(params),
@@ -776,6 +807,7 @@ impl Service {
             Grant::FieldControls => opened.field_controls(),
             Grant::PartOptions => opened.part_options(),
             Grant::TextEditing => opened.text_editing(),
+            Grant::WebViewers => opened.web_viewer_placement(),
             Grant::ValueLists => opened.value_list_editing(),
         }
         .map_err(Self::read_error)
@@ -2112,12 +2144,7 @@ impl Service {
 }
 
 impl Service {
-    /// Move or resize objects of a layout (`om_data::layout_objects`)
-    /// through the host's authoring extension, then read the layout back
-    /// over a new connection.
-    /// Arrange's Align, Distribute or Resize To on objects of a layout: the
-    /// frames `om_data::layout_arrange` gives them from their stored
-    /// frames, written as `set_object_frames` writes frames.
+    /// Arrange objects relative to one another through the guarded frame writer.
     fn arrange_objects(&mut self, params: &ArrangeObjectsParams) -> Result<Value, AuthorError> {
         use om_data::layout_arrange::{arrange, Arrangement};
         let arrangement = Arrangement::from_id(&params.arrangement).ok_or_else(|| {
@@ -2142,28 +2169,104 @@ impl Service {
             ));
         }
         let expected = parse_revision(&params.expected_revision)?;
-        let file = self.file();
         let layout = self.load_layout(&LayoutParams {
             layout: params.layout.clone(),
             layout_name: params.layout_name.clone(),
         })?;
         let layout_ref = self.layout_ref(layout.id);
-        let refused = |refusal: layout_placement::Refusal| {
-            let kind = match refusal {
-                layout_placement::Refusal::Invalid(_) => ErrorKind::InvalidRequest,
-                layout_placement::Refusal::Unsupported(_) => ErrorKind::Unsupported,
-            };
-            AuthorError::new(kind, refusal.to_string())
-        };
-        let (_, store) = layout_placement::stored_objects(&layout.member).map_err(refused)?;
+        let frames = self.movable_layout_frames(&layout, &params.objects)?;
+        let changed = arrange(&frames, arrangement).map_err(layout_edit_refusal)?;
+        if changed.is_empty() {
+            // Arranged so already: at the expected revision nothing is to
+            // change; at another, as after a request whose answer was lost,
+            // the objects are as asked (set_object_frames' already_applied).
+            return Ok(json!({
+                "status": if expected == layout.revision { "unchanged" } else { "already_applied" },
+                "layout": layout_ref,
+                "arrangement": arrangement.id(),
+                "revision": revision_text(&layout.revision),
+            }));
+        }
+        let mut result =
+            self.write_object_frames(layout.id, &changed, &params.expected_revision)?;
+        if let Some(fields) = result.as_object_mut() {
+            fields.insert("arrangement".into(), json!(arrangement.id()));
+        }
+        Ok(result)
+    }
+
+    fn move_objects(&mut self, params: &MoveObjectsParams) -> Result<Value, AuthorError> {
+        let max = layout_objects::MAX_FRAMES;
+        if !(1..=max).contains(&params.objects.len()) {
+            return Err(AuthorError::new(
+                ErrorKind::InvalidRequest,
+                format!("A request moves 1 to {max} objects."),
+            ));
+        }
+        let expected = parse_revision(&params.expected_revision)?;
+        let layout = self.load_layout(&LayoutParams {
+            layout: params.layout.clone(),
+            layout_name: params.layout_name.clone(),
+        })?;
+        let layout_ref = self.layout_ref(layout.id);
+        // A retry with an old base must not compute the relative offset
+        // again from frames that may already include the first move.
+        if expected != layout.revision {
+            return Err(object_frame_conflict(
+                &layout_ref,
+                &layout.revision,
+                &expected,
+            ));
+        }
+        let mut objects = self.movable_layout_frames(&layout, &params.objects)?;
+        let plan = layout_move::plan(
+            objects.iter().map(|object| GeomRect {
+                top: object.frame.top,
+                left: object.frame.left,
+                bottom: object.frame.bottom,
+                right: object.frame.right,
+            }),
+            layout_move::Delta {
+                dx: params.dx,
+                dy: params.dy,
+            },
+        )
+        .map_err(layout_edit_refusal)?;
+        if plan.delta == layout_move::Delta::default() {
+            return Ok(json!({
+                "status": "unchanged",
+                "layout": layout_ref,
+                "revision": revision_text(&layout.revision),
+            }));
+        }
+        for (object, frame) in objects.iter_mut().zip(plan.frames) {
+            object.frame.top = frame.top;
+            object.frame.left = frame.left;
+            object.frame.bottom = frame.bottom;
+            object.frame.right = frame.right;
+        }
+        let id = layout.id;
+        drop(layout);
+        self.write_object_frames(id, &objects, &params.expected_revision)
+    }
+
+    fn movable_layout_frames(
+        &self,
+        layout: &LoadedLayout,
+        objects: &[String],
+    ) -> Result<Vec<ObjectFrame>, AuthorError> {
+        let file = self.file();
+        let layout_ref = self.layout_ref(layout.id);
+        let (_, store) =
+            layout_placement::stored_objects(&layout.member).map_err(layout_edit_refusal)?;
         let decoded = layout_placement::decode(&layout.member).ok_or_else(|| {
             AuthorError::new(
                 ErrorKind::Unsupported,
                 format!("OpenMaker cannot read {layout_ref}'s objects."),
             )
         })?;
-        let mut frames = Vec::with_capacity(params.objects.len());
-        for object in &params.objects {
+        let mut frames = Vec::with_capacity(objects.len());
+        for object in objects {
             let (on, key) = refs::layout_object_id(object, &file)?;
             let stored = decoded.objects.get(key).filter(|_| on == layout.id);
             let Some(bounds) = stored.and_then(|o| o.bounds.clone()) else {
@@ -2180,31 +2283,28 @@ impl Service {
             }
             // Every object, the ones that stay included: one that cannot be
             // moved must not anchor the others.
-            layout_objects::movable(&store, key).map_err(refused)?;
+            layout_objects::movable(&store, key).map_err(layout_edit_refusal)?;
             frames.push(ObjectFrame {
                 object: key,
                 frame: bounds,
             });
         }
-        let changed = arrange(&frames, arrangement).map_err(refused)?;
-        if changed.is_empty() {
-            // Arranged so already: at the expected revision nothing is to
-            // change; at another, as after a request whose answer was lost,
-            // the objects are as asked (set_object_frames' already_applied).
-            return Ok(json!({
-                "status": if expected == layout.revision { "unchanged" } else { "already_applied" },
-                "layout": layout_ref,
-                "arrangement": arrangement.id(),
-                "revision": revision_text(&layout.revision),
-            }));
-        }
-        let mut result = self.set_object_frames(&ObjectFramesParams {
-            layout: Some(layout_ref.clone()),
+        Ok(frames)
+    }
+
+    fn write_object_frames(
+        &mut self,
+        layout: u64,
+        frames: &[ObjectFrame],
+        expected_revision: &str,
+    ) -> Result<Value, AuthorError> {
+        self.set_object_frames(&ObjectFramesParams {
+            layout: Some(self.layout_ref(layout)),
             layout_name: None,
-            objects: changed
+            objects: frames
                 .iter()
                 .map(|f| crate::api::ObjectFrameParams {
-                    object: self.object_ref(layout.id, f.object),
+                    object: self.object_ref(layout, f.object),
                     frame: FrameParams {
                         left: f.frame.left,
                         top: f.frame.top,
@@ -2213,12 +2313,8 @@ impl Service {
                     },
                 })
                 .collect(),
-            expected_revision: params.expected_revision.clone(),
-        })?;
-        if let Some(fields) = result.as_object_mut() {
-            fields.insert("arrangement".into(), json!(arrangement.id()));
-        }
-        Ok(result)
+            expected_revision: expected_revision.into(),
+        })
     }
 
     fn set_object_frames(&mut self, params: &ObjectFramesParams) -> Result<Value, AuthorError> {
@@ -2257,25 +2353,13 @@ impl Service {
                     "revision": revision_text(&layout.revision),
                 }));
             }
-            return Err(AuthorError::new(
-                ErrorKind::Conflict,
-                format!(
-                    "{layout_ref} changed since the revision the objects were moved on; \
-                     nothing was written."
-                ),
-            )
-            .with_details(json!({
-                "current_revision": revision_text(&layout.revision),
-                "expected_revision": revision_text(&expected),
-            })));
+            return Err(object_frame_conflict(
+                &layout_ref,
+                &layout.revision,
+                &expected,
+            ));
         }
-        layout_objects::plan(&layout.member, &frames).map_err(|refusal| {
-            let kind = match refusal {
-                layout_placement::Refusal::Invalid(_) => ErrorKind::InvalidRequest,
-                layout_placement::Refusal::Unsupported(_) => ErrorKind::Unsupported,
-            };
-            AuthorError::new(kind, refusal.to_string())
-        })?;
+        layout_objects::plan(&layout.member, &frames).map_err(layout_edit_refusal)?;
         Self::require_grant(&mut layout.opened, &catalog::SET_OBJECT_FRAMES)?;
         let edges = |r: &Rect| [r.top, r.left, r.bottom, r.right];
         let framed = layout.opened.set_object_frames(wire::SetObjectFrames {
@@ -2291,8 +2375,8 @@ impl Service {
                     ErrorKind::OutcomeUnknown,
                     format!(
                         "The new frames were sent but no answer came back ({reason}), so they may \
-                         or may not have been saved. Get {layout_ref} again, or repeat the same \
-                         set_object_frames: it reports already_applied if they are there."
+                         or may not have been saved. Get {layout_ref} again to check the objects' \
+                         current frames."
                     ),
                 )
                 .with_details(json!({ "previous_revision": revision_text(&expected) }))
@@ -2424,6 +2508,147 @@ impl Service {
             "status": if placed.changed { "placed" } else { "already_applied" },
             "layout": layout_ref,
             "object": object,
+            "previous_revision": revision_text(&expected),
+            "revision": revision_text(&placed.revision),
+            "verified": verified,
+        }))
+    }
+
+    /// Place a web viewer on a layout's body (#896,
+    /// `layout_placement::plan_web_viewer`): its address compiled against
+    /// the file's names in the layout's occurrence, its options as
+    /// FileMaker Pro stores them, checked against the layout as stored,
+    /// sent, and read back over a new connection.
+    fn place_web_viewer(&mut self, params: &PlaceWebViewerParams) -> Result<Value, AuthorError> {
+        let expected = parse_revision(&params.expected_revision)?;
+        let mut setup = layout_placement::WebViewerSetup::DEFAULT;
+        for (name, on) in params.options.iter().flatten() {
+            let option = match name.as_str() {
+                "allow_interaction" => &mut setup.interaction,
+                "display_in_find_mode" => &mut setup.find_mode,
+                "display_progress_bar" => &mut setup.progress_bar,
+                "display_status_messages" => &mut setup.status_messages,
+                "encode_url" => &mut setup.encode_url,
+                "allow_javascript_scripts" => &mut setup.javascript,
+                other => {
+                    return Err(AuthorError::new(
+                        ErrorKind::InvalidRequest,
+                        format!(
+                            "Web Viewer Setup has no option {other:?}: allow_interaction, \
+                             display_in_find_mode, display_progress_bar, \
+                             display_status_messages, encode_url or allow_javascript_scripts."
+                        ),
+                    ))
+                }
+            };
+            *option = *on;
+        }
+        let flags = setup.flags().ok_or_else(|| {
+            AuthorError::new(
+                ErrorKind::Unsupported,
+                "OpenMaker does not write this combination of Web Viewer Setup's options yet: \
+                 what FileMaker Pro stores for it is not measured. Written are the defaults; \
+                 the defaults with JavaScript scripts on, Find mode on, URL encoding off or \
+                 interaction off; and interaction, Find mode and JavaScript scripts on with \
+                 the rest off (with or without the progress bar).",
+            )
+        })?;
+        let mut layout = self.load_layout(&LayoutParams {
+            layout: params.layout.clone(),
+            layout_name: params.layout_name.clone(),
+        })?;
+        let schema = layout
+            .opened
+            .calc_schema()
+            .map_err(Self::read_error)?
+            .ok_or_else(|| {
+                AuthorError::new(
+                    ErrorKind::Unsupported,
+                    "The file's names are not available, so the web address cannot be compiled.",
+                )
+            })?;
+        let (formatted, polish) =
+            layout_placement::compile_address(&params.address, &schema, layout.occurrence)
+                .map_err(placement_refusal)?;
+        let viewer = layout_placement::WebViewerPlacement {
+            frame: rect(&params.frame),
+            flags,
+            formatted,
+            polish,
+        };
+        let layout_id = layout.id;
+        let layout_ref = self.layout_ref(layout_id);
+        if expected != layout.revision {
+            // A lost answer's viewer may be there; the host decides.
+            if layout_placement::already_placed_web_viewer(&layout.member, &viewer).is_none() {
+                return Err(self.layout_conflict(&layout, &expected));
+            }
+        } else {
+            layout_placement::plan_web_viewer(&layout.member, &viewer, schema.names())
+                .map_err(placement_refusal)?;
+        }
+        Self::require_grant(&mut layout.opened, &catalog::PLACE_WEB_VIEWER)?;
+        let placed = layout.opened.place_web_viewer(wire::PlaceWebViewer {
+            layout: layout_id,
+            expected,
+            frame: wire_frame(&viewer.frame),
+            flags: viewer.flags,
+            formatted: viewer.formatted.clone(),
+            polish: viewer.polish.clone(),
+        });
+        drop(layout);
+        let label = layout_ref.clone();
+        let placed = placed.map_err(|e| {
+            authoring_error(e, &label, |reason| {
+                AuthorError::new(
+                    ErrorKind::OutcomeUnknown,
+                    format!(
+                        "The web viewer was sent but no answer came back ({reason}), so it may \
+                         or may not have been placed. Get {layout_ref} again, or repeat the same \
+                         place_web_viewer: it reports already_applied if it is there."
+                    ),
+                )
+                .with_details(json!({ "previous_revision": revision_text(&expected) }))
+            })
+        })?;
+        let object = self.object_ref(layout_id, placed.field_object);
+        let verified = match self.load_layout(&LayoutParams {
+            layout: Some(layout_ref.clone()),
+            layout_name: None,
+        }) {
+            Ok(fresh) => {
+                let there = layout_placement::already_placed_web_viewer(&fresh.member, &viewer)
+                    == Some(placed.field_object);
+                if fresh.revision != placed.revision || !there {
+                    return Err(AuthorError::new(
+                        ErrorKind::VerificationFailed,
+                        format!(
+                            "The host reported the web viewer placed on {layout_ref}, but a new \
+                             connection reads another revision or does not find it on top."
+                        ),
+                    )
+                    .with_details(json!({
+                        "expected_revision": revision_text(&placed.revision),
+                        "found_revision": revision_text(&fresh.revision),
+                        "web_viewer_on_top": there,
+                    })));
+                }
+                json!({ "fresh_connection": true, "revision": revision_text(&fresh.revision) })
+            }
+            Err(e) => json!({
+                "fresh_connection": false,
+                "reason": format!(
+                    "The host reported the web viewer placed, but reading the layout back \
+                     failed: {}",
+                    e.message
+                ),
+            }),
+        };
+        Ok(json!({
+            "status": if placed.changed { "placed" } else { "already_applied" },
+            "layout": layout_ref,
+            "object": object,
+            "options": format!("{flags:#06x}"),
             "previous_revision": revision_text(&expected),
             "revision": revision_text(&placed.revision),
             "verified": verified,
@@ -3461,19 +3686,26 @@ impl Service {
     /// (`om_data::layout_catalog::plan_setup`) through the host's authoring
     /// extension, then read the layout back over a new connection.
     fn layout_setup(&mut self, params: &LayoutSetupParams) -> Result<Value, AuthorError> {
-        use layout_catalog::{general, printing, views, MENU_HIDDEN};
+        use layout_catalog::{general, printing, views, LayoutWord, MENU_HIDDEN};
         let expected = parse_revision(&params.expected_revision)?;
         let layout = self.load_layout(&LayoutParams {
             layout: params.layout.clone(),
             layout_name: params.layout_name.clone(),
         })?;
         let layout_ref = self.layout_ref(layout.id);
-        let word = |member: &OwnedNode, key: u8| {
-            member
-                .child(&[key])
-                .and_then(|n| n.value.as_deref())
-                .and_then(om_hbam::slot::be_uint)
-                .unwrap_or(0)
+        // The flags as the host's Layout Setup reads them: the member's, else
+        // the index entry's, so a request keeps what only the entry holds
+        // (#977). Both come from one download. A concurrent change to a word
+        // only the entry holds is not covered by the member's revision; see
+        // docs/authoring.md, "Layout Setup".
+        let stored = |word| {
+            layout_catalog::layout_word(
+                Some(&layout.member),
+                layout.index.as_ref(),
+                layout.id,
+                word,
+            )
+            .unwrap_or(0)
         };
         let invalid = |message: String| AuthorError::new(ErrorKind::InvalidRequest, message);
         let view = |name: &str| match name {
@@ -3484,7 +3716,7 @@ impl Service {
                 "{other:?} is not a view: form, list or table."
             ))),
         };
-        let mut flags = word(&layout.member, 0xf1);
+        let mut flags = stored(LayoutWord::ViewFlags);
         if let Some(available) = &params.views {
             flags |= views::FORM_OFF | views::LIST_OFF | views::TABLE_OFF;
             for name in available {
@@ -3540,11 +3772,10 @@ impl Service {
                 right,
                 ..Default::default()
             });
-        let hidden = params
-            .include_in_layout_menus
-            .map_or(word(&layout.member, 0xf0) & MENU_HIDDEN != 0, |include| {
-                !include
-            });
+        let hidden = params.include_in_layout_menus.map_or(
+            stored(LayoutWord::MemberFlags) & MENU_HIDDEN != 0,
+            |include| !include,
+        );
         let name = match &params.name {
             Some(name) => name.clone(),
             None => layout_catalog::member_name(&layout.member).ok_or_else(|| {
@@ -3589,10 +3820,20 @@ impl Service {
             layout_name: None,
         }) {
             Ok(fresh) => {
+                // As the request read them: the member's, else the entry's.
+                let read_word = |word| {
+                    layout_catalog::layout_word(
+                        Some(&fresh.member),
+                        fresh.index.as_ref(),
+                        fresh.id,
+                        word,
+                    )
+                    .unwrap_or(0)
+                };
                 let read = (
                     layout_catalog::member_name(&fresh.member),
-                    word(&fresh.member, 0xf1),
-                    word(&fresh.member, 0xf0) & MENU_HIDDEN != 0,
+                    read_word(LayoutWord::ViewFlags),
+                    read_word(LayoutWord::MemberFlags) & MENU_HIDDEN != 0,
                 );
                 let margins_read = margins
                     .as_ref()
@@ -3855,7 +4096,8 @@ impl Service {
     fn load_layout(&self, params: &LayoutParams) -> Result<LoadedLayout, AuthorError> {
         let file = self.file();
         let mut opened = self.open()?;
-        let members = opened.layout_members().map_err(Self::read_error)?;
+        let snapshot = opened.layout_catalog_snapshot().map_err(Self::read_error)?;
+        let (members, index) = (snapshot.members, snapshot.index);
         let listed: Vec<_> = members
             .iter()
             .map(|(&id, member)| {
@@ -3926,6 +4168,7 @@ impl Service {
             id,
             name,
             member,
+            index,
             occurrence,
             table,
             schema,
@@ -4024,6 +4267,15 @@ impl Service {
             )
         })?;
         let def = decoded.def.clone().unwrap_or_default();
+        // The flags as Layout Setup reads them: the member's, else the
+        // index entry's (#977), else the definition's.
+        let view_flags = layout_catalog::layout_word(
+            Some(&layout.member),
+            layout.index.as_ref(),
+            layout.id,
+            layout_catalog::LayoutWord::ViewFlags,
+        )
+        .unwrap_or(def.flags);
         let parts: Vec<Value> = decoded
             .parts
             .iter()
@@ -4058,7 +4310,7 @@ impl Service {
             "responsive": def.layout_client_type == 2,
             // Layout Setup > Printing: the layout prints within its page
             // margins only with fixed_page_margins.
-            "fixed_page_margins": def.flags & layout_catalog::printing::FIXED_PAGE_MARGINS != 0,
+            "fixed_page_margins": view_flags & layout_catalog::printing::FIXED_PAGE_MARGINS != 0,
             "page_margins": def.custom_margins.as_ref().map(|m| json!({
                 "top": m.top, "bottom": m.bottom, "left": m.left, "right": m.right,
             })),

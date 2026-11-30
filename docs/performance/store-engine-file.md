@@ -277,10 +277,75 @@ of the tree after it, which hashes every page once more.
   31%), finding the tree's right edge and splitting pages (24%), and hashing every
   page written. Going further would mean edits that borrow from the stream through
   `tree::apply`, a change to `om-store`'s `Edit`.
-- **Listing a node's children** costs a descent from the root for every child:
-  311 ms for 200,000 records against the file engine's 6 ms. It was not part of
-  this measurement at first and is a change to `om-store`'s `Children`:
-  [#767](https://github.com/OpenMaker-Dev/openmaker/issues/767).
+- **Listing a node's children** cost a descent from the root for every child:
+  311 ms for 200,000 records against the file engine's 6 ms. Since
+  [#767](https://github.com/OpenMaker-Dev/openmaker/issues/767) a listing seeks
+  each child from where it found the one before, in the same leaf when it is
+  there, and decodes only the child's own segment, with keys built in room
+  reserved for them: 1,000,000 records listed in 0.74 and 0.81 s against 2.41
+  and 1.97 s before (`reads`, release build, a 1 GiB cache that holds the
+  tree, after a cold and a warm walk; interleaved, load 8 to 17; the file
+  engine 37 ms). A warm walk of the same table takes 1.5 s.
+
+## Checking the range of each leaf a read enters
+
+Since [#1180](https://github.com/OpenMaker-Dev/openmaker/issues/1180) a cursor
+compares each leaf it enters with the separators around it at every level
+(docs/server-storage-format.md 2.6): at most two key comparisons a level for
+each leaf entered, none while it stays in one. Measured on the 1,000,000-record
+file of "Hosting on the store engine" (655.8 MB, Name's and Creator's indexes
+stored; imported: 11,200,625 nodes, 59,583 leaves and 334 index pages, four
+levels), `paged_measurement` `reads` with a 1 GiB cache, release builds of the
+same code with the check and with it taken out. Key comparisons were counted by
+a thread-local counter in `Pages::cmp_stored`, `Pages::cmp_known` and the
+check's comparison decided by the pages' own bytes (a measurement-only patch,
+as for [#767](https://github.com/OpenMaker-Dev/openmaker/issues/767)), in
+builds apart from the timed ones; the timed runs alternated
+the two builds, one process at a time, three rounds, load 5.6 to 5.9:
+
+| | Without the check | With it |
+|---|---:|---:|
+| Key comparisons, 1,000,000 records listed (`View::children`) | 14,958,373 | 15,201,214 (+242,841, 1.6%) |
+| Key comparisons, a walk of the table (9,000,001 nodes, `View::walk` through `walk_page`) | 1,047,886 | 1,467,579 (+419,693) |
+| 1,000,000 records listed | 957, 890, 868 ms | 884, 947, 889 ms |
+| The walk, warm | 1,478, 1,468, 1,503 ms | 1,569, 1,539, 1,528 ms |
+| The walk, first pass | 4,424, 4,333, 4,402 ms | 4,294, 4,389, 4,495 ms |
+
+The listing enters each of the table's leaves once and compares about five
+separators for each (three index levels, fewer at the first and last child of
+a page); its time does not move beyond the runs' spread. The walk in pages
+seeks each page of 256 nodes anew, and checks the leaf each page lands in as
+well as each leaf it steps into: a warm walk took about 4% longer, more than
+the spread of these runs; its first pass, which reads and checks every page,
+did not move beyond it.
+
+That file's keys are short. Where a leaf's first or last key is longer than
+1,024 bytes and begins as the separator beside it does, the bytes the two
+pages hold do not decide the comparison, and the check reads overflow pages
+that the seek itself does not (docs/server-storage-format.md 2.6). Measured in
+the review of the change, by a test that was not kept: trees the writer built
+in memory (`MemStore`, so the times are comparisons and page lookups, no
+I/O), one key read from the root (`Tree::range` from the key to the key, its
+first item), 2,000 keys drawn, in the last row each of the 10,000 short ones;
+release builds of the code before the check and with it, run in turn, one
+process at a time, three or four each, load under 8:
+
+| Tree | Levels | Pages read per key, before -> with the check | Of them overflow pages | Time per key |
+|---|---:|---:|---:|---:|
+| 40,000 keys of a 4,200-byte first segment, loaded in order | 4 | 21.53 -> 32.64 | 18.53 -> 29.64 | 56-61 us -> 103-110 us |
+| The same, loaded in random order | 5 | 23.04 -> 36.80 | 19.04 -> 32.80 | 60-62 us -> 119-130 us |
+| 12,000 keys of a 20,000-byte first segment | 4 | 36.69 -> 57.78 | 33.69 -> 54.78 | 219-226 us -> 390-424 us |
+| 4,000 keys of a 60,000-byte first segment | 4 | 64.26 -> 101.56 | 61.26 -> 98.56 | 570-585 us -> 1,002-1,144 us |
+| 250 groups of 20 keys of a 4,200-byte first segment and 40 short keys; the short keys read | 4 | 3.00 -> 6.83 | 0 -> 3.83 | 0.79-0.81 us -> 15.1-15.9 us |
+
+Among keys that all begin alike a seek already reads overflow pages to compare
+them, and the check adds 60% to 72% more. In the last tree the key
+sought differs from every separator within the bytes the pages hold, so the
+seek reads none, and the check reads those of the leaf's first and last keys
+and of the separators around them. A lookup (`Tree::get`) descends without a
+cursor and read the same pages in both builds. The cost is bounded, at most
+two comparisons a level for each leaf entered, and is not avoided yet
+([#1237](https://github.com/OpenMaker-Dev/openmaker/issues/1237)).
 
 ## Hosting on the store engine
 
@@ -408,6 +473,30 @@ records: it reads the catalogs, the accounts and the locale.
   and 2.5 to 2.6 s on the store engine. The file engine is faster too (8.2
   to 0.5 ms, 54 to 2.2 ms): it lent the index before, but checked the order
   of every key once per find.
+- **A full read of an index** lists every key and reads every entry: a find
+  for duplicates on Name, of 1,000,000 records. Each page of keys and each
+  entry was sought from the root, the version's root page read again for
+  each; since [#767](https://github.com/OpenMaker-Dev/openmaker/issues/767)
+  a listing seeks each child from where it found the one before, and the
+  view keeps the place its last read left, from which an entry at a key the
+  listing has just given, and the next page, are sought. Release build, a
+  256 MiB cache, `index-reads` four passes each and the server two starts
+  each, interleaved, load 5 to 13:
+
+  | 1,000,000 keys, store engine | Before | The listing | And the entries |
+  |---|---:|---:|---:|
+  | Every key listed | 4.6 to 5.7 s | 2.1 to 2.4 s | 2.1 to 2.3 s |
+  | Every entry read by its key | 5.9 to 6.6 s | 4.7 to 5.1 s | 3.5 to 3.9 s |
+  | The upkeep's check through the listing | 8.6 to 9.8 s | 4.9 to 5.4 s | 3.7 to 4.2 s |
+  | One walk of the index | 2.4 to 2.6 s | 2.4 to 2.8 s | 2.3 to 2.6 s |
+  | The find for duplicates, end to end (median of 3) | 6.9 and 7.2 s | 4.7 and 4.9 s | 3.6 and 3.7 s |
+
+  The find is 1.5 times a walk of the index, which is itself 27 times the
+  file engine's (0.09 s). A profile of the server during it: loading pages
+  into the cache, with each page's hash checked, about a quarter (as in a
+  walk); reading the pages and comparing keys, about as much; the
+  allocator, a sixth; encoding and decoding keys, a tenth; building each
+  entry as an owned tree, a twentieth.
 - **Lookups that miss read no entry's records.** Each of the ExistsInIndex's
   10,000 keys lands just before `Admin`'s entry, whose records (900,000, in
   about 250 nodes) the first listing built with each page and dropped: 0.59
@@ -429,9 +518,11 @@ records: it reads the catalogs, the accounts and the locale.
   the index from its first key until every record has one, which here is the
   whole index. Through listings that cost the store engine more than the
   whole copy did (3.0 to 3.4 s against 2.3 to 2.5 s at 200,000 records),
-  because its view reads each entry's records with a seek of its own (with
-  each page, `PagedView::subtrees_page`, in the first build; by the entry's
-  key, `View::subtree`, now; [#767](https://github.com/OpenMaker-Dev/openmaker/issues/767));
-  the file engine's is unchanged (3.3 s against 3.2 s, one run each).
+  because its view read each entry's records with a seek of its own from
+  the root (with each page, `PagedView::subtrees_page`, in the first build;
+  by the entry's key, `View::subtree`, later); since
+  [#767](https://github.com/OpenMaker-Dev/openmaker/issues/767) they are
+  sought from where the listing stands (not measured again for the sort).
+  The file engine's is unchanged (3.3 s against 3.2 s, one run each).
 - **The download** is 1.3 times the file engine's at 200,000 records and 1.7
   times at 1,000,000.

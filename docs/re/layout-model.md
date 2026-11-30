@@ -186,7 +186,9 @@ Rendering consequences [I, from public FileMaker behavior and the part model]:
 form view draws one record (body once); list view repeats the body part per
 record inside a scrolling area, with header and footer fixed; table view is
 generated from the layout's fields (`Draco::TableLayoutBuilder`, which builds
-columns, grid lines from `tableGridStyle`, and summary rows).
+columns, grid lines from `tableGridStyle`, and summary rows), with the top
+navigation, header, footer and bottom navigation parts its Table View
+Properties include around it (below).
 
 Sub-summary parts in Browse [documented]: they "appear in Table View and List
 View when sorted by break fields, and update dynamically when you change data
@@ -320,6 +322,60 @@ Two of these bits are Layout Setup's field delineation options:
 | `0x20` | Show field frames when record is active | [O] FileMaker Pro 26.0.3's Layout Setup sets it (10.11); Task List reads it off, and the bit is clear |
 
 With `0x1` set, a field's borders and fill show on the current record only. Claris documents that they then do not show "when you print, print to PDF, or preview" [Claris: "Showing field borders and fill for the current record"]. FileMaker Pro 26.0.3 prints none of the starter lists' field underlines [O, #263, 2026-11-13]. Its Task Details PDF draws the `fill-secondary-popup` pop-ups and the `fill-container` photo field with no fill or border operations at all, only their clip paths and text [O, [#201](https://github.com/OpenMaker-Dev/openmaker/issues/201), 2026-11-13]. Fields in header, footer, summary and navigation parts never show borders and fill [Claris, same page].
+
+**Table View Properties** (Layout Setup > Views > Table > Properties)
+keep their options in the same flag word. The four part options are
+measured [O, FileMaker Pro 26.1.1 for macOS, [#927](https://github.com/OpenMaker-Dev/openmaker/issues/927)]:
+four separately saved copies of a one-record Contacts fixture, each with
+one option checked, changed the one bit in the table, against a copy with
+all four off, in both flag words (`[4,5,L,0xf1]` and `[4,1,7,L,0xf1]`).
+No leaf under the layout's `0d` changed. The saves also changed other
+save metadata; no save without a change was made to compare it with. The
+other
+options' bits come from the third-party table above, FileMaker Pro
+26.0.2's Save as XML read one option at a time [O, third party]; they
+have not been read back from a file FileMaker saved [U].
+
+| Bit | Option | Evidence |
+|---|---|---|
+| `0x10000`, `0x20000` | Grid: Horizontal, Vertical | third party |
+| `0x40000` | Include header part | 26.1.1 |
+| `0x80000` | Include footer part | 26.1.1 |
+| `0x100000` | Include column headers | third party |
+| `0x200000`, `0x400000` | Resizable columns, Reorderable columns | third party |
+| `0x800000` | Sort data when selecting column | third party |
+| `0x4000000` | named `customColumnOrder` there; no option of the dialog has this name [U] | third party |
+| `0x20000000` | Include top navigation part | 26.1.1 |
+| `0x40000000` | Include bottom navigation part | 26.1.1 |
+| `0x1_0000_0000` to `0x8_0000_0000` | macOS: System appearance, Comfortable formatting, Alternating row colors, Row numbers | third party |
+
+- **Claris's help** says to "Select the parts to display: top
+  navigation, header, footer, and bottom navigation", and that "These
+  settings matter only if you have defined the parts for the layout, and
+  they're only in effect in Table View"
+  ([Setting up form, list, and table views for a layout](https://help.claris.com/en/pro-help/content/form-list-table-views.html)).
+  [Layout part types](https://help.claris.com/en/pro-help/content/layout-part-types.html)
+  says each of the four shows in Table view only when its option is on,
+  and that navigation parts are not zoomed. The System appearance
+  options apply "only to the table, not to any of the selected layout
+  parts" [Claris, the first page].
+- **The starter layouts:** their `0xf30000` is the two grids and the four
+  column options on, and the four parts off [O].
+- **Where Pro's Table view puts the parts** [O, FileMaker Pro 26.1.1,
+  #927]:
+  - The top navigation and header parts are above the column headings, in
+    that order.
+  - The footer and bottom navigation parts stack at the window's bottom,
+    also with one record and a large gap above them; a footer alone is at
+    the window's bottom too.
+  - At 150% zoom the table, header and footer scale; the navigation parts
+    keep their 100% height.
+  - Scrolling sideways moves the columns, and the top navigation part's
+    text keeps its place in the window.
+- **Not measured** [U]: how the header, footer and bottom navigation
+  parts' objects behave when the table scrolls sideways (the measured
+  parts held no objects), whether Tab reaches the parts' fields, and the
+  pages of web viewers in them.
 
 ### 4.3 Parts
 
@@ -518,7 +574,7 @@ Style object type resolution is `ObjectStyle::GetObjectType(LayoutObject const&)
 | 5 | Rectangle | `ShapeLayoutObject` | `rectangle` (51) | same | self, inner_border |
 | 6 | Rounded rectangle | `ShapeLayoutObject` | `rounded` (52) | same | self, inner_border |
 | 7 | Oval | `ShapeLayoutObject` | `oval` (53) | same | self, inner_border |
-| 8 | Group (and grouped button) | `GroupLayoutObject` | `group` (87) | `groupObj`: scriptStep (present when the group acts as a button) | - |
+| 8 | Group (and grouped button) | `GroupLayoutObject` | `group` (87) | `groupObj`: scriptStep (a nonzero step ID gives the group an action) | - |
 | 9 | Portal | `PortalLayoutObject` | `portal` (83) | `portalObj`: tableContextKey, tableAliasKey, portalFlags (5.3.2), oldNumRows, initialRow, numRows (double), scrollbarStyle | self, contents, row, row_alt, row_active, scrollbar_track, inner_border |
 | 10 | Button, also each button bar segment | `ScriptStepButtonLayoutObject` | `button` (80); `button_bar_segment` (79) inside a button bar | `buttonObj`: flags, textFlags, scriptStep {id, value, flags, reserved}, libraryKey (icon), iconSize, displayType | self, text, icon, inner_border |
 | 11 | Tab control | `TabLayoutObject` | `tab_control` (81) | `tabObj`: flags, tabWidth, tabHeight, tabStyle, defaultPanelKey, currentPanelKey | self, tab_header |
@@ -537,6 +593,29 @@ children (fields and buttons); field displayType 6 with style type 66 (calendar)
 Its segments are Go to Layout buttons (step 6, value 5, the layout's key in
 `reserved`), each a single-step button like any other (section 5.6); the
 active segment is section 5.5.1.
+
+Slide navigation [O, FileMaker Pro 26.1.1]. In a synthetic three-panel control
+with swipe enabled, `dotObj` (field 19) stores `08 00` when Show navigation
+dots is on and `08 01` when it is off. Clicking a dot switches the active
+panel. The dots use component 26, normal state 1 and active state 7. In
+Enlightened the default dot is 9 pt. Setting 11 pt saves the dot's width
+and height (properties 109 and 110) as 11 pt, the dot container height
+(27/110) as 17 pt, and the contents bottom (8/119) as 23 pt. The default
+heights are 15 and 21 pt. The dot row is centered, with a gap of about
+4 pt and a row bottom inset of 3 pt in both cases. The theme stores a dot
+left margin of 0.33 em and a dot container bottom of 0.25 em. Relating
+these lengths to 12 pt for the measured theme is inferred. Other theme
+unit bases, missing flags, swipe and panel-switch triggers were not measured.
+[Native comparison](https://github.com/OpenMaker-Dev/openmaker/issues/1031#issuecomment-7192568479).
+
+The contents component paints the panel's background and border and clips
+its child objects [O, FileMaker Pro 26.1.1]. A two-line label placed at the
+lower edge shows the portion inside the panel, and the remainder stays
+clipped even when the label is still present in accessibility. The same
+control with dots disabled has a taller contents frame: near 3 pt of its
+height remains below the border in Enlightened. Using the dot container's
+bottom inset for that remaining space is inferred from the measured
+geometry. [Native comparison](https://github.com/OpenMaker-Dev/openmaker/issues/1121#issuecomment-7192729802).
 
 Popovers [I: the field names]: a popover button's `popoverKey` is the object
 key of its popover, and the popover's `buttonKey` the key of its button. In
@@ -1246,8 +1325,8 @@ over every layout of the six English starter solutions [O]:
 | 4 | Icon at left, text at right | 10, all labelled and left-aligned: the 9 Details layouts' back buttons (a chevron left of "Assets", "Contacts" and so on, in the top navigation part) and Add Assignee's "Add Assignee" |
 | 5 | Text at left, icon at right | none |
 
-Claris documents the order, not the numbers. The starters use only 0, 1 and
-4, and two of them are measured:
+Claris's documentation lists the choices in order. The starter
+measurements cover selectors 1 and 4:
 - **1 is Image only [O].** FileMaker Pro 26.0.3's PDF of Task Details ([#201](https://github.com/OpenMaker-Dev/openmaker/issues/201),
   2026-11-13) draws the "Add Assignee" button, type 1 with that label stored,
   as its 13-point "+" icon centered in the 291-point frame (icon at 523-536,
@@ -1255,16 +1334,23 @@ Claris documents the order, not the numbers. The starters use only 0, 1 and
   stored label is kept but not shown.
 - **4 is Icon at left, text at right [O].** Pro's Preview and PDF of the Add
   Assignee layout show the "+" left of "Add Assignee" ([#201](https://github.com/OpenMaker-Dev/openmaker/issues/201), 14:27Z).
-- 0, 2, 3 and 5 follow from Claris's order [I].
 
-That Pro's Browse also hides a type 1 label is inferred from its Preview and
-PDF; Browse was not captured.
+A local FileMaker Pro 26.1.1 Browse check with a 100 × 90 pt frame,
+a 48 pt icon and a short label confirmed all four placement selectors
+and that an image-only button hides its label [O]. The vertical
+arrangements center the icon and label together, with the label across
+the frame's width. The gap between the icon and the text line box is
+about 8 pt [I from visible glyph bounds]. The left and right arrangements
+wrap the label beside the icon. A narrower 70 pt frame and longer label
+clip the text while the icon keeps its size. A popover button with the
+icon above matched the ordinary button.
+[Native Browse check](https://github.com/OpenMaker-Dev/openmaker/issues/1016#issuecomment-7185360328).
 
-OpenMaker's Browse and reports draw a type 1 button's icon alone and
-centered, and leave its stored label out. It stays the button's accessible
-name in Browse. Both draw a type 4 icon left of its label. Browse draws the
-other placements as icon left of label, and reports refuse them
-(portable-pdf.md, Buttons and groups).
+OpenMaker's Browse and Layout mode share these placement directions for
+buttons and popover buttons. Browse supplies evaluated calculated icons.
+Layout mode supplies stored library icons. An image-only button keeps its
+stored label as its accessible name in Browse. Reports support types 1
+and 4 (portable-pdf.md, Buttons and groups).
 
 ### 5.7 Anchoring (autosizing)
 
@@ -1272,6 +1358,35 @@ other placements as icon left of label, and reports refuse them
 `0x40000000` right, `0x80000000` bottom. Default is left+top (`0x30000000`, the
 most common value in the templates). Observed combinations: `0x70000000`,
 `0xf0000000`, `0x60000000`, `0x90000000`, `0xb0000000`.
+
+[O, FileMaker Pro 26.1.1 on macOS] Autosizing edits saved on four copies of
+one starter layout changed these bits in field 3 (`flags`) of the target
+`LayoutObject` in the layout member's `07` object store. A no-edit
+open/close copy matched the baseline byte for byte. Each edit was saved
+and checked by reopening the file:
+
+| Individually selected target | Stored anchor bits before | Stored anchor bits after |
+|---|---:|---:|
+| Ungrouped edit box | `0xd0000000` (Left, Right, Bottom) | `0x70000000` (Left, Top, Right) |
+| Ungrouped text | `0x30000000` (Left, Top) | `0xc0000000` (Right, Bottom) |
+| Text inside a Left+Top group | `0x30000000` | `0x70000000` |
+| Pop-up field inside an all-edges portal | `0x30000000` | `0x70000000` |
+
+Right was enabled for both nested targets, and the enclosing objects kept
+their own anchor bits. Comparing raw messages by object key found no other
+field changes. In each save FileMaker moved the `0x00400000` selection bit
+(5.2.1) from the previously selected object to the edited top-level object
+or, for the nested cases, to its group or portal. It also serialized the
+same object definitions in reverse order. Root keys, child keys and all
+other bytes within each object definition stayed as stored, apart from the
+flag changes. Within `[4, 5, L]`, only `07` and stamps `fc` and `fc03`
+changed. File history and modification counts elsewhere also changed.
+[Native run and method](https://github.com/OpenMaker-Dev/openmaker/issues/888#issuecomment-7214357808).
+
+**Unknowns:** Whether the definition order reverses on every subsequent
+save, how the Inspector handles multiple selected objects or all four
+anchors unchecked, and effective Browse resizing of the edited nested
+objects.
 
 [O] `LayoutObject::GetConstrainedAutoresizingFlags` @0x3939a4 and
 `Draco::GetConstrainedFlagsForObject` @0x2ce93d: effective anchors are
@@ -1584,6 +1699,16 @@ file. No CSS or font asset is copied into the implementation.
 | text align (74) | 1 left; 2 center; 3 right (`left_aligned_*`, `center_aligned_*`, `right_aligned_*`) | 4 justify inferred |
 | text transform (75) | 1 none (`fill-low-shadow-inverted-edit:placeholder`); 3 uppercase (`uppercase-secondary-text`, `separator-uppercase-highlight-buttonbar`) | 2 capitalize, 4 lowercase inferred; no such rule in the inspected installed theme CSS |
 | text vertical align (611) | 0 top (`field`, `small_valigned_top_editbox`); 1 center (`button`, `small_center_aligned_text`); 2 bottom (`small_bottom_aligned_text`, `medium_valigned_btmright_editbox`) | These are zero-based, unlike text-align |
+
+[O, FileMaker Pro 26.1.1] Browse draws no line on a Text object's edge
+when its resolved border style is unset, even with a set width and
+color. A Text object with only its top edge enabled retained red and
+1-point width on all four sides. Only the top had a resolved style
+(solid, 5), and only the top drew. Removing that last style left all
+edges invisible and the Inspector showed None, with the width and color
+still present. A control with all four styles set to solid drew all four
+edges. Other object kinds and modes were not checked.
+[Native comparison](https://github.com/OpenMaker-Dev/openmaker/issues/1091#issuecomment-7191245927)
 
 [O] Where a field's text sits when its style stores no vertical align (611).
 None of the 156 field objects of the six English starters resolves 611 from
@@ -1966,6 +2091,13 @@ template carries copies of `com.filemaker.theme.universal_touch` and
   and right-to-left text (`direction`, `unicode-bidi`) are part of the model [O].
 - ICU 76 is bundled (Windows `icu*76.dll`, imported by Support) [O].
 
+[O, FileMaker Pro 26.1.1] At Actual Size, a 104 × 22 pt Text object
+using Helvetica Neue 16 pt displays the complete label `Top edge only`.
+A 102 × 22 pt control with the same style displays `All four edges`.
+Both fit on one line. The point sizes and family come from the same
+closed synthetic layout.
+[Native comparison](https://github.com/OpenMaker-Dev/openmaker/issues/1104)
+
 ### 8.1 Stored character-style masks
 
 [O, FileMaker Pro 26.0.3 Mac Support] `CharacterStyle::Read` (0x1f7fdc)
@@ -1993,6 +2125,43 @@ the default style; those slots must not become explicit text overrides.
 A set face-mask bit can explicitly turn a face off. A run that changes only
 bold must inherit the default italic setting; a color-only run must inherit
 the layout's font and point size. Unknown bits and extension bytes remain raw.
+
+[O, FileMaker Pro 26.1.1] With the case-group mask `0x0030`, faces
+`0x0010` display the run in uppercase, `0x0020` in lowercase, and
+`0x0030` in title case. In a mixed Text object those commands changed
+only the selected word and kept its stored spelling. The same uppercase
+run over a complete Account Name symbol changed its display from `Admin`
+to `ADMIN`. Accessibility returned the underlying case.
+[Per-run native comparison](https://github.com/OpenMaker-Dev/openmaker/issues/1097#issuecomment-7192063512).
+
+[O, FileMaker Pro 26.1.1] With a format applied to the whole object,
+Uppercase retained `ß`
+and the `ﬂ` ligature, and changed `étude` to `ÉTUDE`. Title Case
+displayed `o'NEIL mACDONALD-sMITH 3RD aLPHA bETA` as
+`O'neil Macdonald-smith 3rd Alpha Beta`: apostrophes and hyphens kept
+their words together.
+[Whole-object native comparison](https://github.com/OpenMaker-Dev/openmaker/issues/1097#issuecomment-7193070314).
+Using the same character mappings and word boundaries within a run is
+inferred. Precedence between object and run styles, and title-case breaks
+at quotation marks, parentheses, slashes, and periods remain unmeasured.
+
+### 8.2 Styled merge values
+
+[O, FileMaker Pro 26.1.1, local synthetic file] Browse preserves the
+stored formatting of literal text on either side of an inserted layout
+symbol or merge field. A uniformly styled reference passes its style to
+the replacement. Where the opening delimiters, reference name and
+closing delimiters each had a different color, the entire replacement
+used the opening delimiter's color. Treating other attributes within a
+mixed reference the same way is inferred from this test. In the saved
+split examples, the opening delimiter and name shared a run. The closing
+delimiter kept its separate color through reopening. An empty field
+removed just the replacement, and the suffix kept its styling and line.
+A long field retained its style. Both lines of a two-line field used
+the replacement's style, and the suffix kept its own style on the second
+line. Different paragraph spacing and merge-variable styling were not
+measured.
+[Native comparison](https://github.com/OpenMaker-Dev/openmaker/issues/1030)
 
 ## 9. Rendering stack
 
@@ -2039,6 +2208,20 @@ META, references, sample data). Charts: `ChartHighLevelRenderer`.
 Inferred paint order per object [I]: outer box shadow, background layers,
 border (or border image), inner shadow, `inner_border` component, content
 (text, icon, image), then child objects.
+
+[O, FileMaker Pro 26.1.1 on macOS] On solid square rectangles and
+buttons, an opaque outer shadow at horizontal +6 pt, vertical +3 pt, blur
+4 pt and spread 2 pt extends about 0 pt left, 2-2.5 pt up, 11-11.25 pt
+right and 8-8.4 pt down beyond the visible border. The inset shadow is
+clipped at the inside edge of the border to layout-point precision, below
+the button text and glyph. The two effects can be enabled together.
+The matching outer rectangle property is 122 with one field-19 shadow
+of type 1, inset 0, alpha 1 and the four lengths in points. [Native
+measurement](https://github.com/OpenMaker-Dev/openmaker/issues/1034#issuecomment-7202993034)
+
+[I] The outer extents fit an offset rectangle expanded by the spread,
+with the blur extending about one blur distance beyond that edge.
+The samples do not identify FileMaker's exact blur kernel.
 
 ### 9.3 Graphics backends
 
@@ -2088,7 +2271,9 @@ Storage [O, 2026-11-02]:
   `SetAutoEncodeURL` clears `0x20` when on (the bit means "do not encode"),
   `SetFMIntegration` ("Allow JavaScript to perform FileMaker scripts")
   `0x40`. The setup model does not touch `0x8000`, which most stored viewers
-  have (meaning unknown, kept). Across the 80 web viewers of the MBS 16.3
+  have: FileMaker Pro 26.1.1 set it for a custom web address and not for a
+  template (inferred, 10.19); it also stored `0x0080`, which no setter
+  writes, together with JavaScript scripts (10.19). Across the 80 web viewers of the MBS 16.3
   examples, 62 store `0x800d`: FileMaker's defaults (interaction, progress
   bar, status messages, encoding on; Find mode and JavaScript scripts off).
   None of them allows JavaScript scripts, and none of their pages call
@@ -2103,12 +2288,19 @@ Storage [O, 2026-11-02]:
   `om-layout` decodes it as `ObjectCalcs::web_address`; `tests/web_viewers.rs`
   checks the shipped template.
 
+[O, FileMaker Pro 26.1.1, macOS] With Automatically encode URL off,
+a calculated `data:text/html,` address containing literal HTML and a
+CSS color with a raw `#` displayed the styled text after the hash.
+Data URL fragments, other media types and base64 were outside that
+comparison. [Native check](https://github.com/OpenMaker-Dev/openmaker/issues/1129#issuecomment-7202980493)
+
 OpenMaker's runtime (`om-gui` `web_viewer`, the `web-viewer` feature):
 
 - Browse evaluates the address on the current record in Form view and on
   each row's record in List view, and shows it in a native view (wry): on
   Linux a WebKitGTK view whose X11 window is a child of its window's own X11
-  window, on macOS a WKWebView in a clipping view of its window's content
+  window, or, with the Wayland backend, a page Browse paints itself (below),
+  on macOS a WKWebView in a clipping view of its window's content
   view (below). The view lies at the
   object's rectangle, clipped to the document's scroll area
   and zoomed with it; the view hides while egui draws anything over it
@@ -2121,11 +2313,49 @@ OpenMaker's runtime (`om-gui` `web_viewer`, the `web-viewer` feature):
   "Automatically encode URL" uses Insert from URL's encoding, and also
   encodes `#` in a `data:` URL. Views are incognito, without developer tools,
   new windows or downloads, and navigate only to http, https, data, blob,
-  file and about URLs. On an X server without DRI3 the process turns off
-  WebKitGTK's DMA-BUF renderer at startup (it draws blank pages there) unless
-  `WEBKIT_DISABLE_DMABUF_RENDERER` is set; the page bridge uses its own
-  `openmaker` script message handler (wry's IPC drops messages from `data:`
-  pages, whose URL it cannot parse).
+  file and about URLs. WebKitGTK's DMA-BUF renderer draws blank pages where
+  it cannot share its buffers with the X server, so at startup, unless
+  `WEBKIT_DISABLE_DMABUF_RENDERER` or `WEBKIT_DMABUF_RENDERER_FORCE_SHM` is
+  set, the process turns it off on an X server without DRI3, and has it
+  send pages through shared memory (still rendered on the GPU) where DRI3
+  hands out a device of NVIDIA's driver: there it cannot allocate its
+  buffers, nor, without GBM, import them (measured through XWayland with
+  NVIDIA 615 and Arch's WebKitGTK 2.54; an NVIDIA X server of its own, and
+  other drivers' failures, unmeasured). Debian's and Ubuntu's WebKitGTK
+  packages make a choice of their own on NVIDIA's driver
+  (`disable-nvidia-dmabuf.patch`, from WebKit pull request 18614) before
+  they read the variable. In Ubuntu 24.04's 2.52.6-0ubuntu0.24.04.2 it sends
+  pages through shared memory as well, and honours the variable. In
+  0ubuntu0.24.04.1 it turned the renderer off without shared memory, and
+  Debian bug 1142771 reports that crashing pages that need compositing
+  [reported, unmeasured here].
+- On Linux (`web_viewer/gtk.rs`) the page bridge posts to a script message
+  handler of its own, `openmaker` (wry's IPC drops messages from `data:`
+  pages, whose URL it cannot parse). WebKit shows a page's message
+  handlers to every frame of the page, and WebKitGTK does not say which
+  frame posted a message (its `WebKitFrame` belongs to the web process's
+  extension API), so the handler is registered in a script world of
+  OpenMaker's own, where no script of the page or of its frames runs. Two
+  scripts go into the main frame only, as each document starts and before
+  the page's own scripts: the `FileMaker` object, in the page's world, and
+  in OpenMaker's world a poster, which posts what `FileMaker` hands it
+  through an element that only the two hold (it is taken out of the
+  document at once). A view starts loading only once both halves and the
+  handler are in place. Another site's frame in the page reaches neither the
+  handler nor the main frame's `FileMaker`; a frame of the page's own
+  origin can call `parent.FileMaker` [I, OpenMaker's choice; FileMaker
+  Pro's scope for `FileMaker.PerformScript` in frames is unmeasured].
+  Unlike macOS's token, nothing has to reach a document after it commits,
+  and a page whose Content Security Policy forbids frames still posts.
+  `tests/web_viewer_native.rs` embeds a frame from another loopback port,
+  which posts to the handler and calls `parent.FileMaker`, and checks that
+  neither reaches the bridge and no script runs, and that the first
+  document's inline call does run. On both platforms the bridge's
+  messages are bounded where they arrive, on the thread that hears the page
+  and without waiting for the app: only well-formed ones are kept, and one
+  longer than 16 MiB, or one that would put more than 256 messages or
+  32 MiB (each counted as at least 1 KiB) in wait for the app, is dropped
+  [I, OpenMaker's bounds; FileMaker's are unmeasured].
 - On macOS (`web_viewer/appkit.rs`) AppKit's views live on the main thread,
   where the app's frames run: commands apply as they come, and a page is
   made at the end of the frame, with wry, as a child of the root window,
@@ -2140,18 +2370,21 @@ OpenMaker's runtime (`om-gui` `web_viewer`, the `web-viewer` feature):
   from the OS's random source (without it the bridge stays off), and the
   last document's stops working as the next one commits, with what it
   posted that the app has not taken yet: another site's frame in the page
-  cannot post, nor can a page that learned an earlier document's token. Only
-  well-formed messages are kept; one longer than 16 MiB, or one that would
-  put more than 256 messages or 32 MiB (each counted as at least 1 KiB) in
-  wait for the app, is dropped. A page whose Content
-  Security Policy forbids frames (`frame-src 'none'`) cannot post at all.
+  cannot post, nor can a page that learned an earlier document's token. A
+  page whose Content Security Policy forbids frames (`frame-src 'none'`)
+  cannot post at all.
   For the same reason the history and loading state that Set Web Viewer's
   Back and Forward need are read through key-value coding. wry reports a
   load only when it commits and when it finishes, so each frame also looks
   at the page's `loading`: a navigation is loading from when it starts,
   and one that fails before committing ends a quarter of a second after it
-  stops loading. An address Foundation cannot read as a URL shows a blank
-  page [I, OpenMaker's choice; wry would panic on it]. Every window shows
+  stops loading. Before handing a `data:text/html,` address whose
+  payload starts with literal markup to Foundation, OpenMaker escapes
+  raw hashes so they stay in the HTML even when auto-encoding is off.
+  A trailing `#section` after the literal markup becomes page text
+  [I, OpenMaker's choice; FileMaker Pro's behavior is unmeasured].
+  An address Foundation cannot read as a URL shows a blank page
+  [I, OpenMaker's choice; wry would panic on it]. Every window shows
   its own pages: another window's AppKit window is found as
   `web_viewer/viewports.rs` says (below). `tests/web_viewer_native.rs`
   runs on macOS too, with the window's mouse events given to the view under
@@ -2159,26 +2392,174 @@ OpenMaker's runtime (`om-gui` `web_viewer`, the `web-viewer` feature):
   so as to leave the desktop alone), and `tests/web_viewer_windows_native.rs`
   reads a second window's List rows' colors from the system's
   `screencapture`.
-- On Linux the views can only be children of X11 windows, so a build with
-  the feature puts its windows on winit's X11 backend whenever an X server
-  answers at startup (`om_gui::native_options`). On a Wayland session, where
-  winit would otherwise choose Wayland, that is XWayland, and no environment
-  variable is needed. When no X server answers (XWayland turned off), or a
+- On a Linux Wayland session whose display answers, when a page host that
+  can be run is beside the program (or anywhere with
+  `OPENMAKER_WEB_VIEWER_BACKEND=wayland`), the Wayland backend
+  (`web_viewer/wayland.rs`) draws the pages: the build keeps its windows
+  where winit puts them (native Wayland windows on a Wayland session), and
+  no view is a window:
+  - **The page host.** WebKitGTK runs in `om-gui-webview`, a process of its
+    own beside the program (or `OPENMAKER_WEB_VIEWER_HOST`), which takes
+    the app's commands and sends its events as JSON lines on its stdin and
+    stdout. Its only display is a Wayland compositor of the app's own
+    (smithay, `web_viewer/wayland/display.rs`) with no screen, reached
+    through a socket in a private directory that goes once the host has
+    connected. Each view is a window there, titled with its id and sized to
+    the object in points. The display's `wl_output` scale is the app's
+    pixels per point rounded up (GTK 3 has whole scales only, so at 1.5 a
+    page is drawn at 2 and scaled down), and the host gets no `GDK_SCALE`
+    ([#1086](https://github.com/OpenMaker-Dev/openmaker/issues/1086)).
+  - **Frames.** The display offers no DMA-BUF, so WebKitGTK sends its pages
+    in shared memory (its web process still renders them on the GPU). The
+    display reads each buffer through its pool's file rather than mapping
+    it, which needs no `unsafe` code, and only once the sizes the buffer
+    declares fit: sides no larger than the app's largest texture, and what
+    reading and converting it take within 256 MiB beside the other views'
+    frames waiting for the app. Each view keeps only its newest frame: the
+    one waiting goes before its replacement is read.
+  - **Painting.** Browse paints each view's newest frame as a texture in its
+    object's place among the layout's objects. Objects stacked above a web
+    viewer, menus, popovers and dialogs draw over the page, where the X11
+    backend's views hide instead. A window needs no native window of its own
+    for its pages.
+  - **Pointer.** The pointer's moves, buttons and wheel over an interactive
+    viewer go to the page; nothing egui draws above it gets them.
+    Scrolling over the page scrolls it, not the layout.
+  - **Keyboard.** A press in the page gives it the keyboard, and takes
+    egui's focus from any field; a press elsewhere in the window takes the
+    keyboard back. While the page has it, the window's keys go to the page
+    before anything else in the window sees them: its shortcuts and Tab
+    too, as with the X11 backend, where the page's own window takes them;
+    egui's focus stays with the page meanwhile. Every key the page holds
+    goes up when the keyboard moves, and when the app's window loses it.
+    - **Keymap.** Keys go as Linux key codes with the modifier keys held.
+      On a Wayland session the page's keymap is the session's: a connection
+      of the app's own reads the compositor's keyboard keymap
+      (`wayland/keymap.rs`). Elsewhere it is xkb's default. Only the
+      keymap's first layout is used: the connection has no window, so the
+      compositor never tells it which layout is active, and switching
+      layouts (US to Russian, say) is not followed. An app given a
+      `WAYLAND_SOCKET` and no `WAYLAND_DISPLAY` has no display to ask,
+      and keeps xkb's default.
+    - **Edit keys.** egui's Copy and Cut reach the page as Ctrl and the
+      keys that type c and x in the page's keymap (their US places unless
+      its first layout has them elsewhere, as Dvorak does). A Paste puts
+      the app's clipboard's text on the display's own clipboard, offered
+      only as the current selection, and then sends Ctrl and the keymap's
+      v. egui sends Paste only when the
+      app's clipboard holds text, so with it empty Ctrl+V does not reach
+      the page at all.
+    - **Input methods.** The input method's text goes to the page through
+      `zwp_text_input_v3`: its preedit, shown in the page as it is
+      composed, and its commit. The input method's window is placed by the
+      caret the page reports.
+    - **Order.** Keys in the same frame as a click reach the page before
+      the click.
+  - **Pop-ups.** A page's menus, `<select>` lists and tooltips are the
+    display's pop-ups. The app draws each one over everything in the
+    window, at its place from its view's corner, so it can lie beyond the
+    object (`WebViewers::paint_popups`), and the pointer's input over it
+    goes to it; a press in one keeps the input until its release, wherever
+    the pointer goes. A press in the page, or anywhere outside the pages'
+    pop-ups, closes them, and the app stops showing them at once. While a
+    menu is open, the keys reach it through its page. A page has at most 8
+    pop-ups open at once, within 16384 points of its view's corner, and
+    their pictures hold at most 64 MiB in the app: one more, or one
+    farther, is closed as it opens, and one beyond the bytes is not shown.
+    Limits: a pop-up stays within the app's window, and a pop-up the page
+    moves after it opened keeps its first place.
+  - **Cursor.** The cursor over a page follows WebKit's hit test: a hand
+    over a link, a text cursor over editable text, the arrow elsewhere. A
+    page's own CSS cursors are not followed.
+  - **Clipboard.** The clipboard follows the keyboard: the page with it may
+    set the display's selection and is offered the one a paste puts there.
+    Text a page copies becomes the app's clipboard's, read from the page's
+    selection through a pipe once the display has taken it; a newer copy
+    replaces one still being read, and a copy of more than 16 MiB is left
+    out whole. The app's clipboard's text is pasted in the page as above,
+    written to at most 4 pages' pipes at once. Both ways run on the
+    display's loop without blocking, and a page that has not finished in
+    5 s loses its transfer. Text is all that is bridged: no images, no
+    rich text, no primary selection.
+  - **The host is another process.** Both ways are bounded. A command
+    line longer than 16 MiB (a page's address, a function's parameters) is
+    refused as it is written, and that load or call fails; the Set Web
+    Viewer or Perform JavaScript in Web Viewer that asked for it fails with
+    error 3 [I, OpenMaker's choice; FileMaker unmeasured]. A view whose
+    first address was refused is made, empty, by its next load. Commands
+    wait in a queue bounded by number and bytes, and the host holds one at
+    a time. Its event lines are bounded too, and its events are checked as
+    any page's are. A host that ends fails its views, as a native view
+    whose browser went away does. Set Web Viewer and Perform JavaScript in
+    Web Viewer then fail with error 3 [I, OpenMaker's choice; FileMaker's
+    error for a web viewer whose engine ended is unmeasured].
+
+  Its design, and how the alternatives were set aside, is
+  [#323](https://github.com/OpenMaker-Dev/openmaker/issues/323)'s study.
+  `tests/web_viewer_composited.rs` runs it in the real app under Xvfb: a
+  page painted in its object with no child window, a text object above
+  the viewer drawn over it, a real click reaching the page's bridge, real
+  keys typed in the page's text box, and a `<select>`'s list drawn below
+  the page and choosing with Down and Return. An input method, and the
+  session's keymap, were not tried (Xvfb has neither).
+- The X11 backend draws the pages on an X11 session, with
+  `OPENMAKER_WEB_VIEWER_BACKEND=x11`, or on a Wayland session without a
+  page host that can be run, or whose display does not answer (a
+  `WAYLAND_DISPLAY` left from a compositor that went, or a `WAYLAND_SOCKET`
+  that is not a connected stream socket). A page host that is there but
+  fails to start leaves the web viewers showing a note;
+  `OPENMAKER_WEB_VIEWER_BACKEND=x11` chooses the X11 backend then, which
+  needs an X server. Its views can only be children of X11 windows, so the build
+  puts its windows on winit's X11 backend whenever an X server answers at
+  startup (`om_gui::native_options`); on a Wayland session that is
+  XWayland. When no X server answers (XWayland turned off), or a
   library that winit's X11 backend opens is missing (libX11, libX11-xcb,
   libXcursor, libXi, libxkbcommon-x11), the windows stay on Wayland, and
   every web viewer shows "Web viewer: unavailable on this display." Builds without the feature stay on native
   Wayland. Through XWayland:
   - **Scale** comes from the X server: XSETTINGS `Xft/DPI`, then the
-    `Xft.dpi` resource, then the monitor's size, unless
-    `WINIT_X11_SCALE_FACTOR` is set. A compositor that gives X clients no
-    scale draws them enlarged (unmeasured here).
-  - **Input** is X11's, with XIM for input methods.
+    `Xft.dpi` resource, then each monitor's size in RandR (winit 0.30: its
+    pixel density over 96 dpi, rounded to twelfths, at least 1), unless
+    `WINIT_X11_SCALE_FACTOR` is set. What a desktop at a higher scale shows
+    depends on its compositor. Measured 2026-11-26 with the mock provider,
+    comparing the same build through XWayland and natively on Wayland
+    (`DISPLAY` unset), by screenshot
+    ([evidence](../evidence/xwayland-scale/README.md)):
+    - **sway 1.12 (wlroots, headless)** gives XWayland the output's logical
+      size (a 1920 × 1080 output is 960 × 540 pixels on 254 × 143 mm at
+      scale 2, 1280 × 720 on 339 × 190 mm at 1.5) and stretches X windows by
+      the output's scale. With no XSETTINGS or `Xft.dpi` the app draws at
+      1, so its windows have the native windows' size but are blurred, at 2
+      and at 1.5. Native Wayland windows are sharp at both, 1.5 included
+      (winit follows fractional scales). [I] Raising
+      `WINIT_X11_SCALE_FACTOR` would only enlarge the stretched window (not
+      tried).
+    - **Hyprland 0.56 with `xwayland:force_zero_scaling`** (Omarchy's
+      default) does not stretch X windows: XWayland has the monitor's
+      pixels (1920 × 1080 on 600 × 340 mm at scale 2 as at 1) and no
+      `Xft.dpi`. At scale 1 the app draws at 1, as natively. At scale 2 it
+      still draws at 1: sharp, but half the size of the native window. [I]
+      `WINIT_X11_SCALE_FACTOR=2` (or an `Xft.dpi` of 192) would give it the
+      desktop's scale (not tried).
+    - WebKitGTK, in the app's process, takes GDK's scale from
+      `GDK_SCALE`, which some desktops set for X11 apps (Omarchy sets 2);
+      its pages then draw at that scale within objects the app draws at 1
+      ([#1086](https://github.com/OpenMaker-Dev/openmaker/issues/1086)).
+  - **Input** is X11's, with XIM for input methods (not measured).
   - **The clipboard** is X selections (arboard), which the compositor shares
     with Wayland applications.
 
   A test runs the real event loop with `WAYLAND_DISPLAY` naming no socket.
-  An XWayland window under a nested compositor was checked by hand, and no
-  Wayland desktop has been tried.
+  `tests/web_viewer_native.rs`, built from
+  [#1087](https://github.com/OpenMaker-Dev/openmaker/pull/1087)'s first
+  revision (its shared-memory choice on NVIDIA's driver; without it the page
+  stays blank there,
+  [#1085](https://github.com/OpenMaker-Dev/openmaker/issues/1085)), passed
+  on Hyprland's XWayland at scale 1 with `GDK_SCALE` unset; with
+  `GDK_SCALE=2` its click on the page misses
+  ([#1086](https://github.com/OpenMaker-Dev/openmaker/issues/1086)). A native
+  Wayland backend was studied and prototyped in
+  [#323](https://github.com/OpenMaker-Dev/openmaker/issues/323).
 - Every window shows its own views. eframe 0.37 gives out only the root
   viewport's native window; another window's viewport is an immediate
   viewport whose X11 window OpenMaker finds from the server
@@ -2196,9 +2577,16 @@ OpenMaker's runtime (`om-gui` `web_viewer`, the `web-viewer` feature):
   frame. A window that was there before is never taken.
   When eframe recreates a viewport's window (some builder
   changes), or a window moves to the root viewport, its views are made
-  again in the new native window. A test checks this in eframe's real event
-  loop under Xvfb, and another, on a WebKitGTK build, renders a page in a
-  second window's List rows, each row its own record's
+  again in the new native window. Where egui embeds a window's viewport
+  instead (a backend without more native windows), the window is an egui
+  window inside the root window, drawn in the root's coordinates: its views
+  are children of the root's native window at the objects' places there,
+  clipped to the egui window's content, and they hide under whatever egui
+  paints above that window (another embedded window raised over it, menus,
+  pop-ups); the root's own views hide under the embedded window. A test
+  checks the native windows in eframe's real event loop under Xvfb, and
+  another, on a WebKitGTK build, renders a page in a second window's List
+  rows, each row its own record's, with native and with embedded viewports
   (`tests/web_viewer_windows_native.rs`).
 - [Documented] [Claris, Working with web viewers on layouts](https://help.claris.com/en/pro-help/content/web-viewers.html)
   describes pages in Form and List; in Table view only in the header,
@@ -2216,7 +2604,8 @@ OpenMaker's runtime (`om-gui` `web_viewer`, the `web-viewer` feature):
   its current record, whichever row's page called it (FileMaker's choice
   for either is unmeasured). A window shows at most 32 pages at once
   (OpenMaker's bound: each is a native browser view); further viewers show a
-  note. A web viewer stored inside a portal is painted once, over the
+  note, as does a viewer whose page would be more than 32,767 pixels across
+  or down (OpenMaker's bound: X11 sizes and places windows in 16 bits). A web viewer stored inside a portal is painted once, over the
   portal at its own place, as an object of the layout on the layout's
   record, and the portal's rows skip it (`paint_portal_web_viewers`);
   whether FileMaker stores such a viewer as a portal child at all is
@@ -2224,8 +2613,12 @@ OpenMaker's runtime (`om-gui` `web_viewer`, the `web-viewer` feature):
   slide panel, and containers whose hide condition shows them on the
   layout's record. A viewer on a popover inside a portal shows nothing,
   since OpenMaker opens no popover inside a portal; FileMaker shows it,
-  when the popover is open, in the portal's first record's context. Table
-  parts ([#306](https://github.com/OpenMaker-Dev/openmaker/issues/306)) remain unsupported.
+  when the popover is open, in the portal's first record's context. In
+  Table view the parts its Table View Properties include (4.2) show their
+  web viewers, one page each that follows the current record, as a List's
+  header and footer do; the table's own rows show none
+  ([#306](https://github.com/OpenMaker-Dev/openmaker/issues/306)). Pro's
+  page there is unmeasured.
   Synthetic painter tests check each List row's own placement and address
   and the portal viewers' single placements (not under a closed popover or
   an inactive panel), and the registry test that commands reach the current
@@ -2249,8 +2642,8 @@ OpenMaker's runtime (`om-gui` `web_viewer`, the `web-viewer` feature):
   epoch, file, layout and object; one from a destroyed view, a closed
   window or an earlier session is dropped.
 - Not yet: a Windows (WebView2) adapter, views in
-  native Wayland windows,
-  embedded viewports (a backend without native windows), Find mode's "Display content in Find
+  native Wayland windows, pages on cards (a card's own layer counts as
+  covering them: [#1028](https://github.com/OpenMaker-Dev/openmaker/issues/1028)), Find mode's "Display content in Find
   mode", progress bar and status messages, `GetLayoutObjectAttribute`'s
   `source`/`content` of a live page, `fmp:` URLs from pages, Reset clearing
   the history, and layout objects stacked above a viewer (the native view
@@ -2362,7 +2755,7 @@ objects:
 
 | Key | Holds | Type |
 |---|---|---|
-| `01, <occurrence>, <field>, <object>` | which objects show which fields: the occurrence's and the field's catalog key segments (Contacts: `d0 00 02`, field `01`), then the object's key. A field object's entry has an empty value (156 entries across the six templates); other values (`00` 37, `0a` 34, `02` 11, `09` 10, `0d` 1) sit under portals (field `00` with a portal object's key), merge texts and buttons. A layout without references holds an empty list at `01, 00` | O; values other than empty: U |
+| `01, <occurrence>, <field>, <object>` | which objects show which fields: the occurrence's and the field's catalog key segments (Contacts: `d0 00 02`, field `01`), then the object's key. A field object's entry has an empty value (156 entries across the six templates); other values (`00` 37, `0a` 34, `02` 11, `09` 10, `0d` 1) sit under portals (field `00` with a portal object's key), merge texts and buttons, and `0d` under a web viewer for each field its address reads (10.19). A layout without references holds an empty list at `01, 00` | O; values other than empty but `09` (10.17) and `0d`: U |
 | `03, <part>, 07` | the part's top-level objects: a big-endian `u32` count, then each object's key string after a byte giving its length (`02 01 33` for object 51, `03 02 80 49` for object 201). Every part has one (183 of 183, 67 of them empty with count 0), stored inline, its count matching its entries, in the order of the root stack (183 of 183). Every top-level object is in its part's list (853 of 853, 264 of them field objects); one list names a key that is not a top-level object | O; meaning I: the objects each part shows (below) |
 | `05, 00` | the key string (length byte, serial key) of an object key: on each of 47 layouts with objects, never below a key of the object store, equal to the largest on 37 and above it on 10 (objects deleted); absent on the 25 without objects. One layout has an attribute record keyed above it | O; meaning I: the last object key issued |
 | `08, <name key>` | the named objects: the object name's collation key (as a catalog's name list, schema-path.md 5.6) to the object's key string (`01 03`) | O |
@@ -2554,8 +2947,9 @@ With no style given, FMUpgradeTool wrote FileMaker's defaults:
 
 The flags were stored as given (`0x10f3080d`, Contact Details' Form-only
 flags). A second patch, a copy of Contact Details' element without
-objects, kept its styles and got `0x14f3080d`; what bit `0x4000000` means
-is [U].
+objects, kept its styles and got `0x14f3080d`. The third-party table of
+4.2 names bit `0x4000000` `customColumnOrder`, a Table View option [O,
+third party]; what it does is [U].
 
 [O] The stored catalogs number layouts without gaps (the six English
 starter solutions: positions 1 to n, ids 1 to n, `04` = n). Layout names
@@ -3453,6 +3847,104 @@ above.
 from (the field ends at 192, 82 points into the Body), and what it writes
 for a sub-summary or a part added between two existing parts of other
 kinds.
+
+### 10.19 A new web viewer's records
+
+[O, 2026-11-26, FileMaker Pro 26.1.1 for macOS, #896; four copies of the
+English Contacts starter, Contact Details, each with one web viewer drawn
+with the Web Viewer tool at 40/300/440/500 points and set up in Web Viewer
+Setup, then saved, closed and compared key by key with the starter and with
+a copy Pro opened and saved without a viewer]
+
+| Copy | Setup | `externalObj.flags` |
+|---|---|---|
+| W1 | Custom Web Address `"https://example.com/?q=" & Contacts::Website`; interaction, Find mode and JavaScript scripts on; progress bar, status messages and encoding off | `0x80e3` |
+| W2 | Custom Web Address `"https://example.com"`, the dialog's defaults | `0x800d` |
+| W3 | W1 opened again: address `"https://example.org"`, progress bar on | `0x80e7` |
+| W4 | the Google Maps (US) template, its five fields set to a related occurrence's fields, the defaults | `0x000d` |
+
+A new viewer's setup starts on Google Maps (US) with interaction, progress
+bar, status messages and encoding on, and Find mode and JavaScript scripts
+off. In all four the layout member gained:
+- **The object**, on top of the root stack, as 9.6 describes it: type 13,
+  key 51 (the next), flags `0x30400000` (anchored left and top, and
+  `kSelected`, 5.2.1), the bounds, the style `{localStyles {self normal
+  613: 0}, objectTypeId 86}` and `externalObj {WEBV, 0, flags}`. Pro
+  rewrote the object store, and every other object's definition was byte
+  for byte the stored one.
+- **Its attribute record** `05, <viewer>`: the address under `00 00` as
+  a formula node `05` with context `04` = `01 00`, the formatted stream
+  `05` and the Polish stream `06` (for a lone text literal the two
+  streams are the same bytes); the data format `0d` = `00 0a`; and a UUID
+  `d8`. No name `10` and no `d9`, which every object of the shipped
+  templates has.
+- **Its indexes**: an entry at the end of the body's list `03, <body>, 07`,
+  an object index entry `0a, <300, 40, 50>` with the nine-byte value
+  every indexed object has, the same value in the tab order at one past
+  the last entry (`15, 001c`), and `05, 00` raised to its key.
+- **Field references** `01, <occurrence>, <field>, <viewer>` of value `0d`,
+  one per field the address reads: one for W1, none for W2, five (to the
+  related occurrence) for W4. W3's new address read no field, and W1's
+  reference was gone; the viewer kept its UUID.
+- Nothing else of the layout: no table view `0d` for it, and the layout's
+  catalog entry `[4, 1, 07, L]` and `16` were byte for byte the starter's.
+  The member's and the catalog's stamps changed.
+
+Save as XML's `<WebViewer>` calculations matched the stored formatted
+text, and recompiled to the stored Polish.
+
+[I] `0x8000` marks a custom address: W2 and W4 have the same check boxes
+and differ only by it, which explains why most stored viewers have it
+(9.6).
+
+[O, 2026-11-26, FileMaker Pro 26.1.1 for macOS, #896's follow-up: a blank
+file, one viewer drawn with the Web Viewer tool at 40/300/440/500 points,
+Custom Web Address `"https://example.com"`, the defaults, saved and closed
+(`0x800d`); four copies of it, each with one check box changed in Web
+Viewer Setup, saved and closed. Pro showed no warning or confirmation. The
+object stores matched byte for byte apart from the flags, and the stored
+calculation was the same in all five.]
+
+| Copy | Change from the defaults | `externalObj.flags` |
+|---|---|---|
+| W5 | Allow JavaScript to perform FileMaker scripts on | `0x80cd` |
+| W6 | Display content in Find mode on | `0x800f` |
+| W7 | Automatically encode URL off | `0x802d` |
+| W8 | Allow interaction with web viewer content off | `0x800c` |
+
+Turning JavaScript scripts on alone set `0x0040` and `0x0080` together.
+The other three each changed only their own bit and left `0x0080` clear.
+With W1 and W3, every value Pro stored with JavaScript scripts on has
+`0x0080`, and none without them does: an observation over these seven
+values, not a rule found in code. [U] What `0x0080` does on its own,
+whether turning JavaScript scripts off on a viewer that has them clears it,
+the progress bar or status messages turned off alone, templates, and
+combinations of several changes other than W1's and W3's.
+
+[O, 2026-11-28, FileMaker Pro 26.1.1 for macOS, #896's native check] A
+copy of the Contacts starter in which OpenMaker placed a viewer with
+JavaScript scripts on (`0x80cd`, the address `"https://example.com"`)
+opened with no alert. The viewer showed in Browse mode, Web Viewer Setup
+showed "Allow JavaScript to perform FileMaker scripts" on, and Recover
+reported 0 for all 215 of its codes.
+
+What OpenMaker writes for a new viewer (`om_data::layout_placement::
+plan_web_viewer`, `docs/authoring.md`, "Web viewers on layouts"): the
+records above, but for `kSelected` in the object's flags, which no
+placement writes (10.5), and the object store, to which the viewer is
+appended with every stored byte kept. It writes only the option
+combinations measured above (W1's, W2's, W3's and W5's to W8's flags)
+with a custom address, and refuses the others; and only an address whose formatted
+stream, printed with the file's names as Web Viewer Setup shows it and
+compiled again as text with them, gives back the same tokens and the
+stored Polish stream, as Pro's four did (names that begin or end a binding
+with a colon are refused); whose fields are each stored with their occurrence (`TABLE_PRESENT`, as W1's),
+and which calls no custom or plug-in function. [O, 2026-11-26] For W2's and W1's setups
+on the same starter's Contact Details (at 40/300/320/500, clear of the
+tab control), OpenMaker Server's records outside the object store were
+byte for byte Pro's, but for the viewer's UUID and the stamp's user and
+time. That FileMaker Pro opens such a file, shows the viewer and passes
+Recover is not yet checked.
 
 ## 11. Installer "FileMaker Pro 26.pdf"
 

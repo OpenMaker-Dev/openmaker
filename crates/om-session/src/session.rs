@@ -255,6 +255,8 @@ struct Link {
     /// connection, which the other files that were on this one reopen on
     /// ([`Session::successor`]).
     successor: Mutex<Option<Successor>>,
+    /// How the host's certificate was accepted ([`Session::server_trust`]).
+    trust: Option<crate::ServerTrust>,
 }
 
 /// The connection a lost one's file reconnected on (#1011's files after a
@@ -786,14 +788,48 @@ impl Session {
         info: &MachineInfo,
         additional_ca_pem: &[u8],
     ) -> Result<Self, SessionError> {
-        let transport = Transport::connect_verified(
+        Self::connect_trusting(
+            host,
+            port,
+            client_cert_pem,
+            client_key_pem,
+            callback_host,
+            info,
+            additional_ca_pem,
+            &[],
+        )
+    }
+
+    /// [`Self::connect_verified`], also accepting a certificate the user
+    /// permitted for this host and port by its SHA-256 fingerprint
+    /// ([`Transport::connect_trusting`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn connect_trusting(
+        host: &str,
+        port: u16,
+        client_cert_pem: &[u8],
+        client_key_pem: &[u8],
+        callback_host: &str,
+        info: &MachineInfo,
+        additional_ca_pem: &[u8],
+        permitted: &[[u8; 32]],
+    ) -> Result<Self, SessionError> {
+        let transport = Transport::connect_trusting(
             host,
             port,
             client_cert_pem,
             client_key_pem,
             additional_ca_pem,
+            permitted,
         )?;
         Self::handshake(transport, callback_host, info)
+    }
+
+    /// How this connection's server certificate was accepted: verified, or
+    /// permitted by the user; `None` on the lab transport
+    /// ([`Self::connect`]).
+    pub fn server_trust(&self) -> Option<crate::ServerTrust> {
+        self.link.trust
     }
 
     fn handshake(
@@ -802,6 +838,7 @@ impl Session {
         info: &MachineInfo,
     ) -> Result<Self, SessionError> {
         let now = Instant::now();
+        let trust = transport.trust();
         let mut wire = Wire {
             transport: Some(transport),
             connection_id: 0,
@@ -853,6 +890,7 @@ impl Session {
                 wake: Condvar::new(),
                 keepalive: Mutex::new(None),
                 successor: Mutex::new(None),
+                trust,
             }),
             connection_id: identity.connection_id,
             identity,
@@ -1190,13 +1228,16 @@ impl Session {
 
     /// The status the host answered the last [`Session::open_file`] with,
     /// when it refused the Open (spec 5.5: 0x4fb5 `kFileNotFound` for a
-    /// name the host does not have, as FileMaker Server answers and
-    /// OpenMaker Server since #914; 4 for that from an OpenMaker Server
-    /// before it, and still for a hosted file OpenMaker Server is not
-    /// serving, closing, closed or opening; 0x0666 Block New Users; 0x507c
-    /// `kInstallCodeConflict`, a license key absent or refused; 0x4fb3
-    /// `kSpecification`, not identified in a live Open reply): `None` after
-    /// an Open it accepted or one that failed before the host answered.
+    /// name the host does not have and for a hosted file that is closed,
+    /// as FileMaker Server answers both, and OpenMaker Server since
+    /// [#914](https://github.com/OpenMaker-Dev/openmaker/issues/914) and
+    /// [#939](https://github.com/OpenMaker-Dev/openmaker/issues/939); 4 for
+    /// those from an OpenMaker Server before them, and still for a hosted
+    /// file OpenMaker Server is closing or opening; 0x0666 Block New Users;
+    /// 0x507c `kInstallCodeConflict`, a license key absent or refused;
+    /// 0x4fb3 `kSpecification`, not identified in a live Open reply): `None`
+    /// after an Open it accepted or one that failed before the host
+    /// answered.
     pub fn refused_open(&self) -> Option<u16> {
         self.refused_open
     }

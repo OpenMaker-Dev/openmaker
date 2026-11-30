@@ -153,7 +153,9 @@ OpenMaker does the same with the window's record session
   instead.
 - **The commit** writes the record, and what was changed through it,
   together (op14, op70) and reads them back
-  (`DataProvider::commit_record_session`). The related files' records it
+  (`DataProvider::commit_record_session`). Committing a held new record
+  without further edits also reloads the window's page, so the next edit
+  uses the stored record version. The related files' records it
   wrote, a row of a related file's table typed into the record's portal
   among them, are committed in their files before this file's (#1119).
   Each file takes part in its own way. A related file on this file's
@@ -432,7 +434,11 @@ before the record commit writes it.
   and to the layout the write goes through. So is a new record of a layout
   of another file's table ([#43](https://github.com/OpenMaker-Dev/openmaker/issues/43)):
   its write naming the preview, outside a transaction or held in one, stores
-  what the preview drew, with no layout of the owning file's. So is a
+  what the preview drew, with no layout of the owning file's (but see
+  [#949](https://github.com/OpenMaker-Dev/openmaker/issues/949): in a
+  script's transaction with Skip auto-enter options, a preview made before
+  that file's first write there enters, and reserves, what the commit then
+  skips). So is a
   related record of another file's table on such a layout.
 - **The desktop window's use.** OnObjectSave when leaving a changed field
   by clicking the layout's background or using keyboard Commit
@@ -774,8 +780,207 @@ written. Globals and repeating fields may be present too; Browse edits
 them as described below (globals as session values, later repetitions in
 their own cells). An unstored calculation's option bits are not checked
 but for a lookup's, which would write into it: a stray `0x80`
-(auto-entry.md) leaves the table writable. A stored calculation's unknown
-bits keep it read-only.
+(auto-entry.md) leaves the table writable. In a local file a stored
+calculation with one repetition and no validation follows the ordinary
+stored calculation rules for Number with option word `0x80000080` and
+Text with `0x80000080` or `0xc0000080`. The field definition retains
+the replacement bit and keeps its existing value index. Other unknown
+stored-calculation options keep the table read-only.
+[Number comparison](https://github.com/OpenMaker-Dev/openmaker/issues/1133#issuecomment-7204266349),
+[Text comparison](https://github.com/OpenMaker-Dev/openmaker/issues/1133#issuecomment-7204722695)
+
+In a local desktop file, a single-repetition Text field with Data
+enabled, no validation, and absent constant data leaves its new cell
+empty. The measured option words are `0x00000004` and `0xa0000004`.
+Explicit assignments and index maintenance use the ordinary write path.
+
+An ordinary local Number auto-entry calculation can use `Self` as its
+only field input. It reads the proposed value at ordinary New Record in
+an unsorted or sorted local desktop window with a known insertion
+position, or on an explicit write, including an empty value on a clear.
+The sorted trial used "Keep records in sorted order" on. OpenMaker
+currently uses the same creation rule for both settings. A nonempty
+explicit assignment keeps its value when replacement is disabled.
+This covers stored results and new-record previews. For supported
+Number `Self` auto-entry, script calculations read the auto-entered
+result of a pending Set Field before Commit. During typing
+in an existing record, calculations keep reading the entered value
+until save. Other creation paths with auto-entry active and unmeasured
+Self formulas refuse an evaluation with error 3. Unrelated edits are
+available.
+In an unsorted local window, replacing Number auto-entry also accepts
+the option word `0xa8`, with "Do not evaluate if all referenced fields
+are empty" off. That option still refuses sorted creation.
+[Native comparison](https://github.com/OpenMaker-Dev/openmaker/issues/1059)
+
+An ordinary Text field in a local desktop window can replace its
+cleared value with a literal default through
+`If ( IsEmpty ( Self ) ; "Draft" ; Self )`. New Record shows the
+default, Set Field leaves nonempty text as supplied and restores the
+default on a clear, and leaving a cleared Browse editor shows the
+default before Commit. The field must have one repetition, no
+validation, and option word `0x00000088` or `0xa0000088`. Sorted
+New Record uses the same rule for both keep-sorted settings; the native
+trial used the setting on. Existing value and word indexes follow the
+written result. Suffix formulas and creation outside an ordinary local
+desktop window still refuse evaluation with error 3.
+[Native comparison](https://github.com/OpenMaker-Dev/openmaker/issues/1135#issuecomment-7214357479)
+
+An ordinary local desktop Date field with options `0x00000088`,
+one repetition and no validation can clamp a future value via
+`If ( Self > Get ( CurrentDate ) ; Get ( CurrentDate ) ; Self )`.
+New Record starts blank in an unsorted or sorted window. The resulting
+Date is visible after scripted Set Field or after leaving the typed
+Browse editor, and clears leave the cell absent on Commit. This covers
+the measured English MDY file format, valid dates and empty input.
+Related or portal writes to this Date field return error 3. FileMaker's
+behavior through a relationship remains unmeasured.
+Sorted-window reorder timing remains outside the Date rule.
+[Native comparison](https://github.com/OpenMaker-Dev/openmaker/issues/1210#issuecomment-7232048701)
+
+A local table accepts ordinary record writes to its other fields when a
+Container awaits transfer to embedded storage. This covers a
+single-repetition field marked `0x6000` (external Open storage) and a
+24-repetition field marked `0x4000` (external Secure storage). OpenMaker
+keeps the definition and payload references and returns error 3 on a
+write to the container itself. Other storage words, repetition counts
+and hosted use remain outside this support.
+[Open storage comparison](https://github.com/OpenMaker-Dev/openmaker/issues/1060)
+[Secure storage comparison](https://github.com/OpenMaker-Dev/openmaker/issues/1083)
+
+In a local file, a replacing Text auto-enter calculation can read the
+filename of the same occurrence's Container when the fields both have
+4, 24 or 25 repetitions. The 4- and 25-repetition cases use an embedded
+source with no validation flags. A new empty record has no filename
+cells, and editing an existing source changes only its matching
+repetition. Direct writes into the calculated Text and creation with
+a nonempty source still refuse. The 24-repetition deferred-transfer
+form permits writes to other fields and refuses writes to the container.
+[24 repetitions](https://github.com/OpenMaker-Dev/openmaker/issues/39)
+[4 and 25 repetitions](https://github.com/OpenMaker-Dev/openmaker/issues/1134#issuecomment-7204266608)
+
+In a local file, ordinary New Record applies a constant, a calculation
+that reads no fields, or a creation serial to a supported
+single-repetition global Text field. A calculation with replacement off
+keeps a nonempty global. Constants, replacing calculations and creation
+serials overwrite it, including on later creations. A creation serial
+also advances the stored next serial. The value goes to the session
+immediately and is absent from the new record's cells. Revert Record
+leaves the session value in place in OpenMaker. FileMaker's Revert
+behavior is unmeasured.
+
+Hosted files, Duplicate Record, portal creation and routed writes still
+return error 3 when the global already holds a value. The hosted test
+covered an empty global with constant auto-entry only. Import with
+auto-entry, new records from a preview and explicit script transactions
+remain unsupported for global auto-entry. OpenMaker keeps local globals
+in memory for the session. See the native
+observations in [auto-entry.md](re/auto-entry.md#auto-entry-into-global-storage)
+and [#987](https://github.com/OpenMaker-Dev/openmaker/issues/987).
+
+A local single-repetition global Text field with option word
+`0x00010080` and no validation stays writable. The replacement bit and
+any retained calculation are inactive. New Record keeps the current
+session value. The field definition is preserved.
+
+A local single-repetition replacing global Text calculation
+(`0x00010088`) can read one plain global Text field of the same
+occurrence (`0x00010000`). Both fields have zero validation flags. The
+supported `Let` returns that binding or empty Text. Scripted Set Field on
+the input updates the output immediately, including same-value writes
+and clears, with no record opened. Ordinary unsorted New Record reads the
+current input and updates the output at creation. Both values belong to
+the session globals. This scope covers scripted assignments and ordinary
+unsorted New Record in the owning local desktop file.
+[Native comparison](https://github.com/OpenMaker-Dev/openmaker/issues/1138#issuecomment-7204722907)
+
+A local global Text rule of the form
+`Let ( result = Evaluate ( Input ) ; "" )` can use an ordinary Text
+input with no auto-entry or validation. Unrelated edits leave the
+global alone. Scripted unsorted New Record starts with a blank input
+and applies the measured replace or keep rule. Explicit assignments
+to the input refuse with 3. Inputs with defaults and rules that read
+the resulting global remain unsupported.
+[Native comparison](https://github.com/OpenMaker-Dev/openmaker/issues/1057#issuecomment-7209580006)
+
+The same rule can use a plain local global Text input (`0x00010000`).
+Scripted Set Field and ordinary unsorted scripted New Record use the
+assigned or current input respectively. A blank input clears a replacing
+output, and a nonempty keep-existing output is preserved for any input.
+An operation that would evaluate nonempty formula text returns 3 before
+changing either global or allocating a row. Browse typing into the input
+and saving global values across reopen are outside this scope.
+[Global-input comparison](https://github.com/OpenMaker-Dev/openmaker/issues/1057#issuecomment-7209893983)
+
+A calculated global Text field with the measured empty-Self default can
+retain its value or append a literal suffix. Ordinary New Record reads
+the current session value. Scripted Set Field reads its assigned text.
+With replacement off, either operation preserves nonempty text. Clearing
+re-enters the default. These formulas require an ordinary local desktop
+file and one repetition. Browse typing and persistence across reopen
+remain separate. See [the native comparison](https://github.com/OpenMaker-Dev/openmaker/issues/1095).
+
+A local Text or Number calculated auto-enter may read
+`Get ( CurrentTimeUTCMilliseconds )` at New Record, including through a
+custom function. Each field takes its own samples and replays them
+through later edits and commit of a held creation. Applying the same
+sampling to duplicate, import and portal creations is inferred.
+Evaluating a clock-dependent rule again on an existing record, and
+clock reads in hosted writes, validation and stored calculations, are
+outside this support.
+[Native Browse check](https://github.com/OpenMaker-Dev/openmaker/issues/1055).
+
+A local Text auto-enter calculation can read a single-repetition plain
+Text global from another table in the same file, through an unrelated
+occurrence. The field is read from the session, independent of the
+table's records. A held new record keeps the value read at creation. A
+formula that reads a missing or styled session value refuses the write.
+FileMaker Pro 26.1.1 copied the value at New Record, including with zero
+source rows.
+[Claris global-field documentation](https://help.claris.com/en/pro-help/content/global-fields.html)
+and [the timing check](https://github.com/OpenMaker-Dev/openmaker/issues/1051).
+
+Local desktop files can auto-enter Creation Time into a single-repetition
+Text field when the file and the desktop's configured system time format
+use hours without a leading zero, colon separators and a trailing AM/PM
+suffix. An unknown or mismatched system format is refused.
+The Text field stores the creation-time string, including seconds. Other
+type conversions and hosted Creation Time into Text remain unsupported.
+[FileMaker Pro measurement](https://github.com/OpenMaker-Dev/openmaker/issues/1035#issuecomment-7185794163).
+
+An ordinary single-repetition Text field in a local file can
+auto-enter a direct `$$` variable read. A Text value comes from the
+owning file's current script variables, and an unset variable gives an
+empty field. OpenMaker keeps the New Record snapshot through its preview
+and commit. That timing is inferred when the variable changes between
+those two steps. Planning refuses with error 3 when a calculated
+auto-entry formula reads a script variable outside this form, including
+a bare read in a hosted file. A non-Text value in the supported form
+returns error 3 at evaluation. The plan check covers the field's
+auto-entry formula itself. Variable reads through custom functions,
+validation and stored calculations remain separate.
+[FileMaker Pro measurement](https://github.com/OpenMaker-Dev/openmaker/issues/1037#issuecomment-7185794811).
+
+A local stored Text calculation can use a literal `Evaluate` with
+an explicit dependency list. OpenMaker compiles a concatenation of
+ordinary single-repetition Text fields and plain text during planning.
+The measured space form `Char ( 32 )` is also supported. Only the listed
+fields trigger a recalculation. Other referenced fields supply their
+current values when it runs. An untouched ordinary New Record leaves the
+result empty. Creation needs an unsorted local window. Clearing all listed
+fields while an unlisted input still holds a value refuses with error 3
+when the empty-input guard is on. The expression and its dependencies
+are kept in the file.
+For a field-supplied text join, the source itself also triggers
+recalculation. OpenMaker compiles the current source when a trigger
+changes. The source, listed triggers and referenced fields must be
+ordinary single-repetition Text fields of the same row without their
+own auto-entry or lookup. When a trigger changes, the write refuses with
+error 3 if the source is missing, cannot compile to the supported join,
+or no longer reads every listed trigger field.
+Hosted files and other dynamic record-rule expressions remain outside
+this support.
+[FileMaker Pro measurement](https://github.com/OpenMaker-Dev/openmaker/issues/1072)
 
 **An auto-entered or validation formula may read an unstored
 calculation** of its own table ([#39](https://github.com/OpenMaker-Dev/openmaker/issues/39); auto-entry.md, "Formulas over
@@ -803,6 +1008,18 @@ preview treats a formula over a calculation that draws `Random`, the clock
 or a UUID, and a skip that calculation's value decides, as not known until
 the commit.
 
+A single-repetition Date field with both Creation Date and a calculated
+auto-entry value uses the creation-date rule on creation. An explicit
+assignment during scripted creation keeps the assigned date. A held create
+that also sets another input to the calculation returns error 3 when the
+calculation could replace the date. Updates that would run the calculation
+also return 3. FileMaker Pro measured re-evaluation after commit, and the
+desktop has yet to implement that path. The combined options with Prohibit
+modification or with evaluation enabled for all-empty inputs are
+unsupported. FileMaker Pro measured creation in a local file. Applying
+the same creation rule on a host is inferred.
+[Native measurements](https://github.com/OpenMaker-Dev/openmaker/issues/39#issuecomment-7184309937).
+
 **A custom message** is shown for any rule of its field that a write
 breaks, not empty included. One stored as a calculation (`0x8000` with
 `0x80`, the formula in `20`: how FileMaker Pro 26 writes every custom
@@ -828,6 +1045,25 @@ field and participates in the skip-all-empty check; replacement and
 is omitted. Stored self-cycles and cycles between different fields remain
 refused. This named-reference behavior is inferred from Claris's documented
 `Self` auto-entry support (auto-entry.md), without a native comparison.
+
+Local scripted Text auto-entry supports concatenating a plain Text trigger,
+a literal separator, and a one-argument helper consisting of
+`GetField ( name )`. The helper receives the name from a plain Text field
+in the same occurrence and reads another plain scalar Text field of that
+record. The named field does not trigger the rule. Ordinary unsorted
+New Record with the measured keep-existing option keeps its initial result
+through the first Commit. The replacing option evaluates each direct input
+assignment against the values present at that step, including a same-value
+Set Field. A scripted read of the current record sees that result before
+Commit, and a later assignment to just the indirect input keeps it.
+This covers option words `0x00000028` and
+`0x000000a8` without validation. Qualified, repeating and computed
+targets, other helper forms, and other creation contexts remain unsupported.
+A save that would evaluate the rule without a complete local Set Field
+sequence returns error 3. Interactive entry and explicit transactions are
+outside the measured scope.
+[Native comparison](https://github.com/OpenMaker-Dev/openmaker/issues/39#issuecomment-7205073084)
+[Set Field ordering](https://github.com/OpenMaker-Dev/openmaker/issues/39#issuecomment-7209664301)
 
 **A field validated against a related-values list** (one field's values,
 "Include only related values starting from", file-metadata.md 6.4) is
@@ -939,6 +1175,24 @@ checked by the desktop at the commit (`om-provider` `related_lists.rs`).
 - **OpenMaker Server's scripts** refuse with 3 a value the rules check
   against such a list.
 
+For a local normal one-repetition Text field with option word `0` and
+validation word `0x00000100`, an absent list reference (`07`) leaves
+the field and table writable. Browse accepts typed text without a
+membership check, and record writes preserve the field definition.
+The comparison covered this exact combination of validation flags and
+reference storage.
+[Absent-reference comparison](https://github.com/OpenMaker-Dev/openmaker/issues/1136#issuecomment-7214224232)
+
+The measured local scalar Text definition with option word `0` and
+validation word `0x00000104` retains its single-byte list ID reference
+after list deletion. For the tested nonempty typed values, FileMaker
+showed the same dialog as for a nonmember of a working list. OpenMaker
+reports error 506, inferred from the working-list error mapping (s17).
+OpenMaker accepts a typed clear under its ordinary empty-value rule.
+Clearing in FileMaker Browse remains unmeasured. A script whose write
+skips the membership check can still save or clear the value.
+[Dangling-reference comparison](https://github.com/OpenMaker-Dev/openmaker/issues/1136#issuecomment-7214224232)
+
 **A field validated against a value list the rules cannot check yet**
 (another file's, a calculation, or a second field) leaves the table
 writable.
@@ -1010,10 +1264,48 @@ record's place in what the rules read:
 - **Hosted files** take the same answer, an inference (parity-unverified).
 - **Routed writes:** a portal row of another file's table carries the
   calling window's number to that file.
-- The number is also unavailable for a portal that sorts or filters, the
-  desktop's New Record command, and edits of stored records.
+- A stored Number calculation consisting of `Get ( RecordNumber )` can
+  use the position from ordinary New Record in a local window, including
+  when earlier rows are omitted. An unsorted set appends the row. A sorted
+  set inserts it immediately after the current row when that row is known.
+  Unrelated edits and later re-sorting leave its stored value alone.
+  Automatic re-sorting after commit is a separate difference.
+  The stored Number calculation (`0x00080000` or value-indexed
+  `0x80080000`) also gets position 1 when local Set Field creates the
+  first match of a direct, unsorted equality relationship from a plain
+  global Text key to a plain stored Text key. The script can read the
+  position and count the new match before Commit. With the value index,
+  an exact Find for the stored position includes the new record.
+  The measured indexed Position case also supports an indexed Text match
+  key with replacing `Get ( UUID )` (`0xa0000088`, no validation).
+  Related creation uses the copied global as the match value. Direct New
+  Record on the related table still evaluates its UUID default.
+  A first-match case with that UUID key also supports the value-indexed Number default
+  `If ( IsEmpty ( Self ) ; 0 ; Self )` (`0x80000008`, no validation).
+  The related draft shows 0 on creation and keeps a nonempty assignment
+  made before or after an intermediate Commit. This also works with the
+  measured indexed Position. Both stored values can be found after
+  reopen through their indexes. With both indexed fields, a replacing
+  UUID key can validate Always, Not empty and Unique with override
+  disabled (`0x0000041c`). The copied value goes through normal write
+  validation and can be distinct plain text.
+  The measured unindexed, replacing
+  `If ( IsEmpty ( Self ) ; 0 ; Self + 1 )` (`0x00000088`, no validation)
+  also starts at 0 in this relationship when there is no stored Position.
+  An assigned 25 shows and stores
+  26, including when the script commits the new match before assigning
+  the Number. The pending read evaluates the proposed value, and Commit
+  uses that same proposal to avoid applying the increment twice.
+  The parent's record is already stored and otherwise unedited. The
+  matching key and position are checked again at save.
+  The same field definition refuses writes
+  on hosted files and routed tables. Duplicate Record, portal creation
+  and other creates without a supported position refuse with 3
+  ([#1011](https://github.com/OpenMaker-Dev/openmaker/issues/1011)).
+- The number is unavailable for a portal that sorts or filters, a sorted
+  desktop window without a known insertion position, and edits of stored records.
 - **Edits that evaluate no such formula are written.** An auto-entered
-  calculation with no field inputs is evaluated only at creation.
+  or stored calculation with no field inputs is evaluated only at creation.
 - **The desktop window gives it in the measured shape only**
   (`begun_record_numbers`, `scripting/host/portals.rs`):
   - one record begun in a creation row, the only record of its table the
@@ -1065,7 +1357,8 @@ related record is locked when the record is saved, not as typing begins
 (FileMaker Pro locks as editing begins, write-path.md 4.1); a record
 another client changed since the window showed it is refused with 306
 (`DataProvider::retain_related_record`; a transaction's lock now checks
-the version the window kept, as an edit outside one does). A number field
+the version the window kept, as an edit outside one does). When the window
+leaves a record, it drops that record's edit baseline. A number field
 stores the text as typed, with
 no parsing, reformatting or conversion, as Set Field stores it (script
 oracle 13.20: `abc` in a number field is stored as typed). Its entry rules
@@ -1075,10 +1368,16 @@ same way is inferred, not measured.
 
 **Related records of another file.** A portal row or related field of a
 table a related file owns, on a layout of the opened file's own table,
-is written by that file (`related_owner.rs`, #1000). So is a script's write
-to such a record from a layout of another file's table, whichever related
-file owns the record ([#43](https://github.com/OpenMaker-Dev/openmaker/issues/43));
-Browse there does not edit them yet:
+is written by that file (`related_owner.rs`, #1000). So is one on a layout
+of another file's table, whichever related file owns the record
+([#43](https://github.com/OpenMaker-Dev/openmaker/issues/43)): Browse
+offers that layout's portals and related fields as on a layout of the
+opened file's table (a table of the opened file by its own rules, another
+file's by its owner's), and their edits and a script's writes go to the
+file that owns each record. Insert into a container of such a related
+record of another file's table can fail there with 3: outside a
+transaction, its preparation plans the window's own record as the opened
+file's ([#957](https://github.com/OpenMaker-Dev/openmaker/issues/957)):
 - **The owner writes.** The opened file's Browse edits, a script's Set
   Field into it (one through a relationship that allows creation creates
   the record, its match fields taking the current record's values) and
@@ -1101,9 +1400,11 @@ Browse there does not edit them yet:
 - **Fields.** Ordinary stored text, number, date, time, timestamp and container
   fields are written. Container acquisitions run on the owning file's library
   under the ordinary save's transaction; reference adjustments route there too.
-  Repetitions remain refused with error 3. A global field is no
-  record's: Set Field into one sets that file's session value ("A related
-  file's globals", below).
+  A script's Set Field writes each repetition, by its cell, as the owner
+  checks it (`check_scalar_cells`); Browse offers only fields of one
+  repetition there ([#951](https://github.com/OpenMaker-Dev/openmaker/issues/951)).
+  A global field is no record's: Set Field into one sets that file's
+  session value ("A related file's globals", below).
 - **Transactions.** Inside the window's commit transaction (or a script's
   Open Transaction), the change is held in the owning file's transaction.
   On the opened file's connection the owning file joins the opened file's
@@ -1179,7 +1480,12 @@ Browse there does not edit them yet:
     New Record and Duplicate Record are the exception: they run their
     steps, which run on top of the paused script, so the record (and a
     duplicate's container references) is held in the transaction as a
-    script's is. Whether FileMaker holds them so is #411's question.
+    script's is. So is a save of the user's edits to a related record there
+    (a portal row, a related field), as a portal row's of another file's
+    table on a layout of the opened file's table is: the window commits
+    related records through the script write path, and the record's own
+    edits saved with them go along, where a save of those alone is refused.
+    Whether FileMaker holds them so is #411's question.
 - **The window's commit of a record across files** (#1006; it begins with
   `DataProvider::begin_record_commit`, a script's Open Transaction with
   `begin_transaction`). It is saved file by file, related files first and
@@ -1698,7 +2004,7 @@ which OpenMaker Server's scripts share) and the client's finds, joins and
 unique scans read those repetitions as empty, never as the cell the key
 would wrap around to. This is OpenMaker's choice; FileMaker's behaviour is
 unmeasured.
-Auto-enter lookups are performed in one form only: the
+Auto-enter lookups are performed for exact matches using the
 exact-match form FileMaker Pro 26.0.3 was seen to save and run
 (auto-entry.md, Lookups; schema-path.md 5.5), with any padding in its key
 buffers: as FileMaker Pro 26 writes it, as the Assets starter solution
@@ -1708,20 +2014,43 @@ FileMaker Server hosts holds (#993). Its option bytes, and the `01` before
 the starting occurrence, must be as FileMaker Pro writes them. It holds:
 - "if no exact match: do not copy", with "don't copy contents if empty"
   on or off;
-- a stored text, number or date field of one repetition with no other
-  auto-entry, copying a stored text, number or date value of one
-  repetition (a data field or a stored calculation), a date field only
-  from a date: the related value's stored text as it is, as FileMaker
-  Server's engine copies it (auto-entry.md, Lookups, battery s43). These
+- "if no exact match: use" for a Text target, with either empty-copy
+  setting. The stored constant is copied on a miss. A blank fallback
+  (member `0b` absent) clears the target on a miss. If the relationship
+  finds an empty related value, the empty-copy setting decides whether
+  to clear or preserve the target. FileMaker Pro's local Text case was
+  measured ([results](https://github.com/OpenMaker-Dev/openmaker/issues/1020#issuecomment-7185793871)).
+  Its immediate Set Field timing is still outside the commit-time
+  lookup path, and hosted fallback behavior is unmeasured. A fallback
+  with a replacing auto-entered `Get ( UUID )` match key refuses with 3;
+- a stored Text or Number field of one repetition with no other
+  auto-entry, copying a single-repetition stored Text, Number or Date
+  value (a data field or a stored calculation), or a stored Date copying
+  a stored Date under the same conditions. They retain the stored text,
+  as FileMaker Server did in battery s43 (auto-entry.md, Lookups). These
   are the types both hosts read with their stored text. A related date
   field holding text that is no date refuses the write with error 3 (the
   desktop reads it as text, OpenMaker Server's scripts as `?`; FileMaker
   copies the text). Times and timestamps lose their stored text when read
   (`01:02:03.500` reads as `1:02:03.5`), and a date field holding other
   text reads as text in calculations where FileMaker reads an invalid
-  date (`+ 1` gives 1/1/0001), so lookups of times and timestamps and of
-  text or numbers into a date field keep the table read-only ([#235](https://github.com/OpenMaker-Dev/openmaker/issues/235),
+  date (`+ 1` gives 1/1/0001). Lookups of times and timestamps and of
+  numbers into a date field keep the table read-only. Text into Date
+  also keeps it read-only outside the local case below ([#235](https://github.com/OpenMaker-Dev/openmaker/issues/235),
   [#236](https://github.com/OpenMaker-Dev/openmaker/issues/236));
+- a local English MDY, value-indexed Date field (`0x80000400`, no
+  validation, one repetition) copying plain Text through one unsorted
+  equality on ordinary Text keys. Mode 0 keeps the prior date for an
+  empty source or a miss. Valid input has one or two ASCII digits each
+  for month and day, followed by a two- or four-digit year, with slash
+  separators. OpenMaker uses its Date parser to expand short years.
+  The native pivot is unmeasured. Invalid digit-free printable ASCII
+  text is kept and indexed under the invalid-date key. If a stored
+  calculation, auto-entry or calculation validation reads the target,
+  an invalid copy returns error 3 before saving the record. Other
+  input forms return error 3. The result is available at Commit.
+  [Native comparison](https://github.com/OpenMaker-Dev/openmaker/issues/1207#issuecomment-7214621999),
+  [field-exit and Set Field timing](https://github.com/OpenMaker-Dev/openmaker/issues/1212);
 - a field of another table of the same file, through one relationship
   whose predicates are all `=` on stored text match fields, unsorted or
   sorted only by the related table's own data fields and stored
@@ -1729,9 +2058,10 @@ the starting occurrence, must be as FileMaker Pro writes them. It holds:
   in Japanese.
   The record's match fields may be supported stored Text calculations
   of one repetition, nonglobal, with complete dependencies (#1194), plain
-  fields without auto-entry, or keys whose only auto-entry is
-  `Get ( UUID )` (#657). Unstored/global keys, unsupported or unavailable
-  dependencies and dependency cycles remain refused.
+  fields without auto-entry, or ordinary Text keys with a supported
+  calculated auto-enter. A calculated auto-enter key can read the same row.
+  Unstored/global keys, unsupported or unavailable dependencies and
+  dependency cycles remain refused.
 
 How OpenMaker performs it:
 - A write that sets a match field, also to the value it had, reads the
@@ -1753,6 +2083,15 @@ How OpenMaker performs it:
   behavior, general related calculations, same-value input writes, or
   `0xa0000000` all-empty behavior. Same-value input relookup remains
   inference, as does extending the native result to those conditions.
+- When auto-entry changes a Text key, OpenMaker reads the lookup with that
+  final key. An input edit that retains the key under "Do not replace
+  existing value" also retains the prior looked-up value. FileMaker Pro
+  exposes those changes at New Record and Set Field, and OpenMaker uses
+  the commit-time lookup path. A same-value write to the input of an
+  auto-entered key does not rerun its lookup. OpenMaker refuses Relookup
+  Field Contents through that input with error 3. FileMaker has not been
+  measured for these two cases.
+  [Native measurement](https://github.com/OpenMaker-Dev/openmaker/issues/1036#issuecomment-7185794524).
 - A write that sets the lookup field itself keeps that value. Which came
   last is not known; this is OpenMaker's choice.
 - A write that fires a lookup it could not read is refused with error 3.
@@ -1776,7 +2115,7 @@ How OpenMaker performs it:
   unsorted relationship is unmeasured.
 
 Any other lookup keeps its table read-only:
-- the next lower or higher value (#146), or a constant;
+- the next lower or higher value (#146), or a fallback into another field type;
 - any other unknown byte of the definition, or a mix of the two stored
   forms;
 - several relationships;
@@ -1915,9 +2254,39 @@ application creation plan.
     the self-join, and the commit refuses that read with 3. An empty
     match key is still answered as above.
     [#297](https://github.com/OpenMaker-Dev/openmaker/issues/297)
-  - **What is unmeasured:** sorted or non-equality joins with matches,
-    stored and validation formulas, portal rows made in one commit, and
-    the original solution's context.
+  - **An unsorted group join with unequal row keys** supports direct
+    first-related field reads in do-not-replace auto-entry at commit. The
+    predicates compare two Text fields with themselves across occurrences
+    of the same table, one with equality and the other with inequality.
+    On a local file, creation may leave the group key empty. An
+    existing record may join a group when one field-setting step assigns
+    its previously empty group key and the written and stored row keys
+    are single-line. Both versions of the row must be excluded by the
+    relationship's comparison. FileMaker enters the result at Set Field.
+    OpenMaker stores it at commit for this sequence. A later input edit
+    or clearing the key before commit could otherwise store a different
+    value, so those sequences return error 3. Hosted and routed writes
+    using the grouped self-join return 3.
+    [Native measurements](https://github.com/OpenMaker-Dev/openmaker/issues/297#issuecomment-7184309703).
+    This join also supports the replacing Number formula
+    `If ( Peer::Primary = 1 ; 0 ; 1 )` with a replacing UUID row key on
+    the same table. Ordinary New Record in an unsorted local found set
+    shows `1` before the group is assigned. After Set Field assigns the
+    group, a script calculation reads the recomputed result before
+    commit. Commit stores the result for the final group and row key. A single
+    field-setting step can assign an existing record's nonempty group
+    again or move it to another group. An unrelated field edit keeps the
+    stored result. OpenMaker computes the exact single-field assignment
+    for script reads before commit and evaluates it again at commit.
+    Where the pending assignment falls outside that supported sequence,
+    the affected result returns calculation error 3 instead of a stale value.
+    Explicit edits of the result or the stored row key and clearing the
+    group are refused. Hosted, routed, and other creation paths are
+    refused before record creation or serial reservation.
+    [Replacing native measurements](https://github.com/OpenMaker-Dev/openmaker/issues/297#issuecomment-7191674029).
+  - **What is unmeasured:** sorted and other non-equality joins with
+    matches, stored and validation formulas, and portal rows made in one
+    commit.
   - **Its stored row is never read as a related record.** Every write names
     its record (`rules::Written`): new, as reserved by New Record, or
     stored. The stored row holds the values the write replaces.
