@@ -1287,9 +1287,8 @@ impl Uses {
 /// The script host capabilities the desktop host (`WorkerHost`) leaves to
 /// the runtime's default, error 3 "Command is unavailable". [`Desktop::read`]
 /// checks this list against the sources it was built from.
-const PROBED: [&str; 16] = [
+const PROBED: [&str; 15] = [
     "undo_redo",
-    "save_a_copy_as",
     "set_multi_user",
     "set_use_system_formats",
     "get_folder_path",
@@ -1492,10 +1491,9 @@ fn methods(block: &str) -> Vec<(String, &str)> {
 }
 
 /// A script host with only the capabilities in [`PROBED`], each recording
-/// that a step reached it; `other_step`; and `open_menu_item` and
-/// `show_hide`, which the desktop host has for some steps only: they refuse
-/// the steps it refuses, by its own decision. Everything else is the
-/// runtime's default.
+/// that a step reached it. It also checks `other_step` and the partial
+/// implementations of `open_menu_item`, `show_hide` and `save_a_copy_as`.
+/// Everything else is the runtime's default.
 struct Probe {
     calc: om_data::calc::eval::NullHost,
     /// The script a script step is probed in.
@@ -1585,8 +1583,14 @@ impl Dialogs for Probe {
     }
 }
 impl Files for Probe {
-    fn save_a_copy_as(&mut self, _paths: &[String], _kind: u16, _create: bool) -> HostResult {
-        self.reach("save_a_copy_as")
+    fn save_a_copy_as(&mut self, _paths: &[String], kind: u16, _create: bool) -> HostResult {
+        use om_data::CopyKind;
+        // The bare step retains its copy kind but has no path. Only the
+        // kind tells us about host support in both probes.
+        match CopyKind::of_step(kind) {
+            Some(CopyKind::Copy | CopyKind::Compacted) => Ok(()),
+            _ => self.refuse("save_a_copy_as"),
+        }
     }
     fn set_multi_user(&mut self, _choice: u16) -> HostResult {
         self.reach("set_multi_user")
