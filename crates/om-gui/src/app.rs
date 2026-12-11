@@ -2645,7 +2645,7 @@ impl OpenMakerApp {
                     }
             });
             if let Some((field, _)) = &left {
-                self.restore_text_default_on_field_exit(&ctx, field);
+                self.apply_auto_entry_on_field_exit(&ctx, field);
             }
             // The click that left the field: a menu command's, a button's,
             // else the layout background's, which commits the record
@@ -5451,6 +5451,9 @@ impl OpenMakerApp {
             Action::SetMode(mode) => {
                 if self.w.session.is_some() && mode != self.w.mode {
                     self.w.layout_workspace.clear_history();
+                    if self.w.mode == Mode::Layout {
+                        self.w.layout_workspace.dismiss_deselected_popovers();
+                    }
                     self.w.document.cancel_pending_focus();
                     if mode == Mode::Preview {
                         if let Some(session) = &mut self.w.session {

@@ -1167,17 +1167,31 @@ Nothing of its write side is built.
   further to say), and subtrees built with exactly as many places as
   they hold, so that a limit counts them as it counts the file engine's
   tree of the same file (`om_hbam::tree::memory` counts capacity). A
-  listing or walk that meets a read that fails, at any step of a page,
-  the look-ahead past a full page included, fails the call, and what the
-  page had gathered is not given: a fault of order (an item that would
-  go back, in a stored tree whose pages disagree) is not met again by a
-  later seek, so a page that gave what came before it could end the read
-  without what follows the fault
+  listing or walk that meets a read that fails at any step of a page
+  fails the call, and what the page had gathered is not given: a fault
+  of order (an item that would go back, or a leaf whose keys lie outside
+  the range its separators give it, in a stored tree whose pages
+  disagree) is not met again by a later seek, so a page that gave what
+  came before it could end the read without what follows the fault
   ([#998](https://github.com/OpenMaker-Dev/openmaker/issues/998),
-  [#1149](https://github.com/OpenMaker-Dev/openmaker/issues/1149)). That
-  an item which merely cannot be read also fails the items before it in
-  its page is [#1200](https://github.com/OpenMaker-Dev/openmaker/issues/1200).
-  Its version is the index of the
+  [#1149](https://github.com/OpenMaker-Dev/openmaker/issues/1149),
+  [#1180](https://github.com/OpenMaker-Dev/openmaker/issues/1180)). The
+  look past a full page of children or subtrees, which asks only whether
+  more follow, fails for the child it looks at and not for those before
+  it ([#1200](https://github.com/OpenMaker-Dev/openmaker/issues/1200)).
+  It is the seek the next child's read starts with, and reads no value
+  (`tree::Children::more`), so a value that cannot be read fails the
+  page that gives its child. When that seek cannot read a page (one the
+  store does not have or could not read, one damaged, or not the page and
+  version its parent names; one the range check of a leaf it enters
+  reads among them), the page gives its children and says more
+  follow: the next call starts with the same seek, whose choices are
+  those of a descent from the root wherever it starts, and reads that
+  page again before it gives anything: it fails there, or, after a read
+  that failed once and not again, reads on to that child. A fault of
+  order, or of any other of the tree's own checks (a malformed page), met
+  by the look still fails the call. A walk in pages looks past nothing: a
+  full page says more may follow. Its version is the index of the
   last entry that changed the tree, its root page's stamp, read when the
   view is made; `changed_since` is the tree's own
   ([server-storage-format.md](server-storage-format.md) 2.8). The `View`
@@ -3114,6 +3128,47 @@ download is encoded once per version.
 Long reads hold their view: an export, a backup, a paged download, a
 large find or a SQL query sees one version while writes go on.
 
+A view's pages are checked one by one when they are read (section 6.4),
+and a page file can come from outside this process: a restored backup, a
+copied store, a file made to look valid. So the tree's reads also hold
+the pages to what the writer keeps across them, as far as a read reaches
+([server-storage-format.md](server-storage-format.md) 2.6): every leaf a
+read enters lies in the range its ancestors' separators give it, at every
+level (its first key at or above the separator before it, its last below
+the one after it), and a read's items only move on. A read gives the
+items it reaches in key order, from such leaves, or fails as malformed;
+a listing or a walk in pages ends on any tree, and never ends early
+without an error because the first or the last key of a leaf lies
+outside the leaf's range
+([#998](https://github.com/OpenMaker-Dev/openmaker/issues/998),
+[#1149](https://github.com/OpenMaker-Dev/openmaker/issues/1149),
+[#1180](https://github.com/OpenMaker-Dev/openmaker/issues/1180)). The
+check costs at most two key comparisons a level for each leaf a read
+enters, and nothing while it stays in one; where a key and a separator
+agree in the bytes their pages hold it reads their overflow pages, of
+keys the read may not return, and a page that cannot be read there
+fails the read (a paged read's look past a full page leaves it to its
+next call, as section 5 says). Listing a million records makes 242,841
+more comparisons, 1.6% of 15.2 million, in no more time than the spread
+of the runs. Among keys longer than 1,024 bytes that begin alike, where
+the check reads those overflow pages, a read of one key reads 1.5 to
+1.6 times the pages in about twice the time, and a read of a short key
+that lies between such keys, which read no overflow page before, takes
+19 times as long
+([store-engine-file.md](performance/store-engine-file.md),
+[#1237](https://github.com/OpenMaker-Dev/openmaker/issues/1237)). It does not
+make a damaged tree whole: a lookup routed past a misplaced key, and a
+read that never
+enters its leaf, answer that it is absent; within a leaf whose bytes
+cannot prove its keys in order only its first and last key are held to
+the range, and a key between them that lies past it can still end a
+listing or a walk in pages without the keys after it, those of the
+leaves that follow included
+([#1228](https://github.com/OpenMaker-Dev/openmaker/issues/1228));
+and only a check of the whole tree (section 6.12) finds every key where
+a search will find it
+([#1181](https://github.com/OpenMaker-Dev/openmaker/issues/1181)).
+
 ### 6.7 Checkpoints, space and recovery
 
 A **checkpoint** writes the pages of the published state that are not on
@@ -3767,12 +3822,31 @@ Beyond the rules above, these are OpenMaker's own choices:
   steps down at the first tick at which it has not heard from a majority
   within an election timeout, each follower's last answer timed on its
   own; a new leader takes every follower as heard when it begins.
-- What timing elections need: a pre-vote's round trip (the ask delivered,
-  answered and the answer delivered) must take no more ticks than the
-  timeout drawn when it was asked, and a vote's round trip, which includes
-  the voter's flush of its term and vote, fewer ticks than the timeout
-  drawn when the member stood (the tick at which it stands counts). The
-  shortest timeout is the configured election timeout, so it must be set
+- What timing elections need. A round trip is the ask delivered,
+  answered and the answer delivered, for the vote with the voter's flush
+  of its term and vote; a timeout is counted from when it was drawn, for
+  the pre-vote the tick on which the member asked, for the vote when it
+  stood.
+  - The vote: a candidate leads only if the votes of a quorum are
+    processed before the tick on which its timeout falls due. On that
+    tick it turns to a new pre-vote, and votes processed after it are
+    lost. Winning needs the vote's round trip to take fewer ticks than
+    that timeout.
+  - The pre-vote: an attempt ends on the tick its timeout falls due, when
+    the member asks again for the same round and forgets the grants it
+    had. Grants of a quorum processed before that tick make it stand
+    within the attempt, which a round trip of fewer ticks than the
+    timeout gives. Grants processed after it count toward the new
+    attempt, with the answers to its own asks: a quorum of grants all
+    processed after the tick still makes it stand, and one split across
+    the tick does not (five members, a timeout of 4: both grants
+    processed after the fourth tick, it stands; one after the third and
+    one after the fourth, it does not). So the bound is what one attempt
+    needs to finish within its own timeout; a pre-vote whose round trip
+    is longer may still stand on a later attempt, depending on how its
+    grants fall across the ticks.
+
+  The shortest timeout is the configured election timeout, so it must be set
   well above the slowest round trip; when it is not, members time out
   before their answers arrive and no leader may ever be elected, though
   every message arrives. (Before round 5 the vote shared the pre-vote's timeout, and
@@ -5106,17 +5180,35 @@ The progress check needs writes while the network is healthy: in a calm
 phase the client writes only now and then, and the settle phase below
 writes nothing, so a follower left behind only while writes go on would
 not show. After the faults stop, every run therefore has a steady phase:
-every member starts, the leader in office stops and starts again, and
-until a new leader is in office every message takes the same number of
-ticks, as long as it may be for a vote's round trip to take fewer ticks than the
-shortest timeout (half the timeout, less half a tick, rounded down: 1, 4
-and 7 ticks for timeouts of 4, 10 and 16). Each steady phase thus judges
-an election near the limit of the timing section 7.1 states, and checks
-that no candidate's timer runs out while the answers to its vote are on
-their way, which that timing rules out. (With a timeout of 4 no whole
-number of ticks separates one round trip from two, so there a member
-that does not restart its timer on standing is caught only by the fixed
-test below.) Then
+every member starts, every member that believes it leads stops and
+starts again (a deposed leader that has not heard yet too), and until a
+leader is in office whose whole campaign, pre-vote and vote, ran after
+that, every message takes the same number of ticks, as long as it may be
+for a vote's round trip to take fewer ticks than the shortest timeout
+(half the timeout, less half a tick, rounded down: 1, 4 and 7 ticks for
+timeouts of 4, 10 and 16). The simulator marks each message sent under
+that timing, an answer to a vote or pre-vote request only when the
+request went under it too. A leader ends the opening election only if
+it stood on pre-vote grants that were all marked. One whose campaign
+counted anything of the faults' network (votes asked before the phase,
+or a pre-vote grant asked or answered before it, which a pre-vote asked
+again for the same round still counts) stops and starts again, and the
+election goes on. Each steady phase thus judges an election near the
+limit of the timing section 7.1 states, and checks that no candidate's
+timer runs out while a marked grant of its vote is on its way, which
+that timing rules out: the grant arrives two delays after its candidate
+stood, fewer ticks than any timeout. The check goes on after the
+opening election has ended, for a candidate that lost the race while
+such a grant was on its way. A request or an answer sent outside that
+timing, before the phase or after its opening election, is not judged.
+At a timeout of 4 the delay is one
+tick: one round trip takes two ticks, the pre-vote's and the vote's
+together four, so a member that does not restart its timer on standing
+has its votes processed after the tick a timeout drawn at 4 falls due,
+and the seeded runs find it there too: of 240 seeds with that plant, 126
+fail, all by this timing check, 48 of the 142 schedules with a timeout
+of 4, 36 of 52 with 10 and 42 of 46 with 16. The fixed test below holds it on a
+network that delays every message two ticks. Then
 the client writes on every tick for twenty election timeouts (after five
 more for the member with a smaller largest entry, which then starts
 again with the cluster's), on a network that drops nothing and delays
@@ -5127,9 +5219,10 @@ a leader: a leader of the highest term any member has must be in office
 within an election's bound of the phase's start and of any leader's fall
 (the election check). The bound is eight attempts, each a timeout running
 out (at most twice the election timeout less a tick) and two round trips,
-the pre-vote's and the vote's, of at most twice the phase's largest
-delay, two ticks. Randomized timeouts make split votes rare but not
-impossible, which the attempts allow for; the longest time without a
+the pre-vote's and the vote's, each of at most twice the larger of the
+opening election's delay and the phase's later largest delay, two ticks:
+120, 280 and 472 ticks for timeouts of 4, 10 and 16. Randomized
+timeouts make split votes rare but not impossible, which the attempts allow for; the longest time without a
 leader the runs measure, in attempts, is given with them. At the phase's close the writes go on until every member has
 its verdict under a leader in office: a target reached, or the disks
 confirming it behind or blocked (a target dropped because the leader
@@ -5225,8 +5318,19 @@ size refusal counted only for an entry carried and not acknowledged, a
 blocked follower that starts again with the cluster's limit and catches
 up, elections on a network that delivers every message two ticks late
 (a leader within 100 ticks; with the timer not restarted on standing,
-none in 400), and the checker's own hand-built cases for the commit
-record, an acknowledgement at the base and an unconfirmed report of
+none in 400), the timing rule of section 7.1 at its boundary (five
+members, a timeout of 4, one tick a leg, answers on either side of the
+tick the timeout falls due), a steady phase opening while a deposed
+leader still believes it leads, while a campaign is under way, and with
+a pre-vote's grants from before it due when it opens or after the
+member asked again for the same round (each time a new election runs
+under the phase's timing), a vote asked just before the phase whose
+grant comes back after its candidate's timer ran out (not judged, and
+every check holds), two candidates of one term in the opening election
+where the first wins and the other's timer runs out with a grant on its
+way (caught with the timer not restarted on standing; without that
+plant every check holds), and the checker's own hand-built
+cases for the commit record, an acknowledgement at the base and an unconfirmed report of
 behind. Checks 1, 2, 5 to 9, 12 and 13,
 and check 10's repair, are not run on a cluster yet.
 

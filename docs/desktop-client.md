@@ -834,8 +834,9 @@ Browse shows no authoring part tabs or object kind captions.
   as above.
 - An interactive container's audio and video play on the current record
   in Form or List view outside portal rows. Playback uses the native web
-  viewer in builds with `web-viewer` (WebKitGTK on Linux/X11, including
-  XWayland, or WKWebView on macOS). The audio or video is copied to a
+  viewer in builds with `web-viewer` (WebKitGTK on Linux, painted by the
+  app on a Wayland session and in a child window on X11, or WKWebView on
+  macOS). The audio or video is copied to a
   folder only its user may read and removed with the window. The player
   starts automatically when the container's "Start playback
   automatically" bit is set (`0x0200`, `GraphicFormat::autoplay`,
@@ -2192,9 +2193,16 @@ markers and fields show their design names. The editor draws this artwork
 without evaluating record calculations or running document actions. If an icon
 cannot be resolved, a labeled button keeps its full-width label and an
 image-only button uses the canvas's outline and caption.
+Saved web viewers show a centered OpenMaker globe and their stored address
+expression in the upper left. Layout mode never loads a page. The caption
+uses the file's names when available and is clipped to the first line of a
+multiline expression. If the formatted expression is missing, unreadable,
+over 64 KiB or needs names from an unavailable schema, the caption says
+Web Viewer.
+The glyph, sizing rule and clipping are OpenMaker's choices
+([FileMaker comparison](re/client-ui.md#web-viewer-artwork-in-layout-mode)).
 Unsupported objects and geometry-only providers still use outlines and
-captions. Design-time web viewer placeholders are tracked
-in [#1019](https://github.com/OpenMaker-Dev/openmaker/issues/1019).
+captions.
 The scrollable canvas, part tabs, objects and selection handles scale
 together. Placement, movement, resizing and the Inspector use the original
 layout points at every zoom. The toolbar, Objects pane and Inspector keep
@@ -2210,9 +2218,13 @@ outlines ([client-ui.md](re/client-ui.md#artwork-and-boundaries)).
 Closed popovers and their contents are hidden from the canvas. Selecting
 a popover or one of its objects from Objects previews the styled surface
 and contents above the stored layout objects, at their saved positions.
-The preview takes input above those objects and ends with its selection.
-Field drafts keep their editing layer. FileMaker Pro 26.1.1 opens a popover
-and selects its child when the child is clicked in Objects. Direct opening
+The preview takes input above those objects. In FileMaker Pro 26.1.1, one
+click on blank canvas space cleared selection and left the popover visible.
+OpenMaker keeps the preview visible through further blank clicks and
+dismisses it when you select an object outside the popover, change tools, or
+leave Layout mode. Those choices were not measured in FileMaker.
+Field drafts keep their editing layer. FileMaker Pro opens a popover and
+selects its child when you click that child in Objects. Direct opening
 and dismissal controls, the title and pointer, and FileMaker's
 open-position behavior remain unavailable
 ([#1019](https://github.com/OpenMaker-Dev/openmaker/issues/1019)).
@@ -2445,7 +2457,9 @@ operation `om-author`'s `place_web_viewer` uses ([authoring](authoring.md),
   field names read as the layout's occurrence's and stored qualified. A
   calculation that does not compile shows FileMaker's message for its
   error under the options. OK is disabled for an option combination
-  FileMaker Pro was not seen to store, with a note saying so. Cancel drops
+  FileMaker Pro was not seen to store, with a note saying so; the ones it
+  stored are listed in [authoring](authoring.md), "Web viewers on
+  layouts". Cancel drops
   a viewer not set up yet; a double click on the new viewer opens the
   dialog again.
 - **Save Layout** places it as it places a new portal, with the layout's
@@ -2640,7 +2654,10 @@ when the object has no name. Renaming and object tooltips are unavailable
 ([#887](https://github.com/OpenMaker-Dev/openmaker/issues/887)). The
 Autosizing section lists the selected object's stored edge anchors as
 read-only. The list shows the saved flags before constraints from enclosing
-objects. Changing anchors is unavailable
+objects. In FileMaker Pro 26.1.1, the Inspector still showed a grouped
+child's saved Right anchor after reopening, while the group had only Left
+and Top. The child's effective resizing in Browse was not measured.
+Changing anchors is unavailable
 ([#888](https://github.com/OpenMaker-Dev/openmaker/issues/888)). Data
 Formatting shows OpenMaker's read-only summary of the decoded number,
 date, time or graphic format for

@@ -33,7 +33,7 @@
 //! - On Linux it all runs with `WAYLAND_DISPLAY` set, as in a Wayland
 //!   session, so `om_gui::native_options` must choose winit's X11 backend.
 //!
-//! `xvfb-run -a cargo test -p om-gui --features web-viewer --test
+//! `tools/xvfb-run.sh cargo test -p om-gui --features web-viewer --test
 //! web_viewer_native` on Linux, skipped without a display;
 //! `cargo test -p om-gui --features web-viewer --test web_viewer_native` on
 //! macOS, which opens a window.
@@ -615,7 +615,7 @@ mod native {
         /// Connect to the X server; `None` without a display.
         pub fn start() -> Option<Self> {
             if std::env::var_os("DISPLAY").is_none() {
-                println!("skipped: no X display (run under xvfb-run)");
+                println!("skipped: no X display (run under tools/xvfb-run.sh)");
                 return None;
             }
             // A Wayland session's environment, with a socket that does
@@ -623,6 +623,9 @@ mod native {
             // fail, so the app's own options must put its windows on X11
             // (XWayland in a real session).
             std::env::set_var("WAYLAND_DISPLAY", "openmaker-test-no-such-wayland");
+            // There the Wayland backend is the default: this test is the
+            // X11 backend's, which the variable chooses.
+            std::env::set_var("OPENMAKER_WEB_VIEWER_BACKEND", "x11");
             let (x11, screen) = x11rb::connect(None).expect("X display");
             let root = x11.setup().roots[screen].root;
             Some(Native { x11, root })

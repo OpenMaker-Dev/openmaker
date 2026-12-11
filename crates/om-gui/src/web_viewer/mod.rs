@@ -17,11 +17,12 @@
 //! a new one, and a callback runs a script of the view's own file only.
 //!
 //! Native views come from a [`Backend`]: with the `web-viewer` feature,
-//! WebKitGTK on Linux and WKWebView on macOS. On Linux the views are X11
-//! child windows of the app's windows (`gtk.rs`), or, with
-//! `OPENMAKER_WEB_VIEWER_BACKEND=wayland`, pages drawn by a process of their
-//! own that Browse paints as textures in native Wayland windows
-//! (`wayland.rs`, [`composited`]). Without a backend, web viewers show a note
+//! WebKitGTK on Linux and WKWebView on macOS. On Linux, on a Wayland
+//! session, the pages are drawn by a process of their own and Browse paints
+//! them as textures in native Wayland windows (`wayland.rs`,
+//! [`composited`]); on an X11 session, or with
+//! `OPENMAKER_WEB_VIEWER_BACKEND=x11`, the views are X11 child windows of
+//! the app's windows (`gtk.rs`). Without a backend, web viewers show a note
 //! and the script steps fail instead of reporting success.
 
 #[cfg(all(feature = "web-viewer", target_os = "macos"))]
@@ -30,6 +31,7 @@ mod appkit;
 mod gtk;
 #[cfg(all(feature = "web-viewer", target_os = "linux"))]
 pub(crate) mod host;
+pub(crate) mod keys;
 mod viewports;
 #[cfg(all(feature = "web-viewer", target_os = "linux"))]
 mod wayland;
@@ -137,10 +139,14 @@ pub(crate) struct Placement {
     pub input: Vec<PageInput>,
     /// The pointer is over the page, and nothing egui draws covers it there.
     pub hovered: bool,
+    /// The egui id of the page's area ([`composited`] views): a press on
+    /// it gives it egui's focus at once.
+    pub focus: Option<egui::Id>,
 }
 
-/// Pointer input for a page, at points from its top left corner.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// Input for a page: the pointer's, at points from its top left corner,
+/// and, while it has the keyboard, keys and an input method's text.
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum PageInput {
     Move {
         x: f32,
@@ -162,6 +168,28 @@ pub(crate) enum PageInput {
         dy: f32,
     },
     Leave,
+    /// A key, as its Linux input event code, with the modifier keys held
+    /// (codes too) as it went down or up.
+    Key {
+        code: u32,
+        pressed: bool,
+        held: Vec<u32>,
+    },
+    /// The text an input method is composing, shown in the page as it would
+    /// be (empty: none).
+    Preedit(String),
+    /// The text an input method finished.
+    Commit(String),
+    /// The app's window lost the keyboard: every key the page holds goes
+    /// up, since their releases go to another window.
+    Unfocused,
+    /// Paste this text (the app's clipboard's) in the page.
+    Paste(String),
+    /// Copy (or cut, `true`) the page's selection: Ctrl and the key that
+    /// types c (x) in the page's keymap.
+    Edit {
+        cut: bool,
+    },
 }
 
 /// A view's newest picture ([`composited`] backends): `size` pixels of
@@ -172,6 +200,42 @@ pub(crate) struct PageFrame {
     pub rgba: Vec<u8>,
 }
 
+/// The cursor a page asks for where the pointer is, as WebKit's hit test
+/// tells it (a link, editable text, anything else); a page's own CSS
+/// cursors are not known.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) enum PageCursor {
+    #[default]
+    Default,
+    Pointer,
+    Text,
+}
+
+/// A page's pop-up (a menu, a `<select>`'s list, a tooltip): where it lies
+/// from its view's top left corner and its size, in points, and its newest
+/// picture if it has a new one.
+pub(crate) struct PagePopup {
+    pub id: u32,
+    pub view: u64,
+    pub at: [i32; 2],
+    pub extent: [i32; 2],
+    pub frame: Option<PageFrame>,
+}
+
+/// The most pop-ups the app shows at once, and the most bytes their
+/// textures hold together: a host that opens more, or larger, gets the
+/// rest left out, not the app's memory.
+const MAX_POPUPS: usize = 8;
+const MAX_POPUP_BYTES: usize = 64 * 1024 * 1024;
+
+/// A pop-up the app shows, over everything in its view's window.
+struct Popup {
+    view: u64,
+    at: [i32; 2],
+    extent: [i32; 2],
+    texture: Option<egui::TextureHandle>,
+}
+
 /// A page Browse paints in the window being drawn: its object, its List
 /// row's record, and its newest frame.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -179,25 +243,47 @@ pub(crate) struct PageTexture {
     pub object: u64,
     pub record: Option<i64>,
     pub texture: egui::TextureId,
+    /// Where the page's text caret is, in the page's points, when it has
+    /// told: the input method's window goes beside it.
+    pub caret: Option<egui::Rect>,
+    /// It has the keyboard ([`WebViewers::take_keys`]).
+    pub keyboard: bool,
+    /// The cursor it asks for where the pointer is.
+    pub cursor: PageCursor,
 }
 
 /// Whether pages are textures Browse paints (the Wayland backend) rather
-/// than native views over the window: decided once, from the environment
-/// (`OPENMAKER_WEB_VIEWER_BACKEND=wayland`, on Linux with the `web-viewer`
-/// feature).
+/// than native views over the window, on Linux with the `web-viewer`
+/// feature: decided once, from the environment, before the windows' own
+/// backend is chosen (`native_options`), so that both agree. On a Wayland
+/// session that answers, with a page host that can be run, yes;
+/// `OPENMAKER_WEB_VIEWER_BACKEND` chooses otherwise (`x11` for the X11
+/// backend, through XWayland on a Wayland session; `wayland` anywhere).
 pub(crate) fn composited() -> bool {
     #[cfg(all(feature = "web-viewer", target_os = "linux"))]
     {
         static COMPOSITED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *COMPOSITED.get_or_init(|| {
-            std::env::var("OPENMAKER_WEB_VIEWER_BACKEND").as_deref() == Ok("wayland")
-        })
+        *COMPOSITED.get_or_init(
+            || match std::env::var("OPENMAKER_WEB_VIEWER_BACKEND").as_deref() {
+                Ok("wayland") => true,
+                Ok("x11") => false,
+                _ => wayland::session_answers() && wayland::host_available(),
+            },
+        )
     }
     #[cfg(not(all(feature = "web-viewer", target_os = "linux")))]
     {
         false
     }
 }
+
+/// The keys a page with the keyboard keeps from egui's focus moves.
+pub(crate) const PAGE_KEYS: egui::EventFilter = egui::EventFilter {
+    tab: true,
+    horizontal_arrows: true,
+    vertical_arrows: true,
+    escape: true,
+};
 
 /// Whether this build has a native backend for its platform.
 const NATIVE: bool = cfg!(all(
@@ -356,6 +442,11 @@ pub(crate) enum Event {
         call: u64,
         result: String,
     },
+    /// What the pointer is over in the page asks for this cursor.
+    Cursor {
+        view: u64,
+        cursor: PageCursor,
+    },
     /// The page posted a message through its bridge.
     Message {
         view: u64,
@@ -392,6 +483,22 @@ pub(crate) trait Backend {
     fn frames(&mut self) -> Vec<PageFrame> {
         Vec::new()
     }
+    /// Where a view's text caret is, in its points, if it said
+    /// ([`composited`] backends).
+    fn caret(&self, _view: u64) -> Option<egui::Rect> {
+        None
+    }
+    /// The text a page copied since the last time, for the app's clipboard
+    /// ([`composited`] backends).
+    fn copied(&mut self) -> Option<String> {
+        None
+    }
+    /// The pages' pop-ups there are now ([`composited`] backends).
+    fn popups(&mut self) -> Vec<PagePopup> {
+        Vec::new()
+    }
+    /// Pointer input over pop-up `popup` ([`composited`] backends).
+    fn popup_input(&mut self, _popup: u32, _input: PageInput) {}
     /// The end of the app's frame, with the root viewport's window: a
     /// backend whose views must be made on the main thread, with a window
     /// to make them in, applies its commands now.
@@ -484,6 +591,10 @@ struct View {
     current: bool,
     /// The native window the view is a child of.
     parent: NativeParent,
+    /// Its object's rectangle in the window, in points, as last painted.
+    rect: egui::Rect,
+    /// The cursor its page asks for where the pointer is.
+    cursor: PageCursor,
     seen: bool,
 }
 
@@ -566,6 +677,20 @@ pub(crate) struct WebViewers {
     textures: std::collections::HashMap<u64, egui::TextureHandle>,
     /// The window and view the pointer was over last.
     hovered: Option<(u32, u64)>,
+    /// The window and view whose painted page has the keyboard
+    /// ([`Self::take_keys`]).
+    keyboard: Option<(u32, u64)>,
+    /// The egui widget of the page with the keyboard, which keeps egui's
+    /// focus (`None`: no widget has it).
+    page_focus: Option<egui::Id>,
+    /// The pages' pop-ups, and whether one took a press this frame.
+    popups: std::collections::HashMap<u32, Popup>,
+    popup_pressed: bool,
+    /// The pop-up a press went to: it has the pointer's input until the
+    /// release, wherever the pointer goes.
+    popup_held: Option<u32>,
+    /// The buttons it holds (0 primary, 1 secondary, 2 middle).
+    popup_buttons: Vec<u8>,
 }
 
 impl Default for WebViewers {
@@ -646,6 +771,12 @@ impl WebViewers {
             next: 0,
             outcomes: Vec::new(),
             textures: std::collections::HashMap::new(),
+            keyboard: None,
+            page_focus: None,
+            popups: std::collections::HashMap::new(),
+            popup_pressed: false,
+            popup_held: None,
+            popup_buttons: Vec::new(),
             hovered: None,
         }
     }
@@ -700,8 +831,10 @@ impl WebViewers {
         for view in &mut self.views {
             view.seen = false;
         }
-        // The page the pointer is over in this window.
+        // The page the pointer is over in this window, and the one a press
+        // went to.
         let mut hovered = None;
+        let mut pressed_page = None;
         let parent = frame.parent;
         for placement in frame.placements {
             let Some(layout) = frame.layout else {
@@ -771,7 +904,13 @@ impl WebViewers {
                     }
                 }
                 for input in &placement.input {
-                    backend.input(id, *input);
+                    if matches!(input, PageInput::Button { pressed: true, .. }) {
+                        pressed_page = Some((id, placement.focus));
+                    }
+                    backend.input(id, input.clone());
+                }
+                if let Some(view) = self.views.iter_mut().find(|v| v.id == id) {
+                    view.rect = placement.rect;
                 }
                 if placement.hovered {
                     hovered = Some(id);
@@ -806,6 +945,8 @@ impl WebViewers {
                 state: LoadState::Created,
                 placed: (geometry, visible),
                 current: placement.current,
+                rect: placement.rect,
+                cursor: PageCursor::Default,
                 parent,
                 seen: true,
             });
@@ -826,13 +967,36 @@ impl WebViewers {
             None => {}
         }
         // A press in a painted page gives it the keyboard; any other press
-        // in the window takes the keyboard back from its pages.
-        let pressed_page = frame.placements.iter().any(|p| {
-            p.input
-                .iter()
-                .any(|i| matches!(i, PageInput::Button { pressed: true, .. }))
-        });
-        if let (true, false, Some(parent)) = (frame.pressed, pressed_page, parent) {
+        // in the window (not in a page's pop-up) takes the keyboard back
+        // from its pages, and closes their pop-ups.
+        let popup_pressed = std::mem::take(&mut self.popup_pressed);
+        if let Some((view, focus)) = pressed_page {
+            // The page has the keyboard now, and egui's focus with it (from
+            // the next frame's start, before a Tab could move it).
+            self.keyboard = Some((frame.window, view));
+            self.page_focus = focus;
+            ctx.memory_mut(|memory| match focus {
+                Some(id) => {
+                    memory.request_focus(id);
+                    memory.set_focus_lock_filter(id, PAGE_KEYS);
+                }
+                None => {
+                    if let Some(focused) = memory.focused() {
+                        memory.surrender_focus(focused);
+                    }
+                }
+            });
+        } else if frame.pressed
+            && !popup_pressed
+            && self
+                .keyboard
+                .is_some_and(|(window, _)| window == frame.window)
+        {
+            self.keyboard = None;
+        }
+        if let (true, true, false, Some(parent)) =
+            (frame.pressed, pressed_page.is_none(), popup_pressed, parent)
+        {
             let hosts = self
                 .views
                 .iter()
@@ -911,10 +1075,64 @@ impl WebViewers {
     /// Take in the views' new pictures ([`composited`] backends) as the
     /// textures [`Self::pages`] gives Browse.
     pub fn frames(&mut self, ctx: &egui::Context) {
-        let frames = match self.backend.as_mut() {
-            Some(Ok(backend)) => backend.frames(),
+        let (frames, copied, popups) = match self.backend.as_mut() {
+            Some(Ok(backend)) => (backend.frames(), backend.copied(), backend.popups()),
             _ => return,
         };
+        // The pop-ups there are now, with their new pictures, within the
+        // count and the bytes the app gives them (the oldest first).
+        let mut popups = popups;
+        popups.sort_by_key(|popup| popup.id);
+        let mut kept = std::collections::HashMap::new();
+        let mut bytes = 0;
+        for popup in popups.into_iter().take(MAX_POPUPS) {
+            let mut texture = self
+                .popups
+                .remove(&popup.id)
+                .and_then(|known| known.texture);
+            let frame = popup
+                .frame
+                .filter(|f| f.rgba.len() == f.size[0] * f.size[1] * 4);
+            let size = |texture: &egui::TextureHandle| texture.size()[0] * texture.size()[1] * 4;
+            let held = frame
+                .as_ref()
+                .map_or_else(|| texture.as_ref().map_or(0, size), |f| f.rgba.len());
+            if bytes + held > MAX_POPUP_BYTES {
+                // Left out: not shown, and its texture freed.
+                texture = None;
+            } else if let Some(frame) = frame {
+                let image = egui::ColorImage::from_rgba_premultiplied(frame.size, &frame.rgba);
+                match texture.as_mut() {
+                    Some(texture) => texture.set(image, egui::TextureOptions::LINEAR),
+                    None => {
+                        let name = format!("web viewer pop-up {}", popup.id);
+                        texture = Some(ctx.load_texture(name, image, egui::TextureOptions::LINEAR));
+                    }
+                }
+            }
+            bytes += texture.as_ref().map_or(0, size);
+            kept.insert(
+                popup.id,
+                Popup {
+                    view: popup.view,
+                    at: popup.at,
+                    extent: popup.extent,
+                    texture,
+                },
+            );
+        }
+        self.popups = kept;
+        if self
+            .popup_held
+            .is_some_and(|held| !self.popups.contains_key(&held))
+        {
+            self.popup_held = None;
+            self.popup_buttons.clear();
+        }
+        // What a page copied is the app's clipboard's.
+        if let Some(text) = copied {
+            ctx.copy_text(text);
+        }
         // Only each view's newest.
         let mut newest: std::collections::HashMap<u64, PageFrame> =
             std::collections::HashMap::new();
@@ -976,13 +1194,256 @@ impl WebViewers {
                     object: v.key.object,
                     record: v.key.record,
                     texture: self.textures.get(&v.id)?.id(),
+                    keyboard: self.keyboard.is_some_and(|(_, view)| view == v.id),
+                    cursor: v.cursor,
+                    caret: self
+                        .backend
+                        .as_ref()
+                        .and_then(|b| b.as_ref().ok())
+                        .and_then(|b| b.caret(v.id)),
                 })
             })
             .collect()
     }
 
+    /// At the start of window `window`'s frame: when one of its painted
+    /// pages has the keyboard, the frame's keys and input method's text go
+    /// to the page and to nothing else in the window, as a native page takes
+    /// its keys from the window system. egui's Copy, Cut and Paste are their
+    /// keys again (Ctrl and C, X or V); typed text comes from the keys, in
+    /// the page's keymap. The input method's window goes beside the page's
+    /// caret. Whether the page had the keyboard.
+    pub fn take_keys(&mut self, ctx: &egui::Context, window: u32) -> bool {
+        let Some((at, view)) = self.keyboard else {
+            return false;
+        };
+        if at != window {
+            return false;
+        }
+        let Some(rect) = self.views.iter().find(|v| v.id == view).map(|v| v.rect) else {
+            self.keyboard = None;
+            return false;
+        };
+        // egui's focus stays the page's: a Tab egui read before the page's
+        // widget held the focus (its lock applies from the frame after)
+        // moved it, and it comes back before any widget is drawn.
+        let page_focus = self.page_focus;
+        ctx.memory_mut(|memory| {
+            // The move a Tab or arrow asked of egui this frame is the page's.
+            memory.move_focus(egui::FocusDirection::None);
+            match page_focus {
+                Some(id) if memory.focused() != Some(id) => {
+                    memory.request_focus(id);
+                    memory.set_focus_lock_filter(id, PAGE_KEYS);
+                }
+                None => {
+                    if let Some(focused) = memory.focused() {
+                        memory.surrender_focus(focused);
+                    }
+                }
+                Some(_) => {}
+            }
+        });
+        let (events, modifiers) = ctx.input_mut(|input| {
+            let mut taken = Vec::new();
+            input.events.retain(|event| {
+                let page = matches!(
+                    event,
+                    egui::Event::Key { .. }
+                        | egui::Event::Text(_)
+                        | egui::Event::Ime(_)
+                        | egui::Event::Copy
+                        | egui::Event::Cut
+                        | egui::Event::Paste(_)
+                );
+                // The window losing the keyboard is the page's too, in its
+                // place among the keys (egui keeps it as well).
+                let unfocused = matches!(event, egui::Event::WindowFocused(false));
+                if page || unfocused {
+                    taken.push(event.clone());
+                }
+                !page
+            });
+            (taken, input.modifiers)
+        });
+        let Some(Ok(backend)) = self.backend.as_mut() else {
+            return true;
+        };
+        let any = !events.is_empty();
+        for event in events {
+            let input = match event {
+                egui::Event::Key {
+                    key,
+                    physical_key,
+                    pressed,
+                    repeat: false,
+                    modifiers,
+                } => keys::code(physical_key.unwrap_or(key)).map(|code| PageInput::Key {
+                    code,
+                    pressed,
+                    held: keys::held(modifiers),
+                }),
+                egui::Event::Ime(egui::ImeEvent::Preedit { text, .. }) => {
+                    Some(PageInput::Preedit(text))
+                }
+                egui::Event::Ime(egui::ImeEvent::Commit(text)) => Some(PageInput::Commit(text)),
+                egui::Event::WindowFocused(false) => Some(PageInput::Unfocused),
+                // The app's clipboard's text, pasted through the page's.
+                egui::Event::Paste(text) => Some(PageInput::Paste(text)),
+                egui::Event::Copy => Some(PageInput::Edit { cut: false }),
+                egui::Event::Cut => Some(PageInput::Edit { cut: true }),
+                _ => None,
+            };
+            if let Some(input) = input {
+                backend.input(view, input);
+            }
+        }
+        if any {
+            // The modifier keys as they are now, whatever the events said.
+            backend.input(
+                view,
+                PageInput::Key {
+                    code: keys::SHIFT,
+                    pressed: false,
+                    held: keys::held(modifiers),
+                },
+            );
+        }
+        // While the page edits text (it said where its caret is), the input
+        // method's window goes beside the caret; otherwise it is off.
+        if let Some(caret) = backend.caret(view) {
+            let caret = caret.translate(rect.min.to_vec2());
+            ctx.output_mut(|output| {
+                output.ime = Some(egui::output::IMEOutput {
+                    purpose: egui::IMEPurpose::default(),
+                    rect,
+                    cursor_rect: caret,
+                    should_interrupt_composition: false,
+                });
+            });
+        }
+        true
+    }
+
+    /// Something covers window `window` (a dialog, a modal, an open menu):
+    /// its page gives the keyboard back, and with it egui's focus, so that
+    /// what covers the page has them.
+    pub fn cover(&mut self, window: u32) {
+        let Some((at, view)) = self.keyboard else {
+            return;
+        };
+        if at != window {
+            return;
+        }
+        self.keyboard = None;
+        let parent = self.views.iter().find(|v| v.id == view).map(|v| v.parent);
+        if let (Some(parent), Some(Ok(backend))) = (parent, self.backend.as_mut()) {
+            backend.release_focus(parent);
+        }
+    }
+
+    /// After window `window` is drawn and before [`Self::reconcile`]: its
+    /// pages' pop-ups over everything in it, at their places from their
+    /// views' corners (beyond the object if they lie there), with the
+    /// pointer's input over them going to them.
+    pub fn paint_popups(&mut self, ctx: &egui::Context, window: u32) {
+        let events = ctx.input(|i| i.events.clone());
+        let mut inputs = Vec::new();
+        let mut held = self.popup_held;
+        let mut buttons = std::mem::take(&mut self.popup_buttons);
+        for (id, popup) in &self.popups {
+            let Some(view) = self
+                .views
+                .iter()
+                .find(|v| v.id == popup.view && v.key.window == window)
+            else {
+                continue;
+            };
+            let Some(texture) = &popup.texture else {
+                continue;
+            };
+            let at = view.rect.min + egui::vec2(popup.at[0] as f32, popup.at[1] as f32);
+            let size = egui::vec2(popup.extent[0] as f32, popup.extent[1] as f32);
+            let rect = egui::Rect::from_min_size(at, size);
+            let area = egui::Area::new(egui::Id::unique("web viewer pop-up").with(*id))
+                .order(egui::Order::Foreground)
+                .fixed_pos(at)
+                .interactable(true);
+            let texture = texture.id();
+            let shown = area.show(ctx, |ui| {
+                let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+                ui.painter().image(texture, rect, uv, egui::Color32::WHITE);
+                ui.allocate_rect(rect, egui::Sense::click_and_drag())
+            });
+            let response = shown.inner;
+            // A pop-up a press went to has the input until the release,
+            // also outside it; while it does, no other pop-up gets any.
+            match held {
+                Some(holder) if holder != *id => continue,
+                Some(_) => {}
+                None if !(response.hovered() || response.dragged()) => continue,
+                None => {}
+            }
+            let local = |p: egui::Pos2| (p.x - rect.min.x, p.y - rect.min.y);
+            for event in &events {
+                let input = match event {
+                    egui::Event::PointerMoved(p) => {
+                        let (x, y) = local(*p);
+                        PageInput::Move { x, y }
+                    }
+                    egui::Event::PointerButton {
+                        pos,
+                        button,
+                        pressed,
+                        ..
+                    } => {
+                        let button = match button {
+                            egui::PointerButton::Primary => 0,
+                            egui::PointerButton::Secondary => 1,
+                            egui::PointerButton::Middle => 2,
+                            _ => continue,
+                        };
+                        let (x, y) = local(*pos);
+                        // Held until the last of its buttons goes up.
+                        if *pressed {
+                            buttons.push(button);
+                        } else {
+                            buttons.retain(|b| *b != button);
+                        }
+                        held = (!buttons.is_empty()).then_some(*id);
+                        PageInput::Button {
+                            x,
+                            y,
+                            button,
+                            pressed: *pressed,
+                        }
+                    }
+                    _ => continue,
+                };
+                inputs.push((*id, input));
+            }
+        }
+        self.popup_held = held;
+        self.popup_buttons = if held.is_some() { buttons } else { Vec::new() };
+        if inputs
+            .iter()
+            .any(|(_, input)| matches!(input, PageInput::Button { pressed: true, .. }))
+        {
+            self.popup_pressed = true;
+        }
+        if let Some(Ok(backend)) = self.backend.as_mut() {
+            for (id, input) in inputs {
+                backend.popup_input(id, input);
+            }
+        }
+    }
+
     fn destroy(&mut self, id: u64) {
         self.textures.remove(&id);
+        self.popups.retain(|_, popup| popup.view != id);
+        if self.keyboard.is_some_and(|(_, view)| view == id) {
+            self.keyboard = None;
+        }
         if self.hovered.is_some_and(|(_, view)| view == id) {
             self.hovered = None;
         }
@@ -1196,6 +1657,11 @@ impl WebViewers {
                             Err(INVALID)
                         },
                     });
+                }
+                Event::Cursor { view, cursor } => {
+                    if let Some(v) = self.views.iter_mut().find(|v| v.id == view) {
+                        v.cursor = cursor;
+                    }
                 }
                 Event::Message { view, body } => {
                     // Only a live view whose object allows it performs

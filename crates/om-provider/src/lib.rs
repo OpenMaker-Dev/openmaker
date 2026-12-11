@@ -2193,6 +2193,31 @@ impl NativeProvider {
         )?
         .unwrap_or_else(|| text.to_owned());
         let mut changes = om_data::GlobalChanges::new();
+        if repetition == 1 {
+            let outputs = self
+                .catalog
+                .table(table)
+                .map_or_else(Vec::new, |definition| {
+                    om_data::rules::global_evaluate_outputs(&schema, definition, field)
+                });
+            if !outputs.is_empty() {
+                if !local {
+                    return Err(DataError::with_code(
+                        3,
+                        "Global Evaluate auto-entry requires an assignment in the local file.",
+                    ));
+                }
+                let data = self.read_calc_data(&[om_data::host::CalcNeed::Globals { table }])?;
+                let globals = data.globals.get(&table).ok_or_else(|| {
+                    DataError::with_code(3, "The table's global values could not be read.")
+                })?;
+                changes.extend(om_data::rules::global_evaluate_changes(
+                    outputs,
+                    globals,
+                    value.is_empty(),
+                )?);
+            }
+        }
         if local && repetition == 1 {
             if let Some(table) = self.catalog.table(table) {
                 changes.extend(om_data::rules::global_text_input_changes(
@@ -2254,7 +2279,17 @@ impl NativeProvider {
             def.data_type,
             om_hbam::DataType::Date | om_hbam::DataType::Time | om_hbam::DataType::Timestamp
         );
-        self.global_write_schema(table, field, repetition)?;
+        let schema = self.global_write_schema(table, field, repetition)?;
+        if repetition == 1
+            && self.catalog.table(table).is_some_and(|definition| {
+                !om_data::rules::global_evaluate_outputs(&schema, definition, field).is_empty()
+            })
+        {
+            return Err(DataError::with_code(
+                3,
+                "This global feeds an Evaluate auto-entry rule that requires scripted Set Field.",
+            ));
+        }
         if !temporal
             && options
                 .as_ref()
@@ -4406,6 +4441,11 @@ impl DataProvider for NativeProvider {
         self.refuse_while_unsettled()?;
         self.require_writable()?;
         self.require_script_layout_records(write.layout)?;
+        if let Some(table) = write.table {
+            for &cell in write.cells.keys() {
+                self.check_related_entry(table, cell)?;
+            }
+        }
         if write.prepared.is_some() && write.record.is_some() {
             return Err(DataError::with_code(
                 3,
@@ -4596,6 +4636,25 @@ impl DataProvider for NativeProvider {
         }
         self.entry_plan(table)
             .map_or((false, false), |plan| plan.ordered_script_entry(cell))
+    }
+
+    fn check_related_entry(&mut self, table: u64, cell: u64) -> Result<(), DataError> {
+        if !self.plans_local_record_positions() || self.external.route(table).is_some() {
+            return Ok(());
+        }
+        let mut schema = self.calc_schema_cached()?;
+        if schema.are_fields_pending(table) {
+            let need = om_data::host::CalcNeed::Records { table };
+            self.grow_for_needs_until(&[need], &|| false)?;
+            schema = self.calc_schema_cached()?;
+        }
+        if let Some(field) = schema
+            .table(table)
+            .and_then(|table| table.fields.get(&cell))
+        {
+            om_data::rules::check_related_date_self(field, &schema.locale)?;
+        }
+        Ok(())
     }
 
     fn set_typed_global(

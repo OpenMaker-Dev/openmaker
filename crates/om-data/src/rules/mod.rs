@@ -19,9 +19,13 @@
 //! field values; it does not send protocol requests or write records.
 //! Refusals carry the FileMaker error a script step reports
 //! ([`DataError::code`]).
+mod date_self;
+mod global_evaluate;
 mod global_text_input;
 mod global_text_self;
 mod named_auto_entry;
+pub use date_self::{check_related_date_self, scripted_date_self_clamp, typed_date_self_clamp};
+pub use global_evaluate::{global_evaluate_changes, global_evaluate_outputs};
 pub use global_text_input::global_text_input_changes;
 pub use global_text_self::{global_text_assignment, typed_text_self_default};
 pub mod recalc;
@@ -1211,6 +1215,7 @@ enum AutoEntrySelf {
     Unused,
     ProposedNumber,
     ProposedText,
+    ProposedDate,
     Unsupported,
 }
 
@@ -1219,6 +1224,7 @@ impl AutoEntrySelf {
         match self {
             Self::ProposedNumber => Some(ValueType::Number),
             Self::ProposedText => Some(ValueType::Text),
+            Self::ProposedDate => Some(ValueType::Date),
             Self::Unused | Self::Unsupported => None,
         }
     }
@@ -1239,6 +1245,8 @@ struct PlannedField {
     global_text_self: GlobalTextSelf,
     /// This local global's auto-entry reads an independent plain global.
     global_text_input: Option<GlobalTextInput>,
+    /// Global formula text this output would evaluate on local New Record.
+    global_evaluate_input: Option<u64>,
     /// Creation Date supplies the value on create. The calculation's
     /// dependencies identify updates with an unmeasured result.
     creation_date_with_calculation: bool,
@@ -1292,12 +1300,10 @@ impl PlannedField {
 }
 
 /// An auto-enter lookup the rules perform (auto-entry.md, Lookups): an
-/// exact match that copies nothing without one, the copied field's stored
-/// text as it is into a field of any type but a container (battery s43),
-/// from the first record,
-/// in the relationship's sort order when it has one, related through one
-/// relationship of `=` predicates on stored text fields, as FileMaker
-/// Pro 26 and FileMaker Server's script engine were seen to.
+/// lookup across one relationship of `=` predicates on stored Text fields.
+/// It uses the first match in the relationship's order or an optional
+/// fallback. Ordinary copies retain stored text (battery s43). The measured
+/// local Text-to-Date case converts it before the write.
 #[derive(Clone, Debug)]
 struct Lookup {
     /// The occurrence it starts from (of the field's table) and the one it
@@ -1312,6 +1318,8 @@ struct Lookup {
     fallback: Option<String>,
     /// The field's table's match fields: a write changing one fires it.
     matches: Vec<u64>,
+    /// A local Date lookup converts the stored Text it copies.
+    text_to_date: bool,
 }
 
 /// A lookup definition `08` (schema-path.md 5.5): byte 0 `00` ("do not
@@ -1363,23 +1371,49 @@ fn exact_lookup(bytes: &[u8], fallback: Option<String>) -> Option<Lookup> {
         copy_empty,
         fallback,
         matches: Vec::new(),
+        text_to_date: false,
     })
 }
 
-/// Whether a lookup copying a value of type `from` into a field of type
-/// `into` gives what FileMaker gives (auto-entry.md, Lookups, battery s43):
-/// the stored text as it is. Both hosts read text, numbers and dates with
-/// their stored text (`Value::NumberText`, `Value::DateText`); a time or
-/// timestamp is read as its value, and text that is no date reads in a
-/// date field as text in calculations, where FileMaker reads an invalid
-/// date. So text, numbers and dates go into text and number fields, and a
-/// date field takes dates only.
+/// The ordinary stored-text copy (auto-entry.md, Lookups, battery s43).
+/// Both hosts retain the stored text of Text, Number and Date. The local
+/// Text-to-Date conversion is a separate case in `lookup_matches`.
 fn typed_copy(from: ValueType, into: DataType) -> bool {
     let read = matches!(from, ValueType::Text | ValueType::Number | ValueType::Date);
     read && match into {
         DataType::Text | DataType::Number => true,
         DataType::Date => from == ValueType::Date,
         _ => false,
+    }
+}
+
+/// Local Date lookups accept the measured slash-separated input forms.
+/// Keep malformed digit-free ASCII text only where the invalid index key
+/// is known. Leave other input forms to a native comparison.
+fn text_lookup_date(value: String, cx: &Ctx) -> Option<String> {
+    let slash_date = value
+        .split_once('/')
+        .and_then(|(month, rest)| rest.split_once('/').map(|(day, year)| (month, day, year)))
+        .is_some_and(|(month, day, year)| {
+            (1..=2).contains(&month.len())
+                && (1..=2).contains(&day.len())
+                && matches!(year.len(), 2 | 4)
+                && [month, day, year]
+                    .iter()
+                    .all(|part| part.bytes().all(|byte| byte.is_ascii_digit()))
+        });
+    match typing::entered(DataType::Date, &value, cx) {
+        Ok(date) if slash_date && om_collate::date_key(&date, cx.locale.date_order).is_some() => {
+            Some(date)
+        }
+        Err(_)
+            if value.bytes().all(|byte| {
+                byte.is_ascii() && !byte.is_ascii_control() && !byte.is_ascii_digit()
+            }) =>
+        {
+            Some(value)
+        }
+        _ => None,
     }
 }
 
@@ -1390,8 +1424,9 @@ fn lookup_matches(
     table: u64,
     fields: &BTreeMap<u64, PlannedField>,
     lookup: &Lookup,
-    into: DataType,
-) -> Result<Vec<u64>, &'static str> {
+    field: &PlannedField,
+    local: bool,
+) -> Result<(Vec<u64>, bool), &'static str> {
     use crate::host::{FieldClass, FieldDef};
     use crate::meta::JoinOp;
     // A stored value of one repetition, as the related record holds it.
@@ -1420,9 +1455,24 @@ fn lookup_matches(
     let copied = to_table
         .fields
         .get(&lookup.copied)
-        .filter(|def| stored(def))
-        .map(|def| def.value_type);
-    if !copied.is_some_and(|ty| typed_copy(ty, into)) {
+        .filter(|def| stored(def));
+    let locale = &schema.locale;
+    let text_to_date = local
+        && !schema.locale_unreadable
+        && locale.language == om_calc::Language::English
+        && locale.date_order == om_calc::locale::DateOrder::MonthDayYear
+        && locale.date_separator == '/'
+        && schema.table_context(to.table).is_none()
+        && field.data_type == DataType::Date
+        && field.options.field_kind == 1
+        && field.options.options == 0x8000_0400
+        && field.options.validation_options == 0
+        && field.options.max_repetitions == 1
+        && lookup.fallback.is_none()
+        && !lookup.copy_empty
+        && copied
+            .is_some_and(|def| def.class == FieldClass::Data && def.value_type == ValueType::Text);
+    if !text_to_date && !copied.is_some_and(|def| typed_copy(def.value_type, field.data_type)) {
         return Err(
             "lookups need a stored text, number or date field of one repetition, copied into a \
              text or number field, or a date into a date field.",
@@ -1475,7 +1525,19 @@ fn lookup_matches(
         }
         matches.push(predicate.left);
     }
-    Ok(matches)
+    if text_to_date
+        && (hop.sorted()
+            || !matches!(hop.predicates.as_slice(), [predicate]
+            if fields[&predicate.left].options.field_kind == 1
+                && fields[&predicate.left].options.options & !(INDEX_OPTIONS | BOOKKEEPING_OPTIONS) == 0
+            && to_table.fields.get(&predicate.right).is_some_and(|def| {
+                def.class == FieldClass::Data
+                    && def.options & !(INDEX_OPTIONS | BOOKKEEPING_OPTIONS) == 0
+            })))
+    {
+        return Err("Text-to-Date lookups need one unsorted equality on plain Text keys.");
+    }
+    Ok((matches, text_to_date))
 }
 
 /// The record a write's lookup reads its related records from: the
@@ -2180,45 +2242,6 @@ fn supports_creation_time_text(locale: &Locale) -> bool {
         && locale.pm == " PM"
 }
 
-/// A global rule of the form `Let ( result = Evaluate ( Input ) ; "" )`.
-/// The input has no default and the result is empty at ordinary New Record.
-/// An explicit assignment to the input is outside that measured write path.
-fn blank_global_evaluate_input<'a>(
-    table: &Table,
-    context: &[u8],
-    polish: &'a Expr,
-) -> Option<(u64, &'a Expr)> {
-    let Expr::Let { bindings, body } = polish else {
-        return None;
-    };
-    let [Expr::Evaluate {
-        args,
-        need_field_ref: 0,
-    }] = bindings.as_slice()
-    else {
-        return None;
-    };
-    let [Expr::Field(field)] = args.as_slice() else {
-        return None;
-    };
-    if field.occurrence.0 != context
-        || field.repetition != 1
-        || !matches!(field.flags, 0 | 4)
-        || !matches!(body.as_ref(), Expr::Text(text) if text.style.is_none() && text.value.is_empty())
-    {
-        return None;
-    }
-    let id = field.field.id()?;
-    let source = table.field(id)?;
-    let options = source.decoded_options()?;
-    (source.kind == FieldKind::Normal
-        && source.data_type == DataType::Text
-        && options.options == 0
-        && options.validation_options == 0
-        && options.max_repetitions == 1)
-        .then_some((id, body.as_ref()))
-}
-
 impl RecordPlan {
     /// The rules of `table` from its definitions in `tree` alone (no other
     /// tables, occurrences or custom functions).
@@ -2481,6 +2504,7 @@ impl RecordPlan {
             } else {
                 None
             };
+            let mut global_evaluate_input = None;
             let mut formula_at = |key: u64, usage: FormulaUse| -> Result<Expression, DataError> {
                 let formula = field_node.and_then(|node| node.get(key));
                 let context = formula
@@ -2500,10 +2524,23 @@ impl RecordPlan {
                     && options.validation_options == 0
                     && options.max_repetitions == 1
                 {
-                    if let Some((input, blank)) =
-                        blank_global_evaluate_input(table, &context, &polish)
+                    if let Some((input, global, blank)) =
+                        global_evaluate::classify(table, &context, &polish)
                     {
-                        blank_evaluate_inputs.insert(input);
+                        if global {
+                            let local_occurrence = Key(context.to_vec())
+                                .id()
+                                .and_then(|occurrence| schema.table_of(occurrence))
+                                .is_some_and(|source| source.id == table.id);
+                            if !local_occurrence {
+                                return Err(error(
+                                    "Global Evaluate input requires this table's occurrence.",
+                                ));
+                            }
+                            global_evaluate_input = Some(input);
+                        } else {
+                            blank_evaluate_inputs.insert(input);
+                        }
                         blank_evaluate_outputs.insert(field.id);
                         return analyze_rule(blank.clone(), &context, usage).map_err(|e| error(&e));
                     }
@@ -2634,6 +2671,11 @@ impl RecordPlan {
                         && typed_text_self_default(&def).is_some()
                     {
                         AutoEntrySelf::ProposedText
+                    } else if local
+                        && !schema.locale_unreadable
+                        && date_self::supported(&def, &schema.locale)
+                    {
+                        AutoEntrySelf::ProposedDate
                     } else {
                         AutoEntrySelf::Unsupported
                     };
@@ -2836,6 +2878,7 @@ impl RecordPlan {
                 auto_enter_self,
                 global_text_self,
                 global_text_input,
+                global_evaluate_input,
                 creation_date_with_calculation,
                 constant,
                 validation,
@@ -2875,8 +2918,9 @@ impl RecordPlan {
         for id in looked_up {
             let field = &fields[&id];
             let lookup = field.lookup.as_ref().expect("a lookup");
-            let matches = lookup_matches(&schema, table.id, &fields, lookup, field.data_type)
-                .map_err(|reason| DataError::new(format!("Field {}: {reason}", field.name)))?;
+            let (matches, text_to_date) =
+                lookup_matches(&schema, table.id, &fields, lookup, field, local)
+                    .map_err(|reason| DataError::new(format!("Field {}: {reason}", field.name)))?;
             // Creation skips mode-0 lookups when it generates a replacing UUID.
             // Whether FileMaker applies a fallback in this case is unmeasured.
             if lookup.fallback.is_some()
@@ -2895,6 +2939,7 @@ impl RecordPlan {
             }
             if let Some(lookup) = fields.get_mut(&id).and_then(|f| f.lookup.as_mut()) {
                 lookup.matches = matches;
+                lookup.text_to_date = text_to_date;
             }
         }
         // A formula over related fields reads one relationship from its
@@ -3278,7 +3323,23 @@ impl RecordPlan {
                     ),
                 ));
             }
-            if let Some(input) = field.global_text_input {
+            if let Some(input) = field.global_evaluate_input {
+                if !allow_nonempty {
+                    return Err(DataError::with_code(
+                        error::UNAVAILABLE,
+                        "Global Evaluate auto-entry requires local New Record.",
+                    ));
+                }
+                let input_empty = globals.get(input, 1).is_none_or(Value::is_empty);
+                if global_evaluate::clears_output(
+                    id,
+                    field.options.calculation_replaces_existing(),
+                    globals,
+                    input_empty,
+                )? {
+                    values.insert((id, 1), String::new());
+                }
+            } else if let Some(input) = field.global_text_input {
                 if !allow_nonempty {
                     return Err(DataError::with_code(
                         error::UNAVAILABLE,
@@ -3714,9 +3775,11 @@ impl RecordPlan {
             };
             // A final-key demand can come from a key recalculated by an
             // audit field, even when the original inputs did not fire it.
+            // Text-to-Date keys are plain fields and cannot be recalculated.
+            let final_key_needed =
+                !lookup.text_to_date && keyed.contains_key(&(lookup.from, lookup.to));
             if !self.lookup_allowed(*id, lookup, mode, changes, entry)
-                || !keyed.contains_key(&(lookup.from, lookup.to))
-                    && !self.fires(*id, lookup, mode, &dirty, changes, entry)
+                || !final_key_needed && !self.fires(*id, lookup, mode, &dirty, changes, entry)
             {
                 continue;
             }
@@ -3737,6 +3800,8 @@ impl RecordPlan {
             let found = self.first_related(lookup, &keys, source).map_err(|e| {
                 let reason = if e == om_calc::CalcError::CANCELED {
                     "the script was stopped while its related record was read"
+                } else if e.code() == error::UNAVAILABLE && lookup.text_to_date {
+                    "the related text has an unsupported Date lookup form"
                 } else if e.code() == error::UNAVAILABLE {
                     "the related value does not read as its field's type, which OpenMaker \
                      does not copy yet"
@@ -3748,7 +3813,32 @@ impl RecordPlan {
                     format!("Field {}: {reason}. No values were changed.", field.name),
                 )
             })?;
-            if let Some((record, _)) = &found {
+            if let Some((record, value)) = &found {
+                // Refuse while reading the lookup, before it can give a
+                // formula an invalid Date as Text (#235).
+                if lookup.text_to_date
+                    && !value.is_empty()
+                    && om_collate::date_key(value, self.schema.locale.date_order).is_none()
+                    && self
+                        .fields
+                        .values()
+                        .flat_map(PlannedField::formulas)
+                        .any(|formula| {
+                            formula.dependencies.contains(id)
+                                || formula.related.iter().any(|(occurrence, field)| {
+                                    field == id
+                                        && self
+                                            .schema
+                                            .table_of(*occurrence)
+                                            .is_some_and(|table| table.id == self.table)
+                                })
+                        })
+                {
+                    return Err(DataError::with_code(
+                        error::UNAVAILABLE,
+                        format!("Field {}: a record rule reads this invalid looked-up Date. No values were changed.", field.name),
+                    ));
+                }
                 lookups.copied_from.insert(*id, *record);
             }
             lookups
@@ -4060,6 +4150,7 @@ impl RecordPlan {
         let value = values.get(lookup.copied, 1);
         let unreadable = value.is_some_and(|value| {
             value.is_invalid()
+                || (lookup.text_to_date && matches!(value, Value::Text(text) if !text.is_plain()))
                 || (declared == Some(ValueType::Date)
                     && !value.is_empty()
                     && !matches!(value, Value::Date(_) | Value::DateText(..)))
@@ -4070,6 +4161,12 @@ impl RecordPlan {
         let value = value
             .map(|value| value.to_text(&cx).into_string())
             .unwrap_or_default();
+        let value = if lookup.text_to_date && !value.is_empty() {
+            text_lookup_date(value, &cx)
+                .ok_or_else(|| om_calc::CalcError::from_code(3).expect("nonzero"))?
+        } else {
+            value
+        };
         Ok(Some((record, value)))
     }
 
@@ -4336,7 +4433,12 @@ impl RecordPlan {
             context.record_number,
             Some(RecordNumber::LocalSortedNewRecord { .. })
         );
-        if !self.blank_evaluate_inputs.is_empty() && (!unsorted || !entry.script || entry.imported)
+        if (!self.blank_evaluate_inputs.is_empty()
+            || self
+                .fields
+                .values()
+                .any(|field| field.global_evaluate_input.is_some()))
+            && (!unsorted || !entry.script || entry.imported)
         {
             return Err(DataError::with_code(
                 error::UNAVAILABLE,
@@ -4446,7 +4548,9 @@ impl RecordPlan {
                             && (!sorted || field.options.options & ALWAYS_EVALUATE != 0)
                             && !supports_related_self(*id)
                     }
-                    AutoEntrySelf::ProposedText => (!unsorted && !sorted) || entry.imported,
+                    AutoEntrySelf::ProposedText | AutoEntrySelf::ProposedDate => {
+                        (!unsorted && !sorted) || entry.imported
+                    }
                     AutoEntrySelf::Unsupported => true,
                 }
         }) {
@@ -5182,11 +5286,23 @@ impl RecordPlan {
             self.compute_inner(mode, existing, changes, environment, entry, Some(&all))?;
         let sources = self.volatile_fields(kept);
         let readers = self.reads_unknown(unknown, &environment.lookups);
+        // Set Field and Browse field exit hold the clamped Date. When
+        // the draft already contains the result, a later date cannot
+        // change that result, unlike other uses of the clock.
+        let changes_with_clock = |id: &u64| {
+            sources.contains(id)
+                && (self.fields[id].auto_enter_self != AutoEntrySelf::ProposedDate
+                    || computed.row.get(id).map_or("", String::as_str)
+                        != changes
+                            .get(id)
+                            .and_then(Option::as_deref)
+                            .unwrap_or_default())
+        };
         let seeds: BTreeSet<u64> = computed
             .evaluated
             .iter()
-            .filter(|id| sources.contains(id) || readers.contains(id))
-            .chain(computed.probed.iter().filter(|id| sources.contains(id)))
+            .filter(|id| changes_with_clock(id) || readers.contains(id))
+            .chain(computed.probed.iter().filter(|id| changes_with_clock(id)))
             .chain(&computed.deferred)
             .copied()
             .collect();
@@ -6765,13 +6881,26 @@ impl RecordPlan {
             .table(self.table)
             .and_then(|t| t.fields.get(&id));
         let result_type = def.map(|d| d.value_type);
-        let proposed_type = self
-            .fields
-            .get(&id)
-            .and_then(|f| f.auto_enter_self.proposed_type());
+        let planned = self.fields.get(&id);
+        let proposed = row.get(&id).map_or("", String::as_str);
+        if let Some(field) = planned.filter(|f| f.auto_enter_self == AutoEntrySelf::ProposedDate) {
+            let invalid = || {
+                RunError::Failed(DataError::with_code(
+                    error::UNAVAILABLE,
+                    format!("Field {}: unsupported Date input to Self.", field.name),
+                ))
+            };
+            let today = match session.info.now {
+                Some(now) => now.date(),
+                None if proposed.is_empty() => session.today(),
+                None => return Err(invalid()),
+            };
+            let cx = Ctx::new(&self.schema.locale, today);
+            return date_self::evaluate(proposed, &cx).ok_or_else(invalid);
+        }
+        let proposed_type = planned.and_then(|f| f.auto_enter_self.proposed_type());
         let self_value = proposed_type.map(|value_type| {
             let cx = Ctx::new(&self.schema.locale, session.today());
-            let proposed = row.get(&id).map_or("", String::as_str);
             stored_value(proposed, value_type, &cx)
         });
         let repetition = InRepetition::Calculation(repetition);
@@ -10151,6 +10280,85 @@ mod tests {
     }
 
     #[test]
+    fn a_local_date_self_clamp_uses_the_proposed_date() {
+        let table = Table {
+            fields: vec![
+                field(20, FieldKind::Normal, DataType::Date, 0, 0x88, 0),
+                field(21, FieldKind::Normal, DataType::Text, 0, 0, 0),
+            ],
+            ..table()
+        };
+        let formulas = [(
+            20,
+            5,
+            "If ( Self > Get ( CurrentDate ) ; Get ( CurrentDate ) ; Self )",
+        )];
+        let plan = plan_of(&table, &formulas, &[]).unwrap();
+        let mut env = environment();
+        let entry = Entry::script(false, false);
+        for position in [
+            RecordNumber::LocalNewRecord(2),
+            RecordNumber::LocalSortedNewRecord {
+                position: 2,
+                after: 1,
+            },
+        ] {
+            env.context.record_number = Some(position);
+            let note_only = BTreeMap::from([(21, Some("Note only".into()))]);
+            let created = plan
+                .compute(WriteMode::Create, &BTreeMap::new(), &note_only, &env, entry)
+                .unwrap();
+            assert_eq!(created, note_only);
+        }
+        let existing = BTreeMap::from([(20, "10/1/2026".into())]);
+        let known = |_, _, _| false;
+        for (proposed, expected) in [
+            (Some("10/27/2026"), Some("10/27/2026")),
+            (Some("10/28/2026"), Some("10/28/2026")),
+            (Some("10/29/2026"), Some("10/28/2026")),
+            (None, None),
+        ] {
+            let changes = BTreeMap::from([(20, proposed.map(str::to_owned))]);
+            let computed = plan
+                .compute(WriteMode::Update, &existing, &changes, &env, entry)
+                .unwrap();
+            assert_eq!(
+                computed,
+                BTreeMap::from([(20, expected.map(str::to_owned))])
+            );
+            let (pending, unknown) = plan
+                .pending_row(
+                    WriteMode::Update,
+                    &existing,
+                    &changes,
+                    &env,
+                    (entry, (false, false), &known),
+                )
+                .unwrap();
+            assert_eq!(
+                pending.get(&20).map_or("", String::as_str),
+                expected.unwrap_or_default()
+            );
+            assert_eq!(unknown.contains(&20), proposed != expected);
+        }
+        let definitions = plan.schema.table(table.id).unwrap();
+        assert_eq!(
+            check_related_date_self(&definitions.fields[&20], &plan.schema.locale)
+                .unwrap_err()
+                .code,
+            Some(error::UNAVAILABLE)
+        );
+        assert!(check_related_date_self(&definitions.fields[&21], &plan.schema.locale).is_ok());
+        let invalid = BTreeMap::from([(20, Some("not-a-date".into()))]);
+        assert_eq!(
+            plan.compute(WriteMode::Update, &existing, &invalid, &env, entry)
+                .unwrap_err()
+                .code,
+            Some(error::UNAVAILABLE)
+        );
+    }
+
+    #[test]
     fn a_local_number_auto_entry_reads_the_proposed_self() {
         let table = Table {
             id: 0x8002,
@@ -13128,9 +13336,9 @@ mod tests {
     /// Lookups of other types than text copy the related field's stored
     /// text as it is (auto-entry.md, Lookups, battery s43): a price stored
     /// as `12.50` into a number field, text into a number field (which
-    /// reads its digits, 42), and a date into a text field. A time field
-    /// and text into a date field keep the table read-only (`typed_copy`),
-    /// and a related date field holding other text refuses the write.
+    /// reads its digits, 42), and a date into a text field. The separate
+    /// local Text-to-Date case converts dates and can store invalid text
+    /// when no record rule needs to read it as a Date.
     #[test]
     fn typed_lookups_copy_the_stored_text() {
         use crate::host::{FieldDef, JoinOp, JoinPredicate, RelationshipDef};
@@ -13160,14 +13368,19 @@ mod tests {
             }],
         ));
         // A's field 1 the key, then one lookup field per (type, copied).
-        let plan_for = |lookups: &[(DataType, u8)]| {
+        let plan_for = |lookups: &[(DataType, u8)], local, date_dependency: bool| {
             let mut fields = vec![field(1, FieldKind::Normal, DataType::Text, 0, 0, 0)];
             let leaves: Vec<(u64, Vec<u8>)> = lookups
                 .iter()
                 .enumerate()
                 .map(|(i, (data_type, copied))| {
                     let id = 2 + i as u64;
-                    fields.push(field(id, FieldKind::Normal, *data_type, 0, 0x400, 0));
+                    let options = if (*data_type, *copied) == (DataType::Date, 3) {
+                        0x8000_0400
+                    } else {
+                        0x400
+                    };
+                    fields.push(field(id, FieldKind::Normal, *data_type, 0, options, 0));
                     (id, lookup(*copied))
                 })
                 .collect();
@@ -13186,22 +13399,44 @@ mod tests {
                 tree.insert(&path, om_hbam::slot::ChunkKind::Leaf, Some(bytes))
                     .unwrap();
             }
+            let dependent_formula = date_dependency.then(|| {
+                fields.push(field(3, FieldKind::Calculation, DataType::Number, 0, 0, 0));
+                let mut names = om_formula::NameTable::default();
+                names.add_occurrence(0xd0_0006, "A", 0x8006);
+                names.add_field(0x8006, 2, "Field2");
+                let mut context = om_formula::Context::new(&names);
+                context.occurrence = Some(0xd0_0006);
+                let formula = om_formula::compile("IsValid ( Field2 )", &context).unwrap();
+                let context_bytes = [3, 0xd0, 0, 6];
+                let code = om_formula::polish::encode(&formula.expr);
+                (context_bytes, code)
+            });
+            if let Some((context_bytes, code)) = &dependent_formula {
+                for (member, bytes) in [
+                    (&[4][..], context_bytes.as_slice()),
+                    (&[6][..], code.as_slice()),
+                ] {
+                    let path = [&[0x80, 6][..], &[3], &[5], &[3], &[5], member].map(KeySegment);
+                    tree.insert(&path, om_hbam::slot::ChunkKind::Leaf, Some(bytes))
+                        .unwrap();
+                }
+            }
             let table = Table {
                 id: 0x8006,
                 name: "A".into(),
                 fields,
             };
-            RecordPlan::from_file_schema(&table, &tree, &file)
+            RecordPlan::from_desktop_file_schema(&table, &tree, &file, local)
         };
         let locale = Locale::en_us();
         let cx = Ctx::new(&locale, crate::host::session::today(0));
-        let source = |bought: &str| {
+        let source = |bought: &str, name: &str| {
             let mut b = MemorySource::new();
             let mut values = RecordValues::default();
             for (field, text, ty) in [
                 (1, "K", ValueType::Text),
                 (2, "12.50", ValueType::Number),
-                (3, "Widget 42", ValueType::Text),
+                (3, name, ValueType::Text),
                 (4, bought, ValueType::Date),
             ] {
                 values.set(field, 1, crate::host::stored_value(text, ty, &cx));
@@ -13214,15 +13449,19 @@ mod tests {
         let read = |plan: &RecordPlan, b: &MemorySource| {
             plan.read_lookups(WriteMode::Update, &existing, &changes, Entry::default(), b)
         };
-        let plan = plan_for(&[
-            (DataType::Number, 2),
-            (DataType::Number, 3),
-            (DataType::Text, 4),
-            (DataType::Date, 4),
-        ])
+        let plan = plan_for(
+            &[
+                (DataType::Number, 2),
+                (DataType::Number, 3),
+                (DataType::Text, 4),
+                (DataType::Date, 4),
+            ],
+            false,
+            false,
+        )
         .unwrap();
         let mut environment = environment();
-        environment.lookups = read(&plan, &source("1/2/2020")).unwrap();
+        environment.lookups = read(&plan, &source("1/2/2020", "Widget 42")).unwrap();
         let row = plan
             .compute(
                 WriteMode::Update,
@@ -13245,7 +13484,7 @@ mod tests {
         assert_eq!(text(4), "1/2/2020");
         assert_eq!(text(5), "1/2/2020");
         // A related date field holding text that is no date: refused.
-        let refused = read(&plan, &source("Widget 42")).unwrap_err();
+        let refused = read(&plan, &source("Widget 42", "Widget 42")).unwrap_err();
         assert!(
             refused
                 .message
@@ -13253,10 +13492,60 @@ mod tests {
             "{}",
             refused.message
         );
-        // A time field, and text into a date field: read-only.
+        // A time field, and hosted text into a date field: read-only.
         for lookups in [[(DataType::Time, 4)], [(DataType::Date, 3)]] {
-            assert!(plan_for(&lookups).is_err(), "{lookups:?}");
+            assert!(plan_for(&lookups, false, false).is_err(), "{lookups:?}");
         }
+        let plan = plan_for(&[(DataType::Date, 3)], true, false).unwrap();
+        for (input, expected) in [
+            ("2/3/24", Some("2/3/2024")),
+            ("3/14/2025", Some("3/14/2025")),
+            ("not-a-date", Some("not-a-date")),
+            ("", None),
+        ] {
+            environment.lookups = read(&plan, &source("", input)).unwrap();
+            let row = plan
+                .compute(
+                    WriteMode::Update,
+                    &existing,
+                    &changes,
+                    &environment,
+                    Entry::default(),
+                )
+                .unwrap();
+            assert_eq!(row.get(&2).and_then(|v| v.as_deref()), expected);
+        }
+        for input in [
+            "not-a-date 42",
+            "1/2",
+            "1/2/2003 13:00",
+            "1-2-03",
+            "２/３/２４",
+            "not-a-date ４２",
+        ] {
+            assert_eq!(
+                read(&plan, &source("", input)).unwrap_err().code,
+                Some(error::UNAVAILABLE),
+                "{input:?}"
+            );
+        }
+        let plan = plan_for(&[(DataType::Date, 3)], true, true).unwrap();
+        let refusal = read(&plan, &source("", "not-a-date")).unwrap_err();
+        assert_eq!(refusal.code, Some(error::UNAVAILABLE));
+        assert!(refusal
+            .message
+            .contains("a record rule reads this invalid looked-up Date"));
+        environment.lookups = read(&plan, &source("", "2/3/24")).unwrap();
+        let row = plan
+            .compute(
+                WriteMode::Update,
+                &existing,
+                &changes,
+                &environment,
+                Entry::default(),
+            )
+            .unwrap();
+        assert_eq!(row.get(&3).and_then(|value| value.as_deref()), Some("1"));
     }
 
     /// A lookup through two `=` predicates, a replacing `Get ( UUID )` key

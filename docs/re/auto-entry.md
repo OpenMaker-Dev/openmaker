@@ -83,6 +83,22 @@ input, also ran in a sorted local window. The indexed and Browse
 comparisons used the identity formula.
 [Unindexed comparison](https://github.com/OpenMaker-Dev/openmaker/issues/1135#issuecomment-7204266848)
 
+### Date Self clamped to the current date
+
+In a local English MDY FileMaker Pro 26.1.1 file, a one-repetition Date
+field with options `0x00000088` and no validation ran
+`If ( Self > Get ( CurrentDate ) ; Get ( CurrentDate ) ; Self )`.
+An earlier date or today's date persisted as supplied. A future date
+became today at scripted Set Field or when Tab left the Browse editor,
+before Commit. New Record left the field blank. Clearing it and editing
+only the unrelated Note field left no stored Date cell.
+
+The rule produced the same Date in the sorted trials. In the corrected
+blanks-last trial, the newly clamped row was at position 2 immediately
+after Commit and position 3 after the script ended and after reopen.
+The measurement does not locate the reorder within that interval.
+[Native comparison](https://github.com/OpenMaker-Dev/openmaker/issues/1210#issuecomment-7232048701)
+
 ### Self in an ordinary Number field
 
 FileMaker Pro 26.1.1 [measured the `Self` token](https://github.com/OpenMaker-Dev/openmaker/issues/1059)
@@ -482,7 +498,7 @@ not returned, and then the asset's key is set to its own value:
 - Neither related record made performs the lookup; setting the key does,
   as in s41.
 
-**Other data types** [O-run: script harness battery s43 on assets-en
+**Other data types** [O-run: FileMaker Server script harness battery s43 on assets-en
 with, added by FMUpgradeTool, Assets::AT (Time) and eight Assignments
 lookups from Assets through the starter's relationship, "Do not copy",
 "Don't copy contents if empty" off]. Each asset gets one assignment made
@@ -500,14 +516,27 @@ lookups; the values are then read through it:
 | LNT, Number | Name | `Widget 42` (+1: 43) | `1/2/2020` (+1: 122021) |
 | LDT, Date | Name | `Widget 42` (+1: 1/1/0001) | `1/2/2020` (+1: 1/3/2020) |
 
-- A lookup copies the related field's stored text as it is, whatever the
-  two fields' types: a price entered as `12.50` stays `12.50`, not the
-  number 12.5, and a date copied into a text field is its stored text.
+- In those trials, a price entered as `12.50` copied as `12.50`, and
+  a date copied into a text field used its stored text.
 - The target keeps text that is not of its type ("Widget 42" in a date
   field, "7 units" in a number field) and reads it as its type does
-  elsewhere: the number of its digits, an invalid date. No validation or
-  data-entry conversion is applied.
+  elsewhere: the number of its digits, an invalid date. In this FileMaker
+  Server run the lookup kept the copied text. The run included no dates
+  with short years.
 - An empty related value is copied as empty (asset 2's date and time).
+
+In a local English MDY FileMaker Pro 26.1.1 file, a value-indexed Date
+lookup from stored Text expanded `2/3/24` to `2/3/2024`, copied
+`3/14/2025`, and stored `not-a-date` verbatim. The index used a
+numeric date key for each valid date and `feff` for the invalid text.
+The lookup copied nothing when the source was empty or the single
+Text equality found no match. The Date was updated at Set Field or
+when Tab left the typed key. The option word was `0x80000400`, with
+mode and empty-copy bytes `00 00`. On the stored invalid Date,
+`IsValid` returned 0 and adding 1 returned `1/1/0001`. The short-year
+pivot, other input forms and digit-bearing invalid text were outside the
+measurement.
+[Native comparison](https://github.com/OpenMaker-Dev/openmaker/issues/1207#issuecomment-7214621999)
 
 A local Text equality check in FileMaker Pro 26.1.1 used a regular Text
 key with calculated auto-enter. A constant formula produced its key and
@@ -1068,6 +1097,16 @@ without a trace change or an error. The trial's scripted global
 assignments did not survive reopen, unlike the separate global-input
 trial below. The cause was not measured.
 [Native comparison](https://github.com/OpenMaker-Dev/openmaker/issues/1057#issuecomment-7209580006)
+
+With plain global Text input (`0x00010000`), an explicit Set Field
+recalculates immediately with RecordOpenState 0, even when assigned the
+same text. Ordinary New Record uses the current global input. An unrelated
+edit does neither. A valid expression set the trace when replacement was
+enabled or the output was empty. A nonempty keep-existing output suppressed
+the trace. On a clear or malformed input, Replace cleared the output and
+Keep preserved it, with no trace change. These runs returned 0. Nonempty
+input and output globals persisted across reopen.
+[Global-input comparison](https://github.com/OpenMaker-Dev/openmaker/issues/1057#issuecomment-7209893983)
 
 ### A calculated global reading another global
 
