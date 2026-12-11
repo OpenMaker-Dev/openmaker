@@ -92,7 +92,8 @@ Browse reads them. Refused with 3:
   Print Setup (42) restores supported common key `87` settings; opaque native
   records remain unapplied. Scaling other than 100% is explicitly unsupported.
 - Top-level static text, single-repetition text/number/date/time fields, merge
-  fields, rectangles, straight lines, plain ovals,
+  fields, rectangles, [rounded rectangles](#rounded-frames), straight lines,
+  plain ovals,
   [static layout pictures](#static-layout-pictures), and
   [buttons, their icons, and groups](#buttons-and-groups). Geometry is in layout points.
   Solid colors/borders, font size, regular, bold and italic faces (italic in
@@ -188,9 +189,12 @@ box on all four sides. Reports refuse word and double underline, case,
 superscript, subscript, condense, extend and other unsupported faces in these
 runs with error 3. Tab captions print without their character runs, as in
 Browse. Reports also omit style-level underline and strikethrough
-([#644](https://github.com/OpenMaker-Dev/openmaker/issues/644)). Common object flags other than the anchor, plain-text/tooltip,
-tab-order (`kTabOrderOmit`, which nothing printed shows) and slide-up bits,
-and on a line its start corner, refuse output. A line runs
+([#644](https://github.com/OpenMaker-Dev/openmaker/issues/644)). Reports
+accept the Layout mode lock (`kLocked`) and tab-order omission
+(`kTabOrderOmit`) on printable objects. Neither is expected to affect
+output (layout-model.md 5.2.1). Reports also accept anchors, the plain-text,
+tooltip and sliding bits and a line's start corner. Unknown flags still
+refuse output. A line runs
 between the corners its start bits name, as Browse draws it (layout-model.md
 5.3.1), without Browse's half-width extension of its ends. Sliding up and left and Hide when
 printing print as [report sliding](report-sliding.md) describes, which also lists what of them is refused. The supported slice does not silently clip oversized
@@ -755,9 +759,10 @@ px, cm, in, mm or pica; a corner without one counts as 0), the report draws
 the frame as Browse does: the fill takes the rounded shape, and the border
 is stroked once along the corners, inside the bounds. A radius larger than
 half the frame's smaller side is reduced to it, as CSS does. This applies to
-text objects, fields, rectangles, buttons and groups; theme buttons usually
-have rounded corners. Preview draws the same radius, rounded to whole points
-as Browse's frames are.
+text objects, fields, rectangles, rounded rectangles, buttons and groups.
+Rounded rectangles (type 6) use their own `rounded` style (52), so the
+layout's style cascade supplies the radius, fill and border. Preview rounds
+the scaled radius to whole points, up to 255.
 
 Refused (error 3, before any output file or print job):
 
@@ -770,9 +775,8 @@ Refused (error 3, before any output file or print job):
   dimension (OpenMaker refuses a collapsed or reversed inset);
 - a rounded frame on a picture, and a rounded part.
 
-Rounded-rectangle objects (type 4) stay refused, as other unsupported kinds
-are. That FileMaker Pro prints rounded frames this way is inferred from the
-model and Browse; FileMaker's printed or PDF output has not been compared.
+This print geometry is inferred from the layout model and Browse.
+FileMaker Pro's printed and PDF output for rounded frames is unmeasured.
 
 ## Translucent colors
 

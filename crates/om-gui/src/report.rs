@@ -2522,6 +2522,7 @@ fn report_object<'a>(
         ObjectKind::Text
             | ObjectKind::Field
             | ObjectKind::Rectangle
+            | ObjectKind::RoundedRectangle
             | ObjectKind::Line
             | ObjectKind::Oval
             | ObjectKind::Graphic
@@ -2713,6 +2714,9 @@ fn report_object<'a>(
 
 /// The slide-up bits a report object may carry ([`sliding`]).
 const SLIDE_UP_FLAGS: u64 = sliding::UP | sliding::RESIZE_PART | sliding::DIRECTLY_ABOVE;
+/// `kLocked` (layout-model.md 5.2.1) prevents edits in Layout mode.
+/// Like tab order, it has no effect on the printed object.
+const LAYOUT_LOCK: u64 = 0x2;
 /// `kTabOrderOmit` (layout-model.md 5.2.1, read by
 /// `LayoutObject::GetTabOrderOmitted`): the object is left out of the tab
 /// order, which nothing printed shows.
@@ -2722,9 +2726,6 @@ const TAB_ORDER_OMIT: u64 = 0x8;
 /// the same bits are the undecoded table-view options, which refuse.
 const LINE_START: u64 = 0x1000 | 0x2000;
 
-/// The object flags a report prints `kind` with: anchors, the slide-up
-/// bits, the tab order and tooltip bits, `kFixedPart` and `0x1`, and a
-/// line's start corner. Any other bit refuses the report.
 /// A web viewer (an external object with web viewer options); charts and
 /// plug-in objects are external objects too, and stay refused.
 fn is_web_viewer(object: &LayoutObject) -> bool {
@@ -2815,13 +2816,15 @@ fn web_viewer_caption(
     })
 }
 
+/// The flags a report accepts on an object of this kind. Other bits
+/// refuse the report, including a line's start bits on any other object.
 fn printed_flags(kind: ObjectKind) -> u64 {
     let line = if kind == ObjectKind::Line {
         LINE_START
     } else {
         0
     };
-    0xf000_0000 | 0x0002_4001 | TAB_ORDER_OMIT | SLIDE_UP_FLAGS | sliding::LEFT | line
+    0xf000_0000 | 0x0002_4001 | LAYOUT_LOCK | TAB_ORDER_OMIT | SLIDE_UP_FLAGS | sliding::LEFT | line
 }
 /// Tolerance, in points, for touching edges of sliding objects.
 const SLIDE_EPSILON: f64 = 0.01;

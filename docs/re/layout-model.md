@@ -1685,8 +1685,11 @@ horizontal and a vertical radius, as CSS's `border-*-radius: x y` [O: the
 six English starter solutions of FileMaker Pro 26.0.3 store their objects'
 corners this way, `0pt 0pt` for square ones and `22pt 22pt` on a button of
 Meetings' Meeting Details; reading equal x and y as one circular radius is
-inferred]. [I] A rounded frame prints as it
-displays: the fill takes the rounded shape, the borders follow the
+inferred]. [O] In a third-party file, rounded rectangles (type 6, 5.3)
+also have equal horizontal and vertical radii in the four `coordVal`
+properties of their normal self component (`om-layout`, `Layout::object_property`).
+[I] The same rounding applies to those shapes and other frames in print.
+The fill takes the rounded shape, the borders follow the
 corners, and a radius larger than half the frame's smaller side is
 reduced to it, as in CSS. FileMaker Pro's printed or PDF output of a
 rounded frame has not been compared.
