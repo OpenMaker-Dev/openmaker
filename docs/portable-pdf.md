@@ -709,6 +709,14 @@ The flag and mode checks follow [layout-model.md](re/layout-model.md)
 5.5.2. Apply in Find mode has no effect here. The record context and
 spacing are inferred. Printed results have not been compared with Pro.
 
+Each hide condition reads a snapshot of the report's variables.
+Assignments within that evaluation stay local to it. This lets a
+calculation that waits for data run again without applying side effects
+twice. FileMaker's handling of these assignments is unmeasured.
+An unanswered `Get` selector, such as `Get ( ScriptName )` without the
+script frame, leaves visibility unknown. As in Browse, nested ExecuteSQL
+evaluations do not report their own unknown answers.
+
 Preview waits for pending reads. A failed read, an unknown answer
 reported by the calculation host or an unreadable condition refuses
 the report (error 3 for PDF and Print). As a precaution, a mismatch

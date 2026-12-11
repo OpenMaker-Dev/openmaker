@@ -1799,13 +1799,13 @@ fn conditional_formula(source: &str) -> om_data::formula::Formula {
 /// only, as the starter solutions' `Get ( WindowMode ) = 0` formats do.
 pub(super) fn conditional_document() -> RenderLayout {
     let mut document = document();
-    // Omit the second record's name, calculated caption and note, the first
-    // page's subtitle and the second page's footer.
+    // Omit the first record's name, calculated caption and note, the first
+    // page's subtitle and the second page's footer. Record 7 is first.
     for (id, source) in [
         (2, "Get ( RecordID ) = 7"),
-        (3, "Self = \"Row 02 - café\""),
-        (4, "Get ( RecordNumber ) = 2"),
-        (6, "Rows::Text = \"Row 02 - café\""),
+        (3, "Self = \"Row 07 - café\""),
+        (4, "Get ( RecordNumber ) = 1"),
+        (6, "Rows::Text = \"Row 07 - café\""),
         (9, "Get ( PageNumber ) = 2"),
     ] {
         let object = &mut document.layout.objects.objects[id - 1];
@@ -1928,9 +1928,10 @@ fn conditional_formatting_and_hide_conditions_follow_the_printed_record() {
             .map(|(page, _, _)| page)
             .collect::<Vec<_>>()
     };
-    assert!(pages("Row 02 - café").is_empty());
-    assert!(pages("Row 02 - café / record 2").is_empty());
-    assert_eq!(pages("Row 07 - café"), [0]);
+    assert!(pages("Row 07 - café").is_empty());
+    assert!(pages("Row 07 - café / record 1").is_empty());
+    assert_eq!(pages("Row 02 - café"), [0]);
+    assert_eq!(pages("Row 02 - café / record 2"), [0]);
     assert_eq!(pages("Label / calculated row context"), [1, 2]);
     assert_eq!(pages("Repeated footer"), [0, 2]);
     let layout = &conditional_document().layout;
@@ -2009,11 +2010,18 @@ fn conditional_formatting_and_hide_conditions_follow_the_printed_record() {
         "Unsupported report object or calculation: 7 (Rectangle), conditional formatting"
     );
 
-    // An unreadable condition cannot expose the field or replace the PDF.
+    // Distinguish an undecodable formula from a missing one.
     let mut invalid = conditional_document();
     let field = &mut invalid.layout.objects.objects[2];
     field.calcs.hide = None;
     field.calcs.undecodable.push(om_layout::calcs::HIDE);
+    assert!(refuse(&invalid.layout).contains("calculations OpenMaker cannot read"));
+
+    // The report has no script frame. Treating ScriptName as empty would
+    // turn this condition false and print the previously hidden field.
+    let mut invalid = conditional_document();
+    invalid.layout.objects.objects[2].calcs.hide =
+        Some(conditional_formula("Get ( ScriptName ) = \"Private\""));
     c.server.lock().unwrap().refresh_render = Some(invalid);
     c.session.s.file.rendered.clear();
     c.run();

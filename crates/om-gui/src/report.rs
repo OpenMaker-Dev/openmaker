@@ -2565,6 +2565,8 @@ fn report_object<'a>(
         Some("rotation".to_owned())
     } else if options != 0 {
         Some(format!("object options {options:#x}"))
+    } else if object.has_undecodable_calcs() {
+        Some("calculations OpenMaker cannot read".to_owned())
     } else if hide != object.calcs.hide.is_some() {
         Some("inconsistent hide condition and flags".to_owned())
     } else if hide && in_portal.is_some() {
@@ -2578,8 +2580,6 @@ fn report_object<'a>(
         )
     {
         Some("conditional formatting".to_owned())
-    } else if object.has_undecodable_calcs() {
-        Some("calculations OpenMaker cannot read".to_owned())
     } else {
         None
     };

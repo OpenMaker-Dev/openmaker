@@ -315,8 +315,8 @@ fn preview_applies_conditional_formatting_per_record_like_the_pdf() {
         app.query_by_label_contains("Preview unavailable")
             .map(|n| format!("{n:?}"))
     );
-    app.get_by_label("Row 07 - café");
-    assert!(app.query_by_label_contains("Row 02 - café").is_none());
+    app.get_by_label("Row 02 - café");
+    assert!(app.query_by_label_contains("Row 07 - café").is_none());
     assert_eq!(app.query_all_by_label_contains("Wrapped text").count(), 3);
     assert!(app
         .query_by_label("Label / calculated row context")
