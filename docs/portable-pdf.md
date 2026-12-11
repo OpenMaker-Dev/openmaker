@@ -104,8 +104,8 @@ Browse reads them. Refused with 3:
   FileMaker, Task Details and Task List, have the option off. Fonts are
   covered in [report fonts](#report-fonts).
 - Calculations the report evaluates when a script prints it, with Save Records
-  as PDF or Print (unstored calculation fields, conditional formats, and
-  ExecuteSQL's own reads in them), read the running script's `$` variables and
+  as PDF or Print (unstored calculation fields, hide conditions, conditional
+  formats and ExecuteSQL's own reads in them), read the running script's `$` variables and
   its file's `$$` variables as the script set them before the step
   ([#596](https://github.com/OpenMaker-Dev/openmaker/issues/596)). A Print a
   trigger held reads the initiating script's live variables when the
@@ -156,7 +156,8 @@ a tab control's front panel, the tab controls [Tab controls](#tab-controls) list
 the portals [Portals](#portals) lists, dynamic pictures, the button icons
 [Buttons and groups](#buttons-and-groups) lists, option controls and repeating fields, rotated objects, the rounded frames
 [Rounded frames](#rounded-frames) lists,
-hide/label calculations, the conditional formatting
+label calculations, the hide conditions outside the scope of
+[Hide object when](#hide-object-when), the conditional formatting
 [Conditional formatting](#conditional-formatting) lists, the layout symbols and merge
 variables listed above, mixed rich text other than runs that differ only in color,
 unsupported character faces in the runs described below, italic text in a
@@ -618,7 +619,7 @@ Still refused (error 3, before any output file or print job):
 - a group, or a group's member, set to slide up, and a member whose top is
   in another part than its group's: how FileMaker slides grouped objects is
   unmeasured;
-- what refuses any object: rotation, hide/label calculations, unknown
+- hide conditions on buttons and groups, rotation, label calculations, unknown
   flags, the rounded frames [Rounded frames](#rounded-frames) lists and the
   conditional formatting [Conditional formatting](#conditional-formatting)
   lists.
@@ -691,6 +692,31 @@ That FileMaker prints the window's front tab is inferred from its
 display; a panel a script brings to the front with Go to Object is the
 front one from that step on. FileMaker's printed tab output has not been
 compared.
+
+## Hide object when
+
+Preview, Save Records as PDF and Print evaluate a text or field object's
+hide condition on each printed instance of its part. The record is the
+one used for [conditional formatting](#conditional-formatting), including
+the first or last record of a page or group. The condition sees the
+physical page number and the object's UUID. When needed, `Self` reads
+the field value in its repetition or the text with its merges resolved.
+A true condition (including a FileMaker `?` result) leaves the object
+out of the page entirely, including its frame, text and container data.
+Its space remains. Hide when printing still takes precedence.
+
+The flag and mode checks follow [layout-model.md](re/layout-model.md)
+5.5.2. Apply in Find mode has no effect here. The record context and
+spacing are inferred. Printed results have not been compared with Pro.
+
+Preview waits for pending reads. A failed read, an unknown answer
+reported by the calculation host or an unreadable condition refuses
+the report (error 3 for PDF and Print). As a precaution, a mismatch
+between flag `0x4` and the stored formula also refuses output, even
+though FileMaker shows an object with the flag alone. Hide conditions
+inside portal rows or on other kinds of object are unsupported. A part
+with a hide condition and sliding is refused because how a hidden
+object affects its neighbors' positions is unmeasured.
 
 ## Conditional formatting
 

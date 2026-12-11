@@ -1528,6 +1528,14 @@ fn sliding_refuses_unsupported_options_overlaps_and_cut_off_objects() {
             &|l: &mut Layout| find(l, 56).flags |= om_layout::sliding::NON_PRINTING,
             "hidden when printing",
         ),
+        (
+            &|l: &mut Layout| {
+                let fixed = find(l, 56);
+                fixed.flags |= 0x4;
+                fixed.calcs.hide = Some(conditional_formula("1"));
+            },
+            "conditionally hidden objects",
+        ),
         // The patch moved into Notes' frame.
         (
             &|l: &mut Layout| find(l, 57).bounds = Some(rect(300.0, 140.0, 24.0, 16.0)),
@@ -1770,23 +1778,40 @@ fn a_restored_pdf_opens_on_its_pages_panel_with_an_unused_page_from() {
     }
 }
 
+fn conditional_formula(source: &str) -> om_data::formula::Formula {
+    let mut schema = CalcSchema::new("Root", Locale::en_us());
+    schema.add_table(5, "Rows");
+    schema.add_occurrence(5, "Rows", 5);
+    schema.add_field(5, FieldDef::data(1, "Text", ValueType::Text));
+    let mut cx = om_data::formula::Context::new(schema.names());
+    cx.support_self = true;
+    let compiled = om_data::formula::compile(source, &cx).unwrap();
+    om_data::formula::Formula {
+        context: None,
+        formatted: Some(compiled.tokens),
+        polish: compiled.expr,
+    }
+}
+
 /// The ordinary fixture whose Text field (object 3) has one conditional
 /// format: on the record whose Text is "Row 09 - café" it fills yellow and
 /// its text turns red. The Caption field (object 4) fills yellow in Browse
 /// only, as the starter solutions' `Get ( WindowMode ) = 0` formats do.
 pub(super) fn conditional_document() -> RenderLayout {
     let mut document = document();
-    let schema = CalcSchema::new("Root", Locale::en_us());
-    let mut cx = om_data::formula::Context::new(schema.names());
-    cx.support_self = true;
-    let formula = |source: &str| {
-        let compiled = om_data::formula::compile(source, &cx).unwrap();
-        om_data::formula::Formula {
-            context: None,
-            formatted: Some(compiled.tokens),
-            polish: compiled.expr,
-        }
-    };
+    // Omit the second record's name, calculated caption and note, the first
+    // page's subtitle and the second page's footer.
+    for (id, source) in [
+        (2, "Get ( RecordID ) = 7"),
+        (3, "Self = \"Row 02 - café\""),
+        (4, "Get ( RecordNumber ) = 2"),
+        (6, "Rows::Text = \"Row 02 - café\""),
+        (9, "Get ( PageNumber ) = 2"),
+    ] {
+        let object = &mut document.layout.objects.objects[id - 1];
+        object.flags |= 0x4;
+        object.calcs.hide = Some(conditional_formula(source));
+    }
     for (id, source, fill) in [
         (3, "Self = \"Row 09 - café\"", CONDITION_FILL),
         (4, "Get ( WindowMode ) = 0", CONDITION_FILL),
@@ -1811,7 +1836,7 @@ pub(super) fn conditional_document() -> RenderLayout {
             field.uuid = Some([1; 16]);
         }
         field.calcs.conditions.push(om_layout::ConditionalFormat {
-            formula: Some(formula(source)),
+            formula: Some(conditional_formula(source)),
             condition: om_layout::CfCondition {
                 style: Some(format),
                 ..Default::default()
@@ -1863,17 +1888,24 @@ pub(super) fn conditional_samples(
 /// the condition is evaluated on each printed record with `Self` the field's
 /// value, and only where it holds does its fill and text color apply.
 #[test]
-fn conditional_formatting_prints_on_the_records_where_it_holds() {
+fn conditional_formatting_and_hide_conditions_follow_the_printed_record() {
     let temporary = tempfile::tempdir().unwrap();
     let output = std::env::var_os("OM_PDF_ARTIFACT_DIR")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| temporary.path().to_owned());
     std::fs::create_dir_all(&output).unwrap();
     let path = output.join("conditional.pdf");
+    let mut print = ScriptStep::new(43);
+    print.value = 1;
+    print.flags = flag::NO_INTERACT;
     let mut c = client(vec![
         pdf(&crate::scripting::files::file_line(&path), false),
-        exit("Get ( LastError )"),
+        var("$pdfError", "Get ( LastError )"),
+        print,
+        exit("$pdfError & \"|\" & Get ( LastError )"),
     ]);
+    let fake = Arc::new(crate::printing::tests::Fake::default());
+    c.session.set_print_dispatcher(fake.clone());
     c.server.lock().unwrap().refresh_render = Some(conditional_document());
     c.run_in(WindowState {
         layout: Some(1),
@@ -1883,11 +1915,24 @@ fn conditional_formatting_prints_on_the_records_where_it_holds() {
     });
     assert_eq!(
         c.result(),
-        "0",
+        "0|0",
         "{:?}",
         crate::scripting::host::last_failure()
     );
     let saved = std::fs::read(&path).unwrap();
+    assert_eq!(fake.jobs.lock().unwrap()[0].bytes, saved);
+    let pdf = String::from_utf8_lossy(&saved);
+    let pages = |name| {
+        text_origins(&pdf, 3, name)
+            .into_iter()
+            .map(|(page, _, _)| page)
+            .collect::<Vec<_>>()
+    };
+    assert!(pages("Row 02 - café").is_empty());
+    assert!(pages("Row 02 - café / record 2").is_empty());
+    assert_eq!(pages("Row 07 - café"), [0]);
+    assert_eq!(pages("Label / calculated row context"), [1, 2]);
+    assert_eq!(pages("Repeated footer"), [0, 2]);
     let layout = &conditional_document().layout;
     let paper = om_layout::pagination::PageSize::for_layout(layout).unwrap();
     let plan = om_layout::pagination::paginate(layout, 9, paper, &[]).unwrap();
@@ -1946,15 +1991,35 @@ fn conditional_formatting_prints_on_the_records_where_it_holds() {
     };
     assert_eq!(
         refuse(layout),
-        "Report object 3's conditional formatting was not evaluated"
+        "This report source cannot evaluate hide conditions"
     );
     let mut rectangle = layout.clone();
+    for object in &mut rectangle.objects.objects {
+        object.calcs.hide = None;
+        object.flags &= !0x4;
+    }
+    assert_eq!(
+        refuse(&rectangle),
+        "Report object 3's conditional formatting was not evaluated"
+    );
     let conditions = std::mem::take(&mut rectangle.objects.objects[2].calcs.conditions);
     rectangle.objects.objects[6].calcs.conditions = conditions;
     assert_eq!(
         refuse(&rectangle),
         "Unsupported report object or calculation: 7 (Rectangle), conditional formatting"
     );
+
+    // An unreadable condition cannot expose the field or replace the PDF.
+    let mut invalid = conditional_document();
+    let field = &mut invalid.layout.objects.objects[2];
+    field.calcs.hide = None;
+    field.calcs.undecodable.push(om_layout::calcs::HIDE);
+    c.server.lock().unwrap().refresh_render = Some(invalid);
+    c.session.s.file.rendered.clear();
+    c.run();
+    assert_eq!(c.result(), "3|3");
+    assert_eq!(std::fs::read(path).unwrap(), saved);
+    assert_eq!(fake.jobs.lock().unwrap().len(), 1);
 }
 
 #[test]

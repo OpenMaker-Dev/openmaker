@@ -66,6 +66,9 @@ A web viewer shows its frame and the caption "Web viewer: OpenMaker does not
 print web pages." instead of its page, as Print and the PDF do
 ([web viewers](portable-pdf.md#web-viewers), #278); charts and plug-in objects
 remain unavailable.
+[Hide object when](portable-pdf.md#hide-object-when) omits text and field
+objects per record. Preview waits for data the condition needs and refuses
+the page if it cannot determine visibility.
 Conditional formatting on text, fields and buttons shows record by record
 ([conditional formatting](portable-pdf.md#conditional-formatting)). Static PNG/JPEG/GIF/BMP/TIFF/WebP/SVG layout pictures and container fields are shown from the same decoded scene
 as PDF and Print ([static layout pictures](portable-pdf.md#static-layout-pictures),
