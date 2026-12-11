@@ -1189,6 +1189,26 @@ fn print_menu_shortcut_and_preview_toolbar_use_owned_fake_dispatch() {
     assert_eq!(jobs[2].options.pages, PageRange::All);
     assert!(!jobs[2].options.current_record);
     assert!(String::from_utf8_lossy(&jobs[2].bytes).contains("/Count 4"));
+    drop(jobs);
+
+    // A script with an unnamed macOS ticket needs explicit consent,
+    // even when the default button is activated with Return.
+    let ctx = app.ctx.clone();
+    app.state_mut()
+        .run_command(&ctx, crate::printing::tests::mac_print_step());
+    wait(&mut app, |a| a.script.prompt.is_some());
+    app.key_press(egui::Key::Enter);
+    app.run_steps(3);
+    assert_eq!(fake.jobs.lock().unwrap().len(), 3);
+    shot(&mut app, "print-saved-mac-settings");
+    click(&mut app, "Use the selected printer’s defaults for this job");
+    app.key_press(egui::Key::Enter);
+    wait(&mut app, |a| !a.script_running());
+    let jobs = fake.jobs.lock().unwrap();
+    assert_eq!(jobs.len(), 4);
+    assert!(jobs[3].options.current_record);
+    assert_eq!(jobs[3].options.copies, 1);
+    assert!(String::from_utf8_lossy(&jobs[3].bytes).contains("/MediaBox [0 0 612 792]"));
     assert!(!events().iter().any(|e| e.ends_with(":write")));
 }
 
