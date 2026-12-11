@@ -4412,7 +4412,8 @@ fn report_calculations_read_the_running_scripts_variables() {
 /// (#106). Stored styles compare every byte but the color's, so an explicit
 /// size 0 differs from an unset size. Runs that are not their text's
 /// partition, runs in several sizes, and a value other than the text the
-/// runs are stored for refuse with 3.
+/// runs are stored for refuse with 3. A single merge field prints in the
+/// opening run’s style.
 #[test]
 fn character_runs_print_in_their_own_colors() {
     use om_layout::{CharacterStyle, StyledRun};
@@ -4547,6 +4548,25 @@ fn character_runs_print_in_their_own_colors() {
         render(&layout, "Grüße\r\nTotal 3 overdue").unwrap_err(),
         (3, several.to_owned())
     );
+    // One whole reference: its closing delimiter's different size and
+    // color do not format any part of the displayed replacement (8.2).
+    let mut merged = layout.clone();
+    let reference = "<<Name>>";
+    let mut object = label(1, reference, rect(12.0, 10.0, width, 60.0), 12.0, false);
+    object.text_runs = vec![om_layout::TextRun::MergeField("Name".into())];
+    object.merge_source = Some(reference.into());
+    merged.objects.objects[0] = object;
+    let uniform = render(&merged, "Ada").unwrap();
+    let pieces = runs(&mut merged);
+    pieces[0].range.end = 6;
+    let mut closing = stored(6, [255, 0, 0]);
+    closing.raw[7] = 10;
+    closing.font_size = Some(10.0);
+    pieces.push(StyledRun {
+        range: 6..reference.len(),
+        style: closing,
+    });
+    assert_eq!(render(&merged, "Ada").unwrap(), uniform);
     // An explicit size of 0 is not an unset size, nor are two sizes one.
     let mixed = (3, "Mixed character styles are unsupported".to_owned());
     let mut sized = layout.clone();
