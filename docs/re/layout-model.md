@@ -532,7 +532,7 @@ MBS 16.3 examples and the harness fixtures (703 files FileMaker wrote,
 | Bit | DWARF name | Meaning and evidence |
 |---|---|---|
 | `0x1` | `kHasConditionalFormatting` (also `kCollapsed`) | the object has conditional formatting: 534 of the 547 objects with the bit have `KCFConditions` (`8a`), 47 objects with `8a` lack it [I] |
-| `0x2` | `kLocked` | locked in Layout mode [I: name; `LayoutObject::IsLocked`] |
+| `0x2` | `kLocked` | stored on rounded rectangles [O, `om-layout` decoded `LayoutObject.flags` in a third-party file]. Locked in Layout mode [I, name and `LayoutObject::IsLocked`] |
 | `0x4` | `kHasHideCondition` | "Hide object when" is on (5.5) [O] |
 | `0x8` | `kTabOrderOmit` (also `kTategaki_OBSOLETE`) | read by `LayoutObject::GetTabOrderOmitted` [I: meaning] |
 | `0x10`, `0x20`, `0x40` | `kSlideUp`, `kSlideLeft`, `kShrinkPart` | 5.8 [O] |
@@ -1688,11 +1688,10 @@ Meetings' Meeting Details; reading equal x and y as one circular radius is
 inferred]. [O] In a third-party file, rounded rectangles (type 6, 5.3)
 also have equal horizontal and vertical radii in the four `coordVal`
 properties of their normal self component (`om-layout`, `Layout::object_property`).
-[I] The same rounding applies to those shapes and other frames in print.
-The fill takes the rounded shape, the borders follow the
-corners, and a radius larger than half the frame's smaller side is
-reduced to it, as in CSS. FileMaker Pro's printed or PDF output of a
-rounded frame has not been compared.
+[I] In print, the radii of rounded rectangles and other frames determine
+both the fill and the border outline. A shared circular radius larger than
+half the frame's smaller side is reduced to it, as in CSS. FileMaker Pro's
+printed and PDF output for rounded frames is unmeasured.
 
 #### Numeric style values checked against file-contained themes
 
