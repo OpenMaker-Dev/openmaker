@@ -188,9 +188,20 @@ box on all four sides. Reports refuse word and double underline, case,
 superscript, subscript, condense, extend and other unsupported faces in these
 runs with error 3. Tab captions print without their character runs, as in
 Browse. Reports also omit style-level underline and strikethrough
-([#644](https://github.com/OpenMaker-Dev/openmaker/issues/644)). Common object flags other than the anchor, plain-text/tooltip,
-tab-order (`kTabOrderOmit`, which nothing printed shows) and slide-up bits,
-and on a line its start corner, refuse output. A line runs
+([#644](https://github.com/OpenMaker-Dev/openmaker/issues/644)).
+
+Reports accept `kVertCenter` or `kVertBottom` on text and field objects
+when the normal text style and every conditional format agree with the
+flag (property 611, layout-model.md 5.2.1). The text is positioned once by the style.
+Missing or conflicting alignment, including both flags together,
+returns error 3. This agreement rule is inferred. FileMaker Pro's
+handling of conflicting settings has not been measured. Container images
+still use graphic alignment. The effects of these flags on containers
+are unmeasured.
+
+Reports also accept anchors, conditional formatting, tooltips, fixed
+parts, tab order (`kTabOrderOmit`), sliding and a line's start corner.
+Other flags refuse output. A line runs
 between the corners its start bits name, as Browse draws it (layout-model.md
 5.3.1), without Browse's half-width extension of its ends. Sliding up and left and Hide when
 printing print as [report sliding](report-sliding.md) describes, which also lists what of them is refused. The supported slice does not silently clip oversized

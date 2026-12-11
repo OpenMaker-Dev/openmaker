@@ -3298,6 +3298,34 @@ fn field_text_keeps_its_margins_and_is_cut_at_its_text_box() {
         (792.0 - baseline - (top + first)).abs() < 0.01,
         "{baseline}"
     );
+    // Matching vertical flags move the baseline exactly once, even with
+    // asymmetric text margins. A contradiction must not pick a winner.
+    for (flag, align, fraction) in [(0x0100_0000, 1, 0.5), (0x0200_0000, 2, 1.0)] {
+        let mut tall = name.clone();
+        tall.bounds.as_mut().unwrap().bottom = 90.0;
+        tall.flags |= flag;
+        assert_eq!(render(tall.clone(), "Ada").unwrap_err().code, 3);
+        let style = tall.style.as_mut().unwrap().local_styles.as_mut().unwrap();
+        style
+            .components
+            .last_mut()
+            .unwrap()
+            .properties
+            .push(Property {
+                id: 611,
+                int: Some(align),
+                ..Default::default()
+            });
+        let report = render(tall.clone(), "Ada").unwrap();
+        let pdf = String::from_utf8_lossy(&report.bytes);
+        let [(_, _, y)] = text_origins(&pdf, 1, "Ada")[..] else {
+            panic!("the aligned field prints once");
+        };
+        let free = 80.0 - 14.0 - 10.0 - ascent - descent;
+        assert!((baseline - y - fraction * free).abs() < 0.01, "{y}");
+        tall.flags ^= 0x0300_0000;
+        assert_eq!(render(tall, "Ada").unwrap_err().code, 3);
+    }
     // With the starters' 1-point border widths on every side (a style on
     // the bottom only), the text is inset by the border too: 15 points down
     // and 5 in, as FileMaker Pro 26 clips a Task Details edit box (#536).
