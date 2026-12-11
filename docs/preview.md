@@ -55,7 +55,7 @@ Records as PDF and Print refuse merge variables,
 
 The portable PDF refusal contract also applies to Preview: bodyless reports,
 unsupported sub-summary sorts/breaks, advanced part options, the sliding [report sliding](report-sliding.md) refuses, split parts,
-layouts set to print in columns, responsive layouts, sorted, filtered or sliding portals, slide controls, objects inside any container but a group, a portal or a tab control's front panel,
+layouts set to print in columns, responsive layouts, filtered or sliding portals, sorts outside the [supported portal orders](portable-pdf.md#portals), slide controls, objects inside any container but a group, a portal or a tab control's front panel,
 dynamic pictures, the button icons portable-pdf.md lists, unsupported text/styles and overflow remain
 unavailable, except a field's text, which shows cut at the field
 ([field text](portable-pdf.md#field-text)) as it prints. A layout wider than the page shows what fits

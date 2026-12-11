@@ -2628,18 +2628,6 @@ fn report_object<'a>(
             )))
         }
         ObjectKind::Portal => match &object.portal {
-            // Browse orders a sorted portal's rows (flag 0x8 turns its
-            // stored order on) and filters them; that is not read here yet.
-            Some(portal)
-                if object.calcs.portal_filter.is_some()
-                    || (portal.flags & 0x8 != 0 && object.calcs.portal_sort.is_some()) =>
-            {
-                return Err(ReportError::unsupported(format!(
-                    "Report portal {} sorts or filters its rows; sorted and filtered portals \
-                     are unsupported",
-                    object.id
-                )))
-            }
             // A portal of the layout's own table shows the found set, which
             // a report's record does not read.
             Some(portal)
@@ -2652,7 +2640,10 @@ fn report_object<'a>(
                                 != (layout.def.as_ref())
                                     .and_then(|d| om_layout::occurrence_id(d.table_alias_key))
                         },
-                    ) => {}
+                    ) =>
+            {
+                portal_sort(object)?;
+            }
             _ => {
                 return Err(ReportError::unsupported(format!(
                     "Unsupported report portal options: {}",
@@ -2721,6 +2712,123 @@ const TAB_ORDER_OMIT: u64 = 0x8;
 /// (layout-model.md 5.3.1), drawn as Browse draws it. On other objects
 /// the same bits are the undecoded table-view options, which refuse.
 const LINE_START: u64 = 0x1000 | 0x2000;
+
+/// A stale sort order does not enable sorting (layout-model.md 5.3.2).
+/// Check the saved order before reading any rows, even for an empty portal.
+/// Only a single ordinary field of the portal's occurrence is supported.
+pub(crate) fn portal_sort(
+    object: &LayoutObject,
+) -> Result<Option<om_data::specs::SortSpec>, ReportError> {
+    let unsupported = || {
+        ReportError::unsupported(format!(
+            "Report portal {} has an unsupported sort order or filter",
+            object.id
+        ))
+    };
+    let portal = object.portal.as_ref().ok_or_else(unsupported)?;
+    if portal.flags & 0x80 != 0 || object.calcs.portal_filter.is_some() {
+        return Err(unsupported());
+    }
+    if portal.flags & 0x8 == 0 {
+        return Ok(None);
+    }
+    let bytes = object
+        .calcs
+        .portal_sort
+        .as_deref()
+        .ok_or_else(unsupported)?;
+    // Check the field count before the decoder reserves its entry array.
+    if bytes.get(2..4) != Some(&[0, 1]) {
+        return Err(unsupported());
+    }
+    let sort = om_data::specs::SortSpec::decode(bytes).ok_or_else(unsupported)?;
+    let [key] = sort.fields.as_slice() else {
+        return Err(unsupported());
+    };
+    let occurrence = om_layout::occurrence_id(portal.table_alias_key).ok_or_else(unsupported)?;
+    if key.field.occurrence.unwrap_or(occurrence) != occurrence
+        || key.field.repetition != 1
+        || key.summary.is_some()
+        || key.value_list.is_some()
+        || key.locale != 0
+        || sort.encode() != bytes
+    {
+        return Err(unsupported());
+    }
+    Ok(Some(sort))
+}
+
+/// Order the entire relationship before taking the portal's visible slice.
+/// The shared sorter treats absent fields and unstored calculations as
+/// empty keys. A report must not print a different set of rows that way.
+pub(crate) fn sorted_portal_rows(
+    file: &om_data::host::FileCalc<'_>,
+    occurrence: u64,
+    records: &[u64],
+    sort: &om_data::specs::SortSpec,
+) -> Result<Vec<u64>, ReportError> {
+    let failed =
+        || ReportError::unsupported("A report portal's sort field or records could not be read");
+    let table = file.schema.table_of(occurrence).ok_or_else(failed)?;
+    let key = sort.fields.first().ok_or_else(failed)?;
+    let field = table.fields.get(&key.field.field).ok_or_else(failed)?;
+    let hidden = match file.schema.table_context(table.id) {
+        None => file
+            .schema
+            .authenticated_account
+            .set_access
+            .as_ref()
+            .is_some_and(|access| access.hides_field_id(table.id, field.id)),
+        Some(source) => source
+            .account_info
+            .set_access
+            .as_ref()
+            .is_some_and(|access| {
+                access.hides_field_id(source.file_id(table.id), source.file_id(field.id))
+            }),
+    };
+    if field.class != om_data::host::FieldClass::Data
+        || field.global
+        || field.value_type == om_data::calc::ValueType::Container
+        || hidden
+    {
+        return Err(failed());
+    }
+    if records.len() as u64 > MAX_GROUPED_RECORDS {
+        return Err(ReportError::unsupported(format!(
+            "Sorted report portals support at most {MAX_GROUPED_RECORDS} related records"
+        )));
+    }
+    file.source.prefetch_records(table.id, records);
+    let mut visible = Vec::with_capacity(records.len());
+    for &id in records {
+        let data = file
+            .source
+            .record(table.id, id)
+            .map_err(|_| failed())?
+            .ok_or_else(failed)?;
+        if data.no_access {
+            continue;
+        }
+        if data
+            .unavailable_fields
+            .as_ref()
+            .is_some_and(|fields| fields.contains(&field.id))
+        {
+            return Err(failed());
+        }
+        visible.push(id);
+    }
+    om_data::host::sort_records(
+        file.source,
+        file.schema,
+        occurrence,
+        visible,
+        sort,
+        &file.cx(),
+    )
+    .map_err(|_| failed())
+}
 
 /// The object flags a report prints `kind` with: anchors, the slide-up
 /// bits, the tab order and tooltip bits, `kFixedPart` and `0x1`, and a

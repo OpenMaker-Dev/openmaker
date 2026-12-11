@@ -387,14 +387,7 @@ impl report::ReportContent for Content<'_, '_, '_> {
         context: report::ContentContext,
     ) -> Result<Option<Vec<u64>>, report::ReportError> {
         let (record, calc) = self.record(context)?;
-        // Unknown while its records are fetched, as a field's value is.
-        let records = calc
-            .portal_records(portal, record)
-            .ok_or(report::ReportError {
-                code: -1,
-                message: "Loading report values…".into(),
-            })?;
-        Ok(Some(records.to_vec()))
+        calc.report_portal_records(portal, record).map(Some)
     }
 }
 

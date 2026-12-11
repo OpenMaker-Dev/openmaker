@@ -2146,6 +2146,46 @@ impl<'a> Evaluator<'a> {
         })
     }
 
+    /// A sorted report cannot use Browse's cached fallback to relationship
+    /// order on a failed read. Pending reads still schedule the next frame.
+    pub(crate) fn report_portal_records(
+        &self,
+        object: &LayoutObject,
+        parent: u64,
+    ) -> Result<Vec<u64>, crate::report::ReportError> {
+        use crate::report::{self, ReportError};
+        let pending = || ReportError {
+            code: -1,
+            message: "Loading report values…".into(),
+        };
+        let Some(sort) = report::portal_sort(object)? else {
+            return self
+                .portal_records(object, parent)
+                .map(|rows| rows.to_vec())
+                .ok_or_else(pending);
+        };
+        let failed =
+            || ReportError::unsupported("A report portal's related records could not be read");
+        let occurrence = object
+            .portal
+            .as_ref()
+            .and_then(|p| om_layout::occurrence_id(p.table_alias_key))
+            .ok_or_else(failed)?;
+        let (rows, reads) = self
+            .with_host_reads(|host| {
+                let records = host
+                    .file
+                    .related_records(self.occurrence, parent, occurrence)
+                    .map_err(|_| failed())?;
+                report::sorted_portal_rows(&host.file, occurrence, &records, &sort)
+            })
+            .ok_or_else(pending)?;
+        if reads.unknown {
+            return Err(failed());
+        }
+        rows
+    }
+
     /// Resolve the displayed set before row painting: relationship order,
     /// an enabled portal sort, then the portal's filter. Incomplete sets
     /// stay pending rather than being cached as empty or partially filtered.
@@ -4736,11 +4776,19 @@ mod tests {
             &*evaluator.portal_records(&portal, 1).unwrap(),
             &[30, 10, 20]
         );
+        assert_eq!(
+            evaluator.report_portal_records(&portal, 1).unwrap(),
+            [30, 10, 20]
+        );
         calcs.forget_results();
         portal.portal.as_mut().unwrap().flags = 0x8;
         assert_eq!(
             &*evaluator.portal_records(&portal, 1).unwrap(),
             &[10, 20, 30]
+        );
+        assert_eq!(
+            evaluator.report_portal_records(&portal, 1).unwrap(),
+            [10, 20, 30]
         );
         calcs.forget_results();
         portal.calcs.portal_filter = Some(formula(&schema, "Items::Amount > 0"));
@@ -4761,6 +4809,13 @@ mod tests {
         portal.portal.as_mut().unwrap().flags = 0x8;
         portal.calcs.portal_sort = Some(label_sort());
         assert!(evaluator.portal_records(&portal, 1).is_none());
+        assert_eq!(
+            evaluator
+                .report_portal_records(&portal, 1)
+                .unwrap_err()
+                .code,
+            -1
+        );
         let wanted = calcs.wanted.borrow();
         assert_eq!(wanted.len(), 1000);
         assert!(wanted.contains(&CalcNeed::Record {
@@ -5214,6 +5269,14 @@ mod tests {
         assert_eq!(
             &*evaluator.portal_records(&portal, 1).unwrap(),
             &[30, 10, 20]
+        );
+        // Preview must not reuse the fallback Browse just cached.
+        assert_eq!(
+            evaluator
+                .report_portal_records(&portal, 1)
+                .unwrap_err()
+                .code,
+            3
         );
     }
 
