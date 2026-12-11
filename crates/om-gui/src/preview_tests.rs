@@ -1201,14 +1201,28 @@ fn print_menu_shortcut_and_preview_toolbar_use_owned_fake_dispatch() {
     app.run_steps(3);
     assert_eq!(fake.jobs.lock().unwrap().len(), 3);
     shot(&mut app, "print-saved-mac-settings");
-    click(&mut app, "Use the selected printer’s defaults for this job");
+    use egui_kittest::kittest::NodeT;
+    let consent = "Keep the choices above and use printer defaults for other settings";
+    app.get_by_label(consent).focus();
+    app.run_steps(2);
     app.key_press(egui::Key::Enter);
+    app.run_steps(3);
+    assert_eq!(fake.jobs.lock().unwrap().len(), 3);
+    assert_eq!(
+        app.get_by_label(consent).accesskit_node().toggled(),
+        Some(egui::accesskit::Toggled::True)
+    );
+    app.get_all_by_role_and_label(egui::Role::Button, "Print")
+        .last()
+        .unwrap()
+        .click();
+    app.run_steps(2);
     wait(&mut app, |a| !a.script_running());
     let jobs = fake.jobs.lock().unwrap();
     assert_eq!(jobs.len(), 4);
     assert!(jobs[3].options.current_record);
     assert_eq!(jobs[3].options.copies, 1);
-    assert!(String::from_utf8_lossy(&jobs[3].bytes).contains("/MediaBox [0 0 612 792]"));
+    assert!(String::from_utf8_lossy(&jobs[3].bytes).contains("/MediaBox [0 0 595.27 841.86]"));
     assert!(!events().iter().any(|e| e.ends_with(":write")));
 }
 

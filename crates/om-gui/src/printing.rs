@@ -89,8 +89,8 @@ impl Options {
             return Err(ReportError::unsupported("Invalid common print settings"));
         }
         let word = |n| u16::from_be_bytes([common[n], common[n + 1]]);
-        // The final word is also 0 in a macOS ticket (script-steps.md
-        // 11.6). Its meaning is unknown, so only offer it for review.
+        // The final Comm word can also be 0 when a macOS ticket follows
+        // (script-steps.md 11.6). Only offer that value for review.
         if word(0) != 0
             || !matches!(word(2), 0 | 1)
             || !matches!(word(4), 9999 | 65535)
@@ -362,18 +362,24 @@ pub(crate) fn dialog(ui: &mut egui::Ui, dialog: &mut Dialog) -> Option<crate::sc
     });
     ui.label("Inclusive physical pages of the complete report, at 100%.");
     ui.label("The range must fit the report generated after record commit.");
-    if let Some(accepted) = &mut dialog.use_defaults {
+    // Return toggles a focused checkbox. That same key must never submit.
+    let toggled = if let Some(accepted) = &mut dialog.use_defaults {
         ui.label("OpenMaker can’t restore this script’s macOS printer settings.");
-        ui.checkbox(accepted, "Use the selected printer’s defaults for this job");
+        ui.checkbox(
+            accepted,
+            "Keep the choices above and use printer defaults for other settings",
+        )
+        .changed()
     } else {
         ui.label("Driver finishing options use the queue defaults.");
-    }
+        false
+    };
     let accepted = dialog.accepted_options();
     if let Err(error) = &accepted {
         ui.colored_label(ui.visuals().error_fg_color, &error.message);
     }
     ui.label("Cancel stops before submission. Manage queued jobs in your OS print queue.");
-    let ready = accepted.is_ok() && dialog.use_defaults != Some(false);
+    let ready = accepted.is_ok() && dialog.use_defaults != Some(false) && !toggled;
     let mut answer = None;
     ui.horizontal(|ui| {
         if widgets::dialog_button(ui, "Cancel", false, true).clicked()
@@ -568,7 +574,7 @@ pub(crate) mod tests {
         step.flags = om_data::flag::RESTORE;
         step.value = 2;
         let settings = b"Comm\0\0\0\x0b\0\0\0\x01\x27\x0f\0\x01\x01\0\0";
-        let paper = crate::page_setup::tests::STORED_LETTER;
+        let paper = &crate::page_setup::tests::A4[..37];
         for (key, common) in [(0x87, paper), (0x88, settings.as_slice())] {
             let mut bytes = common.to_vec();
             let xml = br#"<?xml version="1.0"?><plist><dict/></plist>"#;

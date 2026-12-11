@@ -78,7 +78,8 @@ and closing plist tag only. It never interprets the driver data or sends
 it to a printer. With such a ticket, Print requires the dialog and
 explicit agreement to use the selected printer's defaults for settings
 OpenMaker cannot restore. The portable choices still apply. Until the
-user agrees, both the Print button and Return are disabled. With dialog
+user agrees, both the Print button and Return are disabled. Return on
+the checkbox changes the choice without submitting the job. With dialog
 Off the step returns 3. This fallback is an OpenMaker choice. Native
 handling of these tickets remains unmeasured.
 
