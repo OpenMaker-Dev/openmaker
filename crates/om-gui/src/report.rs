@@ -2717,14 +2717,14 @@ const SLIDE_UP_FLAGS: u64 = sliding::UP | sliding::RESIZE_PART | sliding::DIRECT
 /// `LayoutObject::GetTabOrderOmitted`): the object is left out of the tab
 /// order, which nothing printed shows.
 const TAB_ORDER_OMIT: u64 = 0x8;
+/// Pro saves `kSelected` on the selected layout object (layout-model.md
+/// 5.2.1, 10.5). Selection belongs to Layout mode.
+const SELECTED: u64 = 0x0040_0000;
 /// `kLineStartLeft` and `kLineStartTop`: the corner a line starts at
 /// (layout-model.md 5.3.1), drawn as Browse draws it. On other objects
 /// the same bits are the undecoded table-view options, which refuse.
 const LINE_START: u64 = 0x1000 | 0x2000;
 
-/// The object flags a report prints `kind` with: anchors, the slide-up
-/// bits, the tab order and tooltip bits, `kFixedPart` and `0x1`, and a
-/// line's start corner. Any other bit refuses the report.
 /// A web viewer (an external object with web viewer options); charts and
 /// plug-in objects are external objects too, and stay refused.
 fn is_web_viewer(object: &LayoutObject) -> bool {
@@ -2815,13 +2815,15 @@ fn web_viewer_caption(
     })
 }
 
+/// The flags a report accepts on an object of this kind. Other bits
+/// refuse the report, including a line's start bits on any other object.
 fn printed_flags(kind: ObjectKind) -> u64 {
     let line = if kind == ObjectKind::Line {
         LINE_START
     } else {
         0
     };
-    0xf000_0000 | 0x0002_4001 | TAB_ORDER_OMIT | SLIDE_UP_FLAGS | sliding::LEFT | line
+    0xf000_0000 | 0x0002_4001 | SELECTED | TAB_ORDER_OMIT | SLIDE_UP_FLAGS | sliding::LEFT | line
 }
 /// Tolerance, in points, for touching edges of sliding objects.
 const SLIDE_EPSILON: f64 = 0.01;

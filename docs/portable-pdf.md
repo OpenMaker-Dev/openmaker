@@ -188,9 +188,11 @@ box on all four sides. Reports refuse word and double underline, case,
 superscript, subscript, condense, extend and other unsupported faces in these
 runs with error 3. Tab captions print without their character runs, as in
 Browse. Reports also omit style-level underline and strikethrough
-([#644](https://github.com/OpenMaker-Dev/openmaker/issues/644)). Common object flags other than the anchor, plain-text/tooltip,
-tab-order (`kTabOrderOmit`, which nothing printed shows) and slide-up bits,
-and on a line its start corner, refuse output. A line runs
+([#644](https://github.com/OpenMaker-Dev/openmaker/issues/644)). A saved Layout mode selection (`kSelected`, layout-model.md 5.2.1
+and 10.5) is treated as editing state. Its lack of effect on paper is
+inferred. Reports also allow anchors, the conditional formatting, tooltip,
+`kFixedPart`, tab-order and sliding bits, and a line's start corner.
+Other flags refuse output. A line runs
 between the corners its start bits name, as Browse draws it (layout-model.md
 5.3.1), without Browse's half-width extension of its ends. Sliding up and left and Hide when
 printing print as [report sliding](report-sliding.md) describes, which also lists what of them is refused. The supported slice does not silently clip oversized
