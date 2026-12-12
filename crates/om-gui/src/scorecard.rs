@@ -302,7 +302,7 @@ fn file_card(path: &Path, dir: &Path, desktop: &Desktop) -> FileCard {
             return card;
         }
     }
-    measure_opened(&mut card, &mut *provider, Some(path), desktop);
+    measure_opened(&mut card, &mut *provider, Some(path), desktop, true);
     provider.close();
     card
 }
@@ -316,6 +316,7 @@ fn measure_opened(
     provider: &mut dyn DataProvider,
     path: Option<&Path>,
     desktop: &Desktop,
+    opened_locally: bool,
 ) {
     let schema = match provider.calc_schema() {
         Ok(Some(schema)) => schema,
@@ -326,7 +327,7 @@ fn measure_opened(
         }
     };
     let (tables, prohibited) = match path {
-        Some(path) => tables(path, &schema).unwrap_or_else(|error| {
+        Some(path) => tables(path, &schema, opened_locally).unwrap_or_else(|error| {
             card.open.error = Some(error);
             Default::default()
         }),
@@ -432,8 +433,14 @@ type Prohibited = BTreeSet<(u64, u64)>;
 
 /// Each base table of the file through the record planner the provider
 /// plans creation and edits with (`table_plan`): its definitions read
-/// from the file, in the open file's calculation schema.
-fn tables(path: &Path, schema: &CalcSchema) -> Result<(Vec<TableCard>, Prohibited), String> {
+/// from the file, in the open file's calculation schema. A hosted
+/// measurement can also have a local copy of the definitions. The
+/// connection determines which auto-entry rules the desktop can run.
+fn tables(
+    path: &Path,
+    schema: &CalcSchema,
+    opened_locally: bool,
+) -> Result<(Vec<TableCard>, Prohibited), String> {
     let file = om_hbam::HbamFile::open(path).map_err(|e| e.to_string())?;
     let tree = file.key_tree().map_err(|e| e.to_string())?;
     let catalog = om_hbam::Catalog::from_tree(&tree).map_err(|e| e.to_string())?;
@@ -453,7 +460,7 @@ fn tables(path: &Path, schema: &CalcSchema) -> Result<(Vec<TableCard>, Prohibite
                 .map(|f| (table.id, f.id)),
         );
         let name = table.name.clone();
-        let refusals = plan_refusals(table, &tree, schema);
+        let refusals = plan_refusals(table, &tree, schema, opened_locally);
         cards.push(TableCard {
             name,
             writable: refusals.is_empty(),
@@ -471,10 +478,12 @@ fn plan_refusals(
     mut table: om_hbam::Table,
     tree: &om_hbam::KeyTree<'_>,
     schema: &CalcSchema,
+    opened_locally: bool,
 ) -> Vec<Refusal> {
     let mut refusals = Vec::new();
     for _ in 0..=table.fields.len() {
-        let Err(error) = RecordPlan::from_file_schema(&table, tree, schema) else {
+        let Err(error) = RecordPlan::from_desktop_file_schema(&table, tree, schema, opened_locally)
+        else {
             break;
         };
         let named = |name: &str| {

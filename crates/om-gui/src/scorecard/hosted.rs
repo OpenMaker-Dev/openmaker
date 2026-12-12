@@ -317,7 +317,7 @@ fn measure_file(
     {
         let mut reads = ReadOnly(&mut a);
         extra.host = reads.host_application_version();
-        measure_opened(card, &mut reads, local, desktop);
+        measure_opened(card, &mut reads, local, desktop, false);
         extra.layouts = card.layouts.len();
         extra.finds = find_and_sort(&mut reads, read_only, &mut extra.left);
         extra.pages = page_counts(&mut reads);
