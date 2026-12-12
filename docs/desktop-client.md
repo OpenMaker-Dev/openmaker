@@ -793,6 +793,30 @@ Browse shows no authoring part tabs or object kind captions.
 - A window asks its provider for what its calculations lack once per
   frame, all of it in one request. The request carries the window's token
   for its current layout, page revision, view and found set.
+  - While a script is executing, the script's thread answers the
+    window's request between steps, so the window draws related fields,
+    portals and calculations as the script moves through layouts and
+    records. Only a related set whose read would download a table in bulk
+    and hold the script up waits
+    ([#1245](https://github.com/OpenMaker-Dev/openmaker/issues/1245)):
+    one the host's value index cannot answer and no kept scan holds
+    (above), or one whose hop past the first would read more than one
+    record of the table before it that was not read yet, every record of
+    it after `×`. The rest of the request is answered. Meanwhile the
+    window draws the results it drew before the set was needed (nothing
+    on a layout or record it had not shown). It does not ask for the set
+    again on frames that change nothing. It asks once the script pauses,
+    waits at a dialog or ends, which read it in full, and again when the
+    window's data changes, as when the script commits a key the index can
+    answer. A calculation the script evaluates still reads such a set
+    within its step. Not covered: while the window holds an unsaved
+    change to a match field, or a new record not saved yet, it matches
+    over its draft and asks for the related table's rows as single
+    records, which are read between steps however many they are.
+    FileMaker Pro redraws the window during a script unless Freeze Window
+    is on (Claris documentation, not measured here); whether it draws a
+    set it must scan for before the script's next step is unmeasured, and
+    holding it is OpenMaker's choice.
   - The found set counts as changed after every find, omit or sort that
     replaced it, also one that keeps its counts.
   - When any of them changes, or the window's file closes, the token is

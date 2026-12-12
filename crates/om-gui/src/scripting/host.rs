@@ -509,7 +509,16 @@ impl<'a> WorkerHost<'a> {
                     self.s.observe(&request);
                     let current = self.s.file.window.id();
                     let provider = self.provider.get_mut().as_mut();
-                    let reply = worker::handle_in(provider, self.store, job.window, request);
+                    let reply = match request {
+                        // A window drawn between the script's steps: a
+                        // read that would scan a whole table waits until
+                        // the script pauses, shows a dialog or ends; the
+                        // rest is read now (#1245).
+                        Request::CalcData { needs, cancel } if wait_for.is_none() => {
+                            worker::calc_data_between_steps(provider, job.window, needs, &cancel)
+                        }
+                        request => worker::handle_in(provider, self.store, job.window, request),
+                    };
                     // Asked of the provider that answered, before the switch
                     // back may make another file's current.
                     let held = worker::holds_in_transaction(provider);
