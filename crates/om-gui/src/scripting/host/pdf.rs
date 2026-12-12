@@ -397,7 +397,7 @@ impl WorkerHost<'_> {
     }
 
     /// The records of `portal`'s occurrence related to
-    /// `selected[context.record]`, in the relationship's order.
+    /// `selected[context.record]`, in the portal's display order.
     fn report_portal_records(
         &mut self,
         found: &[i64],
@@ -410,10 +410,23 @@ impl WorkerHost<'_> {
         let related = (portal.portal.as_ref())
             .and_then(|p| om_layout::occurrence_id(p.table_alias_key))
             .ok_or_else(|| ReportError::unsupported("A report portal's table is invalid"))?;
-        CalcHost::related_records(self, occurrence, record, related).map_err(|e| ReportError {
-            code: if e.code() == 0 { 3 } else { e.code() },
-            message: "A report portal's related records could not be read".into(),
-        })
+        let records =
+            CalcHost::related_records(self, occurrence, record, related).map_err(|e| {
+                ReportError {
+                    code: if e.code() == 0 { 3 } else { e.code() },
+                    message: "A report portal's related records could not be read".into(),
+                }
+            })?;
+        // A related draft stands alone and has no stored id to fetch or
+        // sort. The host reads its values from the open record.
+        if matches!(records.as_slice(), [id] if super::is_begun(*id)) {
+            return Ok(records);
+        }
+        let Some(sort) = report::portal_sort(portal)? else {
+            return Ok(records);
+        };
+        self.file(|file| report::sorted_portal_rows(file, related, &records, &sort))
+            .ok_or_else(|| ReportError::unsupported("Missing schema for a sorted report portal"))?
     }
 
     /// Make `selected[context.record]` the report's record, at its found-set

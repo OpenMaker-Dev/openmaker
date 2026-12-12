@@ -2478,8 +2478,7 @@ fn tab_controls_print_their_front_panel_and_tabs() {
     front.objects.objects[2].children = vec![54, 55];
     assert_eq!(
         render(&front).unwrap_err().message,
-        "Report portal 55 sorts or filters its rows; sorted and filtered portals are \
-         unsupported"
+        "Report portal 55 has an unsupported sort order or filter"
     );
 
     // Tabs keep their panel's equal corner radii, as Browse draws them:
@@ -2718,7 +2717,7 @@ fn portals_print_their_visible_rows_with_each_rows_record() {
     let border = pixel(300.0, 20.5);
     assert!(border[0] < 100, "{border:?}");
 
-    // A sorted or filtered portal, a first-row object outside the first
+    // An unreadable sort order, a first-row object outside the first
     // row, and a source that reads no related records refuse.
     let refuse = |layout: &Layout| render(layout, vec![101]).unwrap_err().message;
     let mut sorted = layout.clone();
@@ -2726,8 +2725,7 @@ fn portals_print_their_visible_rows_with_each_rows_record() {
     sorted.objects.objects[0].calcs.portal_sort = Some(vec![0]);
     assert_eq!(
         refuse(&sorted),
-        "Report portal 40 sorts or filters its rows; sorted and filtered portals are \
-         unsupported"
+        "Report portal 40 has an unsupported sort order or filter"
     );
     let mut low = layout.clone();
     low.objects.objects[1].bounds = Some(rect(10.0, 30.0, 200.0, 20.0));

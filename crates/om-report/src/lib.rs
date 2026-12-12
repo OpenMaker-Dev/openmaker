@@ -137,7 +137,8 @@ pub trait ReportContent {
     }
 
     /// The related records `portal` shows for the record in `context`, in
-    /// the relationship's order; `None` when this source does not read
+    /// display order, before applying the initial row and visible row count.
+    /// `None` when this source does not read
     /// them. A pending read is an error, as for text.
     fn portal_records(
         &mut self,

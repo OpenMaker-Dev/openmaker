@@ -664,14 +664,23 @@ scrolling prints), laid out as Browse lays them out:
   top borders and the row; their fields, container fields, merge fields,
   conditional formatting and `LayoutObjectUUID` read the row's record
   (`Context::with_portal`, row number from 1), as a Browse portal row does.
-- Related records come in the relationship's order: the script host's
-  related records for PDF and Print, the window's portal records for
-  Preview.
+- Related rows follow the relationship's order unless the portal has
+  Sort portal records on (flag `0x8`, layout-model.md 5.3.2). A stored
+  order alone has no effect. Preview, PDF and Print sort the full set of
+  visible related records before taking the initial row and row count.
+  A missing sort row holds Preview while loading. A failed read refuses
+  the report even if Browse has cached the relationship order as a fallback.
+- The supported order uses one ordinary stored data field of the
+  portal's occurrence, first repetition, ascending or descending, with
+  the field's collation and the stored empty-values option. Reports use
+  Browse's sorter and its record ID tie break. A sorted portal can have
+  up to 10,000 related records, the same bound as a grouped report.
 
 Refused (error 3, before any output file or print job):
 
-- a portal that sorts (flag `0x8` with a stored order) or filters its rows,
-  whose order is not read for reports yet;
+- a portal with a filter, a missing or unreadable enabled sort, a
+  noncanonical sort stream or a sort outside those options, including
+  containers, global fields, calculations, custom orders and summary fields.
 - a portal of the layout's own table, which shows the found set;
 - a portal or a portal's object set to slide up, a group or portal inside
   a portal, an object outside the first row, and portal options this
