@@ -3048,6 +3048,9 @@ fn pages_show_the_layout_background_and_the_body_fill_below_the_last_part() {
 #[test]
 fn field_and_text_borders_follow_the_layout_and_line_styles() {
     let mut name = field(1, 1, rect(10.0, 10.0, 200.0, 30.0));
+    // Model a field selected when the layout was saved. Its
+    // printed border and fill still depend on the layout setting alone.
+    name.flags |= 0x0040_0000;
     name.style
         .as_mut()
         .unwrap()

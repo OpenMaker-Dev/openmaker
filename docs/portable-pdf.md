@@ -202,11 +202,12 @@ superscript, subscript, condense, extend and other unsupported faces in these
 runs with error 3. Tab captions print without their character runs, as in
 Browse. Reports also omit style-level underline and strikethrough
 ([#644](https://github.com/OpenMaker-Dev/openmaker/issues/644)). Reports
-accept the Layout mode lock (`kLocked`) and tab-order omission
-(`kTabOrderOmit`) on printable objects. Neither is expected to affect
-output (layout-model.md 5.2.1). Reports also accept the anchor, conditional
-formatting, tooltip, sliding and `kFixedPart` bits and, on a line, its start
-corner. Text and field objects can also carry the two visibility flags
+accept the Layout mode lock (`kLocked`), saved selection (`kSelected`) and
+tab-order omission (`kTabOrderOmit`) on printable objects. Their lack of
+effect on paper is inferred (layout-model.md 5.2.1 and 10.5).
+Reports also accept the anchor, conditional formatting, tooltip, sliding
+and `kFixedPart` bits and, on a line, its start corner.
+Text and field objects can also carry the two visibility flags
 described under [Hide object when](#hide-object-when). Other flags refuse
 output. A line runs between the corners its start bits name
 (layout-model.md 5.3.1), without Browse's half-width

@@ -2753,6 +2753,9 @@ const LAYOUT_LOCK: u64 = 0x2;
 /// `LayoutObject::GetTabOrderOmitted`): the object is left out of the tab
 /// order, which nothing printed shows.
 const TAB_ORDER_OMIT: u64 = 0x8;
+/// Pro saves `kSelected` on the selected layout object (layout-model.md
+/// 5.2.1, 10.5). Selection belongs to Layout mode.
+const SELECTED: u64 = 0x0040_0000;
 /// `kLineStartLeft` and `kLineStartTop`: the corner a line starts at
 /// (layout-model.md 5.3.1), drawn as Browse draws it. On other objects
 /// the same bits are the undecoded table-view options, which refuse.
@@ -2976,6 +2979,7 @@ fn printed_flags(kind: ObjectKind) -> u64 {
     0xf000_0000
         | 0x0002_4001
         | LAYOUT_LOCK
+        | SELECTED
         | TAB_ORDER_OMIT
         | SLIDE_UP_FLAGS
         | sliding::LEFT
