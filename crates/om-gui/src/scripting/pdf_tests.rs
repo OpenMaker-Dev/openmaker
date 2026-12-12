@@ -316,9 +316,8 @@ pub(super) fn picture_document() -> RenderLayout {
     document
 }
 
-/// A field beside an ordinary button (no icon) and a group of a filled
-/// rectangle and a caption, at the group's origin: buttons and groups as a
-/// report prints them (#263).
+/// A field beside a button and a group with a caption over a filled
+/// rounded rectangle at the group's origin (#263).
 pub(super) fn button_group_document() -> RenderLayout {
     let mut document = document();
     let fill = Color {
@@ -327,11 +326,14 @@ pub(super) fn button_group_document() -> RenderLayout {
         blue: 0.85,
         alpha: 1.0,
     };
+    let mut backdrop_style = style(12.0, false, Some(fill));
+    rounded(&mut backdrop_style, 12.0, 6, 2.0, BLUE);
     let backdrop = LayoutObject {
         id: 21,
-        object_type: 5,
+        object_type: 6,
+        flags: 0x2, // Locked in Layout mode, still printable.
         bounds: Some(rect(0.0, 0.0, 260.0, 56.0)),
-        style: Some(style(12.0, false, Some(fill))),
+        style: Some(backdrop_style),
         parent: Some(20),
         ..Default::default()
     };
@@ -2129,11 +2131,14 @@ fn buttons_and_groups_print_and_other_containers_stay_refused() {
     let near = |p: image::Rgba<u8>, rgb: [f64; 3]| {
         (0..3).all(|i| (f64::from(p[i]) - rgb[i] * 255.0).abs() <= 3.0)
     };
-    // Inside the group's backdrop, below its caption; inside the button.
+    // The group's type 6 backdrop has 12 pt corners and a 2 pt border.
+    // Across its top-left arc the page gives way to the stroke, then the fill.
+    assert!(near(pixel(12.0, 120.0), [1.0, 1.0, 1.0]));
+    assert!(near(pixel(16.0, 124.0), [0.2, 0.4, 0.8]));
     assert!(
-        near(pixel(17.0, 170.0), [0.85, 0.92, 0.85]),
+        near(pixel(19.0, 127.0), [0.85, 0.92, 0.85]),
         "{:?}",
-        pixel(17.0, 170.0)
+        pixel(19.0, 127.0)
     );
     assert!(
         near(pixel(450.0, 148.0), [0.8, 0.85, 0.95]),
@@ -2268,10 +2273,10 @@ fn buttons_and_groups_print_and_other_containers_stay_refused() {
         }
     };
     assert_eq!(
-        refuse(&edited(30, &|o| corners(o, &|length, id| if id == 33 {
+        refuse(&edited(21, &|o| corners(o, &|length, id| if id == 33 {
             length.value = 0.0;
         }))),
-        "Report object 30 has corners of different radii; only equal corners print"
+        "Report object 21 has corners of different radii; only equal corners print"
     );
     assert_eq!(
         refuse(&edited(30, &|o| corners(o, &|length, _| length.unit = 1))),

@@ -2532,6 +2532,7 @@ fn report_object<'a>(
         ObjectKind::Text
             | ObjectKind::Field
             | ObjectKind::Rectangle
+            | ObjectKind::RoundedRectangle
             | ObjectKind::Line
             | ObjectKind::Oval
             | ObjectKind::Graphic
@@ -2729,6 +2730,9 @@ fn report_object<'a>(
 
 /// The slide-up bits a report object may carry ([`sliding`]).
 const SLIDE_UP_FLAGS: u64 = sliding::UP | sliding::RESIZE_PART | sliding::DIRECTLY_ABOVE;
+/// `kLocked` (layout-model.md 5.2.1) prevents edits in Layout mode.
+/// Like tab order, it has no effect on the printed object.
+const LAYOUT_LOCK: u64 = 0x2;
 /// `kTabOrderOmit` (layout-model.md 5.2.1, read by
 /// `LayoutObject::GetTabOrderOmitted`): the object is left out of the tab
 /// order, which nothing printed shows.
@@ -2828,16 +2832,21 @@ fn web_viewer_caption(
     })
 }
 
-/// Along with anchors, sliding, tab order, tooltip, `kFixedPart` and
-/// conditional formatting, accept a line's start corner or the two hide
-/// condition bits on text and fields. Any other bit refuses the report.
+/// The flags a report accepts on an object of this kind. Other bits
+/// refuse the report, including a line's start bits on any other object.
 fn printed_flags(kind: ObjectKind) -> u64 {
     let specific = match kind {
         ObjectKind::Line => LINE_START,
         ObjectKind::Text | ObjectKind::Field => 0x4 | 0x100,
         _ => 0,
     };
-    0xf000_0000 | 0x0002_4001 | TAB_ORDER_OMIT | SLIDE_UP_FLAGS | sliding::LEFT | specific
+    0xf000_0000
+        | 0x0002_4001
+        | LAYOUT_LOCK
+        | TAB_ORDER_OMIT
+        | SLIDE_UP_FLAGS
+        | sliding::LEFT
+        | specific
 }
 /// Tolerance, in points, for touching edges of sliding objects.
 const SLIDE_EPSILON: f64 = 0.01;
