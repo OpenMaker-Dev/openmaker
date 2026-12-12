@@ -1821,8 +1821,8 @@ impl NativeProvider {
             // A failed need is left out of the answer, which the caller
             // reads as failed; the others still count.
             let _ = recorder.fetch(&schema, need, &cx);
-            // One that came to a scan this read may not make waits for a
-            // later read, unanswered and not failed (#1245).
+            // A need that came to a scan this read may not make is left
+            // for a later read: unanswered, not failed (#1245).
             if source.pending().reads > waited {
                 deferred.push(need.clone());
             }

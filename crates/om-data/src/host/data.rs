@@ -236,9 +236,9 @@ pub struct CalcData {
     pub retry_after: Option<std::time::Duration>,
     /// Needs left unread because reading them would scan a whole table
     /// ([`crate::DataProvider::calc_data_without_scans`], #1245): they
-    /// are not failures, and are to be asked again in full once whoever
-    /// asked this way no longer must. It describes one answer, so
-    /// [`CalcData::merge`] ignores it.
+    /// are not failures, and are to be asked again by a read that may
+    /// scan (a window's, once the script it waited for yields). It
+    /// describes one answer, so [`CalcData::merge`] ignores it.
     pub deferred: Vec<CalcNeed>,
 }
 

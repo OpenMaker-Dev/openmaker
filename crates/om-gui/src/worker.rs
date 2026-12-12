@@ -1587,8 +1587,6 @@ fn answer(
     }
 }
 
-/// Run a provider call, turning a panic into a [`DataError`]. An error
-/// after the connection was lost says so ([`DataError::lost`]).
 /// [`Request::CalcData`] for window `window` while a script runs on this
 /// thread, served between its steps (`WorkerHost::pump`): what would scan
 /// a whole table is not read but listed as deferred, for the window to ask
@@ -1610,6 +1608,8 @@ pub(crate) fn calc_data_between_steps(
     }
 }
 
+/// Run a provider call, turning a panic into a [`DataError`]. An error
+/// after the connection was lost says so ([`DataError::lost`]).
 pub(crate) fn contain<T>(
     provider: &mut dyn DataProvider,
     call: impl FnOnce(&mut dyn DataProvider) -> Result<T, DataError>,
