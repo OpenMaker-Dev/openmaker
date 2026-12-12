@@ -191,6 +191,26 @@ GetField left the result alone before and after Commit. This measured
 scripted Set Field. Interactive edits were outside the run.
 [Set Field ordering](https://github.com/OpenMaker-Dev/openmaker/issues/39#issuecomment-7209664301)
 
+### A modification timestamp and a recursive GetField helper
+
+In a separate local FileMaker Pro 26.1.1 test, a replacing Text calculation
+(`0x88`) read its previous value and a Modification Timestamp (`0x01`).
+It appended a snapshot from a recursive helper reading two ordinary Text
+fields by name. A control read just one of them without recursion.
+Both appended at New Record with empty inputs. Set Field left the
+timestamp and history alone while the record was open. Commit after an
+assignment appended again with the final values, even on the first
+commit, an assignment of the same value or a change to an unrelated
+field. Opening an existing record and committing without an edit left
+both cells unchanged. The saved results survived reopening.
+[Recursive and single-read comparison](https://github.com/OpenMaker-Dev/openmaker/issues/39#issuecomment-7209355245)
+and [commit timing](https://github.com/OpenMaker-Dev/openmaker/issues/39#issuecomment-7209580266).
+
+The observations are consistent with a modification trigger. Comparing
+the displayed timestamps alone cannot identify it as two appends can
+occur in the same second. Neither run established which script variables
+a helper sees, or the ordering of reads of other calculated auto-entries.
+
 ## Fixed field definition
 
 The definition is at `<base-table>/3/5/<field>/2`. The decoder accepts exactly
