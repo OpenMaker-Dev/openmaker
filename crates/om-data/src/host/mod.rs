@@ -1151,7 +1151,13 @@ impl CalcHost for FileHost<'_> {
         self.reads.unknown |= self.session.unknown_answer(selector);
         self.session
             .get(selector, context, &self.file)
-            .unwrap_or_else(|| Ok(Value::empty_text()))
+            .unwrap_or_else(|| {
+                // A report's FileHost has no script frame for selectors
+                // such as ScriptName. Its empty fallback must never decide
+                // that a conditionally hidden object can print.
+                self.reads.unknown |= self.session.report_page_number.is_some();
+                Ok(Value::empty_text())
+            })
     }
 
     fn variables(&mut self, scope: VarScope) -> &mut Variables {

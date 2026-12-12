@@ -717,6 +717,38 @@ impl report::ReportContent for HostContent<'_, '_, '_> {
         )
     }
 
+    fn hidden(
+        &mut self,
+        object: &LayoutObject,
+        context: report::ContentContext,
+    ) -> Result<bool, ReportError> {
+        use report::visibility;
+        let record = self.host.report_at(self.found, self.selected, context);
+        let session = self
+            .host
+            .report_session
+            .as_ref()
+            .ok_or_else(visibility::unresolved)?;
+        self.host
+            .file_with_source(|file, source| {
+                // A schema fetch may cause this evaluation to be repeated.
+                // Read the script's variables without changing them on retry.
+                let (mut locals, mut globals) = self.host.lent.clone().unwrap_or_else(|| {
+                    let vars = &self.host.s.file.variables;
+                    (vars.clone(), vars.clone())
+                });
+                let mut host =
+                    om_data::host::FileHost::new(*file, session, &mut locals, &mut globals);
+                let result =
+                    visibility::hidden(&mut host, object, self.occurrence, record, context.group);
+                if source.has_missing() {
+                    return Err(visibility::unresolved());
+                }
+                result
+            })
+            .ok_or_else(visibility::unresolved)?
+    }
+
     fn conditions(
         &mut self,
         object: &LayoutObject,
