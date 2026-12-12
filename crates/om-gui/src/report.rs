@@ -434,6 +434,32 @@ fn rounded_border(
     Ok(())
 }
 
+fn covers_text(rich: &om_layout::StyledText) -> bool {
+    let runs = &rich.character_runs;
+    let text = rich.text.as_str();
+    runs.first().is_some_and(|r| r.range.start == 0)
+        && runs.last().is_some_and(|r| r.range.end == text.len())
+        && runs.windows(2).all(|w| w[0].range.end == w[1].range.start)
+        && runs.iter().all(|r| {
+            r.range.start < r.range.end
+                && text.is_char_boundary(r.range.start)
+                && text.is_char_boundary(r.range.end)
+        })
+}
+
+/// A replacement takes the opening delimiter's character style
+/// (layout-model.md 8.2). Only when it replaces the entire object can
+/// we use that one style without remapping any remaining literal runs.
+fn single_merge_field(object: &LayoutObject, rich: &om_layout::StyledText) -> bool {
+    object.kind() == ObjectKind::Text
+        && matches!(
+            object.text_runs.as_slice(),
+            [om_layout::TextRun::MergeField(_)]
+        )
+        && object.merge_source.as_deref() == Some(rich.text.as_str())
+        && covers_text(rich)
+}
+
 /// `object`'s text style with the conditional formats `conditions` laid
 /// over it as Browse lays them: over the theme and local style, and then
 /// over a stored character style, whose font, size, color and faces a
@@ -446,13 +472,16 @@ fn text_style(
     let mut style = crate::document::text_style(layout, object, conditions, 1);
     if let Some(rich) = &object.rich_text {
         if let Some(first) = rich.character_runs.first() {
-            // A text object's or button's runs in several colors print each
+            // A single merge field uses only the opening run. Otherwise
+            // a text object's or button's runs in several colors print each
             // in its own (`run_colors`); runs in several fonts, sizes or
             // faces, and a field's in several anything, are refused.
             let colors = matches!(object.kind(), ObjectKind::Text | ObjectKind::Button);
-            if (rich.character_runs.iter()).any(|r| {
-                r.style != first.style && !(colors && same_but_color(&r.style, &first.style))
-            }) {
+            if !single_merge_field(object, rich)
+                && (rich.character_runs.iter()).any(|r| {
+                    r.style != first.style && !(colors && same_but_color(&r.style, &first.style))
+                })
+            {
                 return Err(ReportError::unsupported(
                     "Mixed character styles are unsupported",
                 ));
@@ -571,15 +600,16 @@ fn same_but_color(a: &om_layout::CharacterStyle, b: &om_layout::CharacterStyle) 
 /// and LF, which break paragraphs, have none), when `object`'s character
 /// runs give its text more than one, as Browse colors them (a run's color,
 /// else the object's text color, else black; `rich_text::text_format`).
-/// `None` for one color, for no text, and when a conditional format's color
-/// replaces every run's.
+/// `None` for one color, no text, a single merge field, or a conditional
+/// format that sets the color of every run.
 ///
 /// Refused with 3 rather than coloring the wrong characters:
 /// - runs that are not the stored text's complete partition, in order, on
 ///   character boundaries, as the layout decoder gives them;
 /// - a field's layout runs: its record value carries its own styles;
 /// - a value that differs from the text the runs are stored for (merged
-///   fields or symbols, a label calculation) or a case transform.
+///   text other than a single merge field, symbols, a label calculation)
+///   or a case transform.
 fn run_colors(
     layout: &Layout,
     object: &LayoutObject,
@@ -594,19 +624,14 @@ fn run_colors(
     let Some(first) = runs.first() else {
         return Ok(None);
     };
-    if value.is_empty() || runs.iter().all(|r| r.style.color == first.style.color) {
+    if value.is_empty()
+        || runs.iter().all(|r| r.style.color == first.style.color)
+        || single_merge_field(object, rich)
+    {
         return Ok(None);
     }
     let text = rich.text.as_str();
-    let partition = runs.first().is_some_and(|r| r.range.start == 0)
-        && runs.last().is_some_and(|r| r.range.end == text.len())
-        && runs.windows(2).all(|w| w[0].range.end == w[1].range.start)
-        && runs.iter().all(|r| {
-            r.range.start < r.range.end
-                && text.is_char_boundary(r.range.start)
-                && text.is_char_boundary(r.range.end)
-        });
-    if !partition {
+    if !covers_text(rich) {
         return Err(ReportError::unsupported(format!(
             "Report object {}'s character runs do not cover its text in order",
             object.id

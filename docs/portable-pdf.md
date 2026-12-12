@@ -178,8 +178,19 @@ runs that are not their text's partition in order on character boundaries (the
 layout decoder always gives one), a field's layout runs (its record value
 carries its own styles), and a merged or calculated value, a `{{PageNumber}}` or
 a case transform in several colors. Runs in several fonts, sizes or faces, and
-several paragraph styles, are refused. A text object's, button's or field's
-underlined (face `0x0400`) and struck-through (`0x0001`) runs, the faces their
+several paragraph styles, are refused.
+
+When a text object consists of one merge field, its whole replacement
+takes the opening delimiter's character style. This follows FileMaker
+Pro's observed Browse color choice (layout-model.md 8.2). Extending
+that choice to point size and other character attributes and to printed
+output is inferred. Runs on the rest of the reference do not style any
+visible text. Mixed paragraph styles still refuse, as do mixed fonts,
+sizes, faces or colors across multiple references or surrounding
+literal text.
+
+A text object's, button's or field's underlined (face `0x0400`) and
+struck-through (`0x0001`) runs, the faces their
 mask sets, print a stroke under or through each line, each part in its color,
 from the line's start through its last non-whitespace character. The strokes use
 the bundled face's `post` underline and OS/2 strikeout metrics, with the position
