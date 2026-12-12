@@ -234,6 +234,12 @@ pub struct CalcData {
     /// after this long, when the provider tries the host again. It
     /// describes one answer, so [`CalcData::merge`] ignores it.
     pub retry_after: Option<std::time::Duration>,
+    /// Needs left unread because reading them would scan a whole table
+    /// ([`crate::DataProvider::calc_data_without_scans`], #1245): they
+    /// are not failures, and are to be asked again in full once whoever
+    /// asked this way no longer must. It describes one answer, so
+    /// [`CalcData::merge`] ignores it.
+    pub deferred: Vec<CalcNeed>,
 }
 
 /// A window's request to stop a calculation read it no longer needs (#987):
@@ -539,6 +545,15 @@ pub trait CalcSource {
     /// whenever the table may have changed (#804).
     fn scan_rows(&self, _table: u64, _fields: &[u64]) -> Option<ScanRows> {
         None
+    }
+
+    /// A relationship scan is about to read every record of `table`,
+    /// having no rows kept for it ([`CalcSource::scan_rows`]). A source
+    /// that must not wait for that now refuses (1224: the related set
+    /// waits) and counts the refusal among its [`CalcSource::pending`]
+    /// reads; by default the scan goes ahead.
+    fn may_scan_table(&self, _table: u64) -> Result<(), CalcError> {
+        Ok(())
     }
 
     /// How many bytes of match values ([`scan_values_bytes`]) the source
@@ -887,6 +902,7 @@ fn scan_hop<S: CalcSource + ?Sized>(
         );
         return Ok(out);
     }
+    source.may_scan_table(to.id)?;
     let candidates = source.records(to.id)?;
     source.prefetch_records(to.id, &candidates);
     let budget = source.scan_keep_budget();
@@ -1057,6 +1073,10 @@ impl<S: CalcSource + ?Sized> CalcSource for Recorder<'_, S> {
 
     fn scan_rows(&self, table: u64, fields: &[u64]) -> Option<ScanRows> {
         self.inner.scan_rows(table, fields)
+    }
+
+    fn may_scan_table(&self, table: u64) -> Result<(), CalcError> {
+        self.inner.may_scan_table(table)
     }
 
     fn scan_keep_budget(&self) -> usize {

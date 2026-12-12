@@ -6,7 +6,7 @@ mod fixture;
 mod related;
 
 use fixture::{BODY, NAME, NOTES, NOTES_LAYOUT, NOTES_OCCURRENCE, OCCURRENCE, SETTING, TABLE};
-use om_data::host::{CalcData, CalcNeed};
+use om_data::host::{CalcCancel, CalcData, CalcNeed};
 use om_data::{DataProvider, FieldChanges};
 use om_hbam::{serial, slot::uint_segment, OwnedNode};
 use related::Host;
@@ -356,6 +356,78 @@ fn indexed_related_sets_read_no_record_list() {
         );
     }
     assert_eq!(lists() - before, 0, "Notes' record list was read");
+}
+
+/// A window drawn while a script runs on the provider's thread reads
+/// without scans (#1245): a related set the index cannot narrow (a `≠`
+/// relationship) is deferred, and neither a row nor the record list of
+/// its table is read for it; a set the index answers, and the batch's
+/// other needs, are read as before. Asked in full afterwards, it scans.
+#[test]
+fn a_read_without_scans_defers_only_the_sets_that_would_scan() {
+    const OTHER: u64 = 0xd0_0042;
+    let mut root = matching(NAME);
+    for note in 2..=300 {
+        put(&mut root, NOTES, note, BODY, &format!("Note {note}"));
+    }
+    let notes: om_hbam::RidList = (1..=300).collect();
+    root.put(&[&uint_segment(NOTES), &[0x0d]], notes.to_node(Vec::new()));
+    fixture::add_occurrence(&mut root, OTHER, "Other notes", NOTES);
+    fixture::add_relationship(&mut root, 10, (OCCURRENCE, NAME), 1, (OTHER, BODY));
+    let host = Host::new("s4-without-scans", vec![(FILE, root)]);
+    let mut provider = host.open(FILE);
+    // The host builds a value index the first time a find needs it.
+    provider
+        .calc_data(&[CalcNeed::Lookup {
+            table: NOTES,
+            field: BODY,
+            text: "Write tests".into(),
+        }])
+        .unwrap();
+    let note_rows = || -> usize {
+        host.captures
+            .row_downloads()
+            .iter()
+            .filter(|(_, table, _)| *table == NOTES)
+            .map(|(_, _, n)| n)
+            .sum()
+    };
+    let note_lists = || {
+        host.captures
+            .with_opcode(om_protocol::Opcode::DownloadWithLock)
+            .iter()
+            .filter(|(_, t)| {
+                om_protocol::parse_download_request(t)
+                    .is_ok_and(|d| d.key_path == [uint_segment(NOTES), vec![0x0d]])
+            })
+            .count()
+    };
+    let (rows, lists) = (note_rows(), note_lists());
+    let indexed = need(1, NOTES_OCCURRENCE);
+    let scanned = need(1, OTHER);
+    let record = CalcNeed::Record {
+        table: TABLE,
+        record: 1,
+    };
+    let answer = provider
+        .calc_data_without_scans(
+            &[indexed.clone(), scanned.clone(), record.clone()],
+            &CalcCancel::default(),
+        )
+        .unwrap();
+    assert!(!answer.superseded);
+    assert_eq!(ids(&answer, 1, NOTES_OCCURRENCE), [1]);
+    assert!(answer.has(&record));
+    assert!(!answer.has(&scanned));
+    assert_eq!(answer.deferred, [scanned.clone()]);
+    assert!(answer.failures.is_empty());
+    assert_eq!(note_rows() - rows, 1, "only the indexed candidate's row");
+    assert_eq!(note_lists() - lists, 0, "Notes' record list was read");
+
+    let full = provider.calc_data(std::slice::from_ref(&scanned)).unwrap();
+    assert!(full.deferred.is_empty());
+    assert_eq!(ids(&full, 1, OTHER), (2..=300).collect::<Vec<_>>());
+    assert!(note_rows() - rows >= 300, "the scan read every note");
 }
 
 /// A record the open transaction deleted is not related, although the

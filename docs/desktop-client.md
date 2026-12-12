@@ -793,12 +793,23 @@ Browse shows no authoring part tabs or object kind captions.
 - A window asks its provider for what its calculations lack once per
   frame, all of it in one request. The request carries the window's token
   for its current layout, page revision, view and found set.
-  - While a script is executing, the window defers display reads of
-    related sets until the script pauses, waits at a dialog, or finishes.
-    The next paint asks for the relationships of the window it then shows.
-    This keeps a display scan out of the script worker's abort poll. A
-    calculation evaluated by the script still runs as part of its step
+  - While a script is executing, the script's thread answers the
+    window's request between steps, so the window draws related fields,
+    portals and calculations as the script moves through layouts and
+    records. Only a related set that would scan, one the host's value
+    index cannot answer and no kept scan holds (above), waits: its read
+    would download every record of its table and hold the script up
     ([#1245](https://github.com/OpenMaker-Dev/openmaker/issues/1245)).
+    The rest of the request is answered. Meanwhile the window draws the
+    results it drew before the set was needed (nothing on a layout or
+    record it had not shown), and does not ask for the set again while
+    the script runs. It asks once the script pauses, waits at a dialog or
+    ends, which read it in full. A calculation the script evaluates still
+    reads such a set within its step. FileMaker Pro redraws the window
+    during a script unless Freeze Window is on (Claris documentation, not
+    measured here); whether it draws a set it must scan for before the
+    script's next step is unmeasured, and holding it is OpenMaker's
+    choice.
   - The found set counts as changed after every find, omit or sort that
     replaced it, also one that keeps its counts.
   - When any of them changes, or the window's file closes, the token is

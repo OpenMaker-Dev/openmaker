@@ -2743,12 +2743,13 @@ impl OpenMakerApp {
             let build = Box::new(build);
             self.request(&ctx, Request::BuildValueList { build, cancel });
         }
-        // The script and the window share a worker. Relationship reads
-        // from paint can scan whole tables; let the script advance first.
-        // A paused script or one waiting for a dialog can show the data.
-        let deferred_relationships = self.script.busy()
-            && self.script.prompt.is_none()
-            && self.w.calcs.defer_relationship_reads();
+        // The script and the window share a worker: between its steps the
+        // worker leaves a read that would scan a whole table for later
+        // (#1245). A paused script, or one waiting at a dialog, serves it
+        // in full, as the worker does once the script ends.
+        if !self.script.busy() || self.script.prompt.is_some() {
+            self.w.calcs.ask_deferred();
+        }
         let needs = self.w.calcs.take_wanted();
         if !needs.is_empty() {
             if self.w.connection_lost.is_some() {
@@ -2768,10 +2769,9 @@ impl OpenMakerApp {
         }
         // A frame that sent nothing and waits for nothing drew only fresh
         // results: needs that failed or wait for an unreachable host are
-        // not sent, and keep no result from before the last change.
-        if !deferred_relationships {
-            self.w.calcs.settle_last_results();
-        }
+        // not sent, and keep no result from before the last change. Needs
+        // left for when a script yields keep theirs until then.
+        self.w.calcs.settle_last_results();
         // What waits for a related file's unreachable host is asked again
         // then (#740): draw again at that time.
         if let Some(at) = self.w.calcs.retry_at() {

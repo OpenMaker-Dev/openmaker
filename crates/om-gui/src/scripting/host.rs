@@ -500,26 +500,6 @@ impl<'a> WorkerHost<'a> {
                     self.s.deferred = Some(job);
                     return None;
                 }
-                Request::CalcData { needs, .. }
-                    if wait_for.is_none() && needs.iter().any(crate::calc::reads_relationship) =>
-                {
-                    // A request queued as the script resumed (or left a
-                    // dialog) may already be in the channel. Let paint
-                    // ask again when the script next waits or finishes.
-                    let sent = self.responses.send(Response {
-                        epoch: job.epoch,
-                        window: job.window,
-                        reply: Reply::CalcData {
-                            needs,
-                            result: Box::new(Ok(CalcData::superseded())),
-                        },
-                    });
-                    if sent.is_err() {
-                        self.s.interrupted = true;
-                        return None;
-                    }
-                    job.ctx.request_repaint();
-                }
                 request => {
                     let file = self.s.file.id;
                     let Some(target) = self.files.owner(&self.s.file, job.window) else {
@@ -529,7 +509,16 @@ impl<'a> WorkerHost<'a> {
                     self.s.observe(&request);
                     let current = self.s.file.window.id();
                     let provider = self.provider.get_mut().as_mut();
-                    let reply = worker::handle_in(provider, self.store, job.window, request);
+                    let reply = match request {
+                        // A window drawn between the script's steps: a
+                        // read that would scan a whole table waits until
+                        // the script pauses, shows a dialog or ends; the
+                        // rest is read now (#1245).
+                        Request::CalcData { needs, cancel } if wait_for.is_none() => {
+                            worker::calc_data_between_steps(provider, job.window, needs, &cancel)
+                        }
+                        request => worker::handle_in(provider, self.store, job.window, request),
+                    };
                     // Asked of the provider that answered, before the switch
                     // back may make another file's current.
                     let held = worker::holds_in_transaction(provider);
