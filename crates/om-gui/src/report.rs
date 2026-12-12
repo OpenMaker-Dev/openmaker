@@ -1271,6 +1271,7 @@ impl std::fmt::Debug for Picture {
 
 mod static_picture;
 pub mod svg_worker;
+pub(crate) mod visibility;
 
 /// An SVG drawn at `size` pixels as Browse draws it (what the worker does
 /// not draw left out): in the SVG worker, or in this process in unit
@@ -2198,10 +2199,19 @@ fn walk_report_objects<'a>(
         .filter(|o| o.flags & sliding::NON_PRINTING != 0)
         .filter_map(part_of)
         .collect();
+    let conditional: BTreeSet<usize> = objects
+        .iter()
+        .filter(|(object, _, _)| object.calcs.hide.is_some())
+        .map(|(_, _, part)| *part)
+        .collect();
     for (parts, what) in [
         (&beyond, "objects beyond the printable width"),
         (&hidden, "objects hidden when printing"),
+        (&conditional, "conditionally hidden objects"),
     ] {
+        if parts.is_empty() {
+            continue;
+        }
         // Only what prints can slide: a slider that is itself left out (or
         // inside what is) moves nothing.
         if let Some((object, way)) = objects.iter().find_map(|(o, _, _)| {
@@ -2547,13 +2557,21 @@ fn report_object<'a>(
             object.kind()
         )));
     }
+    // LayoutObject.flags 0x4 enables Hide object when. Its Find-mode
+    // option (0x100) has no effect in Preview or Print (layout-model.md
+    // 5.5.2).
+    let hide = object.flags & 0x4 != 0;
     let options = object.flags & !printed_flags(object.kind());
     let unsupported = if object.rotation != 0 {
         Some("rotation".to_owned())
     } else if options != 0 {
         Some(format!("object options {options:#x}"))
-    } else if object.calcs.hide.is_some() {
-        Some("a hide condition".to_owned())
+    } else if object.has_undecodable_calcs() {
+        Some("calculations OpenMaker cannot read".to_owned())
+    } else if hide != object.calcs.hide.is_some() {
+        Some("inconsistent hide condition and flags".to_owned())
+    } else if hide && in_portal.is_some() {
+        Some("a hide condition inside a portal row".to_owned())
     } else if object.calcs.label.is_some() {
         Some("a label calculation".to_owned())
     } else if !object.calcs.conditions.is_empty()
@@ -2563,8 +2581,6 @@ fn report_object<'a>(
         )
     {
         Some("conditional formatting".to_owned())
-    } else if object.has_undecodable_calcs() {
-        Some("calculations OpenMaker cannot read".to_owned())
     } else {
         None
     };
@@ -2819,12 +2835,18 @@ fn web_viewer_caption(
 /// The flags a report accepts on an object of this kind. Other bits
 /// refuse the report, including a line's start bits on any other object.
 fn printed_flags(kind: ObjectKind) -> u64 {
-    let line = if kind == ObjectKind::Line {
-        LINE_START
-    } else {
-        0
+    let specific = match kind {
+        ObjectKind::Line => LINE_START,
+        ObjectKind::Text | ObjectKind::Field => 0x4 | 0x100,
+        _ => 0,
     };
-    0xf000_0000 | 0x0002_4001 | LAYOUT_LOCK | TAB_ORDER_OMIT | SLIDE_UP_FLAGS | sliding::LEFT | line
+    0xf000_0000
+        | 0x0002_4001
+        | LAYOUT_LOCK
+        | TAB_ORDER_OMIT
+        | SLIDE_UP_FLAGS
+        | sliding::LEFT
+        | specific
 }
 /// Tolerance, in points, for touching edges of sliding objects.
 const SLIDE_EPSILON: f64 = 0.01;
@@ -3549,12 +3571,17 @@ fn layout_part(
 ) -> Result<LaidOutPart, ReportError> {
     let count = part.objects.len();
     let mut values = Vec::with_capacity(count);
-    let mut data = Vec::with_capacity(count);
     let mut shrink = vec![0.0; count];
     let mut narrow = vec![0.0; count];
     for (i, (object, _, _)) in part.objects.iter().enumerate() {
         let paged = on_page(object, context.page);
         let object = paged.as_ref();
+        // Hidden objects keep their space but contribute no frame, text,
+        // data or formatting. They never slide, so measuring a part needs
+        // no visibility decisions.
+        if text && object.calcs.hide.is_some() && content.hidden(object, context)? {
+            continue;
+        }
         let shrinks = part.slides[i].is_some() && object.kind() == ObjectKind::Field;
         let value = if matches!(
             object.kind(),
@@ -3602,8 +3629,7 @@ fn layout_part(
             let rect = &part.rects[i];
             narrow[i] = rect.width() - one_line_width(object.id, value, style, rect.width())?;
         }
-        values.push(value);
-        data.push(container);
+        values.push((i, value, container));
     }
     let mut rise = vec![0.0; count];
     for &o in &part.order {
@@ -3649,7 +3675,7 @@ fn layout_part(
             .unwrap_or(0.0))
     .max(0.0);
     let mut laid = Vec::with_capacity(count);
-    for (i, (value, container)) in values.into_iter().zip(data).enumerate() {
+    for (i, value, container) in values {
         // A portal's objects print in its rows, with it.
         if part.in_portal[i].is_some() {
             continue;

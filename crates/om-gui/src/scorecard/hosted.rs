@@ -586,6 +586,15 @@ impl report::ReportContent for Empty {
         Ok(String::new())
     }
 
+    // Measure all potentially visible content with empty values.
+    fn hidden(
+        &mut self,
+        _: &om_layout::LayoutObject,
+        _: report::ContentContext,
+    ) -> Result<bool, report::ReportError> {
+        Ok(false)
+    }
+
     fn conditions(
         &mut self,
         _: &om_layout::LayoutObject,
