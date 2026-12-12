@@ -2769,6 +2769,28 @@ impl<'a> Evaluator<'a> {
             .map(|(text, _)| text)
     }
 
+    pub fn report_hidden(
+        &self,
+        object: &LayoutObject,
+        record: u64,
+        context: crate::report::ContentContext,
+    ) -> Result<bool, crate::report::ReportError> {
+        use crate::report::{visibility, ReportError};
+        let (result, reads) = self
+            .report_eval(context.page as u64)
+            .with_host_reads(|host| {
+                visibility::hidden(host, object, self.occurrence, record, context.group)
+            })
+            .ok_or_else(|| ReportError {
+                code: -1,
+                message: "Loading report values…".into(),
+            })?;
+        if reads.unknown {
+            return Err(visibility::unresolved());
+        }
+        result
+    }
+
     /// The conditional formats of `object` that hold on a report `record`
     /// and `page`, in stored order. `Self` is a field object's value,
     /// otherwise the object's text, as in Browse. An error with code -1

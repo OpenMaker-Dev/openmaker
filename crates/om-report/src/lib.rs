@@ -91,10 +91,10 @@ pub struct PortalRowContext {
 }
 
 /// What a report shows of its objects for a record: the text of a text,
-/// button or field object, the data of a container field, and the
-/// conditional formats that hold for it. A closure gives text only: its
-/// container fields print as their text, and an object with conditional
-/// formatting is refused rather than printed unformatted.
+/// button or field object, the data of a container field, whether an
+/// object is hidden and the conditional formats that hold for it. A
+/// closure gives text only. It refuses hide conditions and conditional
+/// formatting and prints container fields as their text.
 pub trait ReportContent {
     fn text(
         &mut self,
@@ -111,6 +111,18 @@ pub trait ReportContent {
         _context: ContentContext,
     ) -> Result<Option<Arc<om_data::calc::eval::StoredContainer>>, ReportError> {
         Ok(None)
+    }
+
+    /// Called only for an active Hide object when calculation. A source
+    /// that cannot decide must refuse before the object enters the page.
+    fn hidden(
+        &mut self,
+        _object: &LayoutObject,
+        _context: ContentContext,
+    ) -> Result<bool, ReportError> {
+        Err(ReportError::unsupported(
+            "This report source cannot evaluate hide conditions",
+        ))
     }
 
     /// The conditional formats of `object` whose condition holds for the

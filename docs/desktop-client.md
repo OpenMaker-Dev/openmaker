@@ -2218,6 +2218,11 @@ over 64 KiB or needs names from an unavailable schema, the caption says
 Web Viewer.
 The glyph, sizing rule and clipping are OpenMaker's choices
 ([FileMaker comparison](re/client-ui.md#web-viewer-artwork-in-layout-mode)).
+Saved portals on the canvas show their related occurrence at the lower
+left when the caption fits below the authored first row. If the name is
+unavailable, the caption says Portal. OpenMaker omits the row indicator
+and hides the caption when it has no room below the first row
+([FileMaker comparison](re/client-ui.md#saved-portal-captions-in-layout-mode)).
 Unsupported objects and geometry-only providers still use outlines and
 captions.
 The scrollable canvas, part tabs, objects and selection handles scale
@@ -2671,7 +2676,10 @@ when the object has no name. Renaming and object tooltips are unavailable
 ([#887](https://github.com/OpenMaker-Dev/openmaker/issues/887)). The
 Autosizing section lists the selected object's stored edge anchors as
 read-only. The list shows the saved flags before constraints from enclosing
-objects. Changing anchors is unavailable
+objects. In FileMaker Pro 26.1.1, the Inspector still showed a grouped
+child's saved Right anchor after reopening, while the group had only Left
+and Top. The child's effective resizing in Browse was not measured.
+Changing anchors is unavailable
 ([#888](https://github.com/OpenMaker-Dev/openmaker/issues/888)). Data
 Formatting shows OpenMaker's read-only summary of the decoded number,
 date, time or graphic format for

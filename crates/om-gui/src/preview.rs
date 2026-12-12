@@ -361,6 +361,15 @@ impl report::ReportContent for Content<'_, '_, '_> {
         calc.report_container(object, record, context.portal)
     }
 
+    fn hidden(
+        &mut self,
+        object: &om_layout::LayoutObject,
+        context: report::ContentContext,
+    ) -> Result<bool, report::ReportError> {
+        let (record, calc) = self.record(context)?;
+        calc.report_hidden(object, record, context)
+    }
+
     fn conditions(
         &mut self,
         object: &om_layout::LayoutObject,

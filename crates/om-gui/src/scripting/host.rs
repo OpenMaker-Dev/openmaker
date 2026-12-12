@@ -2273,6 +2273,12 @@ impl<'a> WorkerHost<'a> {
     /// schema, with the window's drafts on the current record. `None`
     /// without a schema.
     fn file<R>(&self, f: impl Fn(&FileCalc<'_>) -> R) -> Option<R> {
+        self.file_with_source(|file, _| f(file))
+    }
+
+    /// A calculation that must distinguish a missing provider answer
+    /// from a FileMaker error can inspect the source after its reads.
+    fn file_with_source<R>(&self, f: impl Fn(&FileCalc<'_>, &CachedSource<'_>) -> R) -> Option<R> {
         let schema = self.current_schema()?;
         let (result, waited) = self.file_over(&schema, &f);
         if !waited {
@@ -2287,7 +2293,11 @@ impl<'a> WorkerHost<'a> {
 
     /// [`Self::file`] over `schema`, and whether a read waited for a
     /// related file ([`CalcNeed::Occurrence`]).
-    fn file_over<R>(&self, schema: &Arc<CalcSchema>, f: &impl Fn(&FileCalc<'_>) -> R) -> (R, bool) {
+    fn file_over<R>(
+        &self,
+        schema: &Arc<CalcSchema>,
+        f: &impl Fn(&FileCalc<'_>, &CachedSource<'_>) -> R,
+    ) -> (R, bool) {
         let schema = Arc::clone(schema);
         let provider = &self.provider;
         let fetch = |needs: &[CalcNeed]| provider.borrow_mut().calc_data(needs).ok();
@@ -2316,7 +2326,7 @@ impl<'a> WorkerHost<'a> {
             .report_session
             .as_ref()
             .map_or(file, |info| file.with_session(info));
-        let result = f(&file);
+        let result = f(&file, &source);
         let waited = source
             .missing()
             .iter()
