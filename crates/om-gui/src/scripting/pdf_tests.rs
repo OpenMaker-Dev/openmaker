@@ -3044,9 +3044,9 @@ fn pages_show_the_layout_background_and_the_body_fill_below_the_last_part() {
 /// the current record only (layout option bit 0): Claris documents that they
 /// then show on the current record only, never in print, and FileMaker Pro
 /// prints neither the starter lists' field underlines (#263) nor the Details
-/// layouts' pop-up and photo fills (#536).
+/// layouts' pop-up and photo fills (#536). A Text edge needs a line style.
 #[test]
-fn field_borders_and_fill_print_unless_delineated_on_the_current_record_only() {
+fn field_and_text_borders_follow_the_layout_and_line_styles() {
     let mut name = field(1, 1, rect(10.0, 10.0, 200.0, 30.0));
     name.style
         .as_mut()
@@ -3126,6 +3126,46 @@ fn field_borders_and_fill_print_unless_delineated_on_the_current_record_only() {
     assert_eq!(pixel(0x1, 39.0), image::Rgba([255; 4]));
     assert_eq!(pixel(0, 14.0), image::Rgba([153, 204, 255, 255]));
     assert_eq!(pixel(0x1, 14.0), image::Rgba([255; 4]));
+
+    // A Text object retains all four widths and colors after the user
+    // turns off three edges (layout-model.md 6.5). Only the top draws.
+    let mut text = label(1, "Customer", rect(10.0, 10.0, 200.0, 30.0), 12.0, false);
+    let style = text.style.as_mut().unwrap();
+    rounded(
+        style,
+        0.0,
+        6,
+        2.0,
+        Color {
+            red: 1.0,
+            alpha: 1.0,
+            ..Default::default()
+        },
+    );
+    style.local_styles.as_mut().unwrap().components[0]
+        .properties
+        .retain(|p| !matches!(p.id, 25..=27));
+    let mut page = layout(0);
+    page.objects.objects[0] = text;
+    let report = crate::report::render_pdf(
+        &page,
+        1,
+        om_layout::pagination::PageSize::default(),
+        &[],
+        |_, _| Ok("Customer".into()),
+    )
+    .unwrap();
+    let image = raster(&report.bytes, 0);
+    let margins = &report.plan.paper.margins;
+    let x = (margins.left + 150.0) as u32;
+    assert_eq!(
+        *image.get_pixel(x, (margins.top + 11.0) as u32),
+        image::Rgba([255, 0, 0, 255])
+    );
+    assert_eq!(
+        *image.get_pixel(x, (margins.top + 39.0) as u32),
+        image::Rgba([255; 4])
+    );
 }
 
 /// Text whose font is Arial or Helvetica prints in the bundled Liberation

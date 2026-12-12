@@ -4405,7 +4405,9 @@ pub(crate) fn prepare_page(
             // current record"; FileMaker Pro 26, #263, #536). Its box keeps
             // the borders' inset, and a container keeps its picture.
             let mut style = style;
-            if object.kind() == ObjectKind::Field && delineates_current_record_only(layout) {
+            if object.kind() == ObjectKind::Text {
+                crate::document::omit_unstyled_text_borders(&mut style);
+            } else if object.kind() == ObjectKind::Field && delineates_current_record_only(layout) {
                 style.border_width = [None; 4];
                 style.background = None;
             }
