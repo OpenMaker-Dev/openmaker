@@ -532,7 +532,7 @@ MBS 16.3 examples and the harness fixtures (703 files FileMaker wrote,
 | Bit | DWARF name | Meaning and evidence |
 |---|---|---|
 | `0x1` | `kHasConditionalFormatting` (also `kCollapsed`) | the object has conditional formatting: 534 of the 547 objects with the bit have `KCFConditions` (`8a`), 47 objects with `8a` lack it [I] |
-| `0x2` | `kLocked` | locked in Layout mode [I: name; `LayoutObject::IsLocked`] |
+| `0x2` | `kLocked` | stored on rounded rectangles [O, `om-layout` decoded `LayoutObject.flags` in a third-party file]. Locked in Layout mode [I, name and `LayoutObject::IsLocked`] |
 | `0x4` | `kHasHideCondition` | "Hide object when" is on (5.5) [O] |
 | `0x8` | `kTabOrderOmit` (also `kTategaki_OBSOLETE`) | read by `LayoutObject::GetTabOrderOmitted` [I: meaning] |
 | `0x10`, `0x20`, `0x40` | `kSlideUp`, `kSlideLeft`, `kShrinkPart` | 5.8 [O] |
@@ -546,9 +546,22 @@ MBS 16.3 examples and the harness fixtures (703 files FileMaker wrote,
 | `0x10000` | `kShowHandCursor` | the button's hand cursor option: FileMaker's Database Design Report stylesheet (`en.lproj/DDR/Detail.xsl`) reads it from button and grouped button objects; in the corpus only on buttons (251) and groups (943) [O] |
 | `0x20000` | `kFixedPart` | seen on 3,221 objects of most kinds [U: meaning] |
 | `0x40000` ... `0x800000` | `kChanged`, `kChangedRep`, `kChangedAll`, `kHasUndo` (also `kSummaryLabel`), `kSelected`, `kDeleted` | editing state [I: names]; a FileMaker Pro layout save left `0x400000` on the object that was selected (10.5), and 86 corpus objects have it |
-| `0x1000000`, `0x2000000` | `kVertCenter`, `kVertBottom` | [U] (1,038 and 3 objects) |
+| `0x1000000`, `0x2000000` | `kVertCenter`, `kVertBottom` | vertical alignment [I, below], 1,038 and 3 objects in the corpus |
 | `0x4000000`, `0x8000000` | `kEmptyColumn`, `kOnlyOnTableLayout` | [U] (996 and 0 objects) |
 | `0x10000000` ... `0x80000000` | `kAnchorLeft`, `kAnchorTop`, `kAnchorRight`, `kAnchorBottom` | 5.7 [O] |
+
+[O, stored flags and styles] In a separate third-party file, among
+layouts named with `_Print_` or `_Report`, 209 field objects have
+`kVertCenter`. Of those, 208 resolve property 611 to 1 (center) and
+one lacks it. All 20 text objects with `kVertBottom` resolve 611 to 2
+(bottom). These counts use `Layout::decode_from_tree` and the normal
+state of component 3 over component 1, before conditional formatting.
+The flags and style do not always agree. Across the whole file, 617
+field objects with just the center bit of this pair resolve 611 to 0
+(top), and 34 text objects with the bottom bit also resolve it to top.
+[I] The names and matching cases suggest the same vertical alignment
+as property 611. [U] How Pro resolves a conflict or a missing style,
+and the printed baselines in these files.
 
 [I, OpenMaker] Browse uses the actionable object's `kShowHandCursor` bit to
 request the platform pointing-hand cursor from its hover response, including
@@ -1685,11 +1698,13 @@ horizontal and a vertical radius, as CSS's `border-*-radius: x y` [O: the
 six English starter solutions of FileMaker Pro 26.0.3 store their objects'
 corners this way, `0pt 0pt` for square ones and `22pt 22pt` on a button of
 Meetings' Meeting Details; reading equal x and y as one circular radius is
-inferred]. [I] A rounded frame prints as it
-displays: the fill takes the rounded shape, the borders follow the
-corners, and a radius larger than half the frame's smaller side is
-reduced to it, as in CSS. FileMaker Pro's printed or PDF output of a
-rounded frame has not been compared.
+inferred]. [O] In a third-party file, rounded rectangles (type 6, 5.3)
+also have equal horizontal and vertical radii in the four `coordVal`
+properties of their normal self component (`om-layout`, `Layout::object_property`).
+[I] In print, the radii of rounded rectangles and other frames determine
+both the fill and the border outline. A shared circular radius larger than
+half the frame's smaller side is reduced to it, as in CSS. FileMaker Pro's
+printed and PDF output for rounded frames is unmeasured.
 
 #### Numeric style values checked against file-contained themes
 
