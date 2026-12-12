@@ -419,7 +419,7 @@ fn a_read_without_scans_defers_only_the_sets_that_would_scan() {
     assert_eq!(ids(&answer, 1, NOTES_OCCURRENCE), [1]);
     assert!(answer.has(&record));
     assert!(!answer.has(&scanned));
-    assert_eq!(answer.deferred, [scanned.clone()]);
+    assert_eq!(answer.deferred, std::slice::from_ref(&scanned));
     assert!(answer.failures.is_empty());
     assert_eq!(note_rows() - rows, 1, "only the indexed candidate's row");
     assert_eq!(note_lists() - lists, 0, "Notes' record list was read");

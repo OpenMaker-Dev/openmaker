@@ -3690,7 +3690,7 @@ fn a_runnable_scripts_abort_poll_defers_queued_display_relationship_reads() {
     };
     let globals = CalcNeed::Globals { table: 5 };
     let data = read_between_steps(&[90], vec![scan.clone(), globals.clone()]);
-    assert_eq!(data.deferred, [scan.clone()]);
+    assert_eq!(data.deferred, std::slice::from_ref(&scan));
     assert!(!data.has(&scan));
     assert!(data.has(&globals));
 }
