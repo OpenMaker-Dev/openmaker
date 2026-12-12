@@ -2561,7 +2561,7 @@ fn report_object<'a>(
     // option (0x100) has no effect in Preview or Print (layout-model.md
     // 5.5.2).
     let hide = object.flags & 0x4 != 0;
-    let options = object.flags & !printed_flags(object.kind());
+    let options = object.flags & !printed_flags(object.kind()) & !alignment_flags(layout, object);
     let unsupported = if object.rotation != 0 {
         Some("rotation".to_owned())
     } else if options != 0 {
@@ -2848,6 +2848,29 @@ fn printed_flags(kind: ObjectKind) -> u64 {
         | sliding::LEFT
         | specific
 }
+/// Vertical alignment bits backed by the text style.
+fn alignment_flags(layout: &Layout, object: &LayoutObject) -> u64 {
+    let kind = object.kind();
+    // layout-model.md 5.2.1: a vertical flag and property 611 can conflict.
+    // Use the existing text placement only when both say the same thing.
+    const CENTER: u64 = 0x0100_0000;
+    const BOTTOM: u64 = 0x0200_0000;
+    let vertical = object.flags & (CENTER | BOTTOM);
+    let agrees = |conditions: &[usize]| {
+        crate::document::text_style(layout, object, conditions, 1).vertical_align
+            == Some((vertical >> 24) as i32)
+    };
+    if matches!(kind, ObjectKind::Text | ObjectKind::Field)
+        && matches!(vertical, CENTER | BOTTOM)
+        && agrees(&[])
+        && (0..object.calcs.conditions.len()).all(|i| agrees(&[i]))
+    {
+        vertical
+    } else {
+        0
+    }
+}
+
 /// Tolerance, in points, for touching edges of sliding objects.
 const SLIDE_EPSILON: f64 = 0.01;
 

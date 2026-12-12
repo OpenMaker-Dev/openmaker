@@ -406,6 +406,15 @@ Measured against Pro's PDFs of five starter layouts, 13- and 16-point Arial:
 - labels that are centered or right-aligned;
 - button labels that are centered, bottom-aligned or beside an icon.
 
+**Vertical alignment flags.** As an exception to the general object flag
+check, reports accept `kVertCenter` or `kVertBottom` on Text and Field
+objects when the normal text style and every conditional format agree
+with the flag (property 611, layout-model.md 5.2.1). The style positions
+the text once. Missing or conflicting alignment, including both flags
+together, returns error 3. This rule is inferred. FileMaker Pro's handling
+of conflicts is unmeasured. Container images still use graphic alignment.
+The effect of these flags on containers is unmeasured.
+
 **A label that overflows its text box** is cut there, as a field's text is,
 instead of refusing the report. Pro clips every label's text to its text box,
 so overflowing text is cut there; no overflowing label was printed, so that is
