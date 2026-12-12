@@ -104,8 +104,8 @@ Browse reads them. Refused with 3:
   FileMaker, Task Details and Task List, have the option off. Fonts are
   covered in [report fonts](#report-fonts).
 - Calculations the report evaluates when a script prints it, with Save Records
-  as PDF or Print (unstored calculation fields, conditional formats, and
-  ExecuteSQL's own reads in them), read the running script's `$` variables and
+  as PDF or Print (unstored calculation fields, hide conditions, conditional
+  formats and ExecuteSQL's own reads in them), read the running script's `$` variables and
   its file's `$$` variables as the script set them before the step
   ([#596](https://github.com/OpenMaker-Dev/openmaker/issues/596)). A Print a
   trigger held reads the initiating script's live variables when the
@@ -156,7 +156,8 @@ a tab control's front panel, the tab controls [Tab controls](#tab-controls) list
 the portals [Portals](#portals) lists, dynamic pictures, the button icons
 [Buttons and groups](#buttons-and-groups) lists, option controls and repeating fields, rotated objects, the rounded frames
 [Rounded frames](#rounded-frames) lists,
-hide/label calculations, the conditional formatting
+label calculations, the hide conditions outside the scope of
+[Hide object when](#hide-object-when), the conditional formatting
 [Conditional formatting](#conditional-formatting) lists, the layout symbols and merge
 variables listed above, mixed rich text other than runs that differ only in color,
 unsupported character faces in the runs described below, italic text in a
@@ -188,20 +189,9 @@ box on all four sides. Reports refuse word and double underline, case,
 superscript, subscript, condense, extend and other unsupported faces in these
 runs with error 3. Tab captions print without their character runs, as in
 Browse. Reports also omit style-level underline and strikethrough
-([#644](https://github.com/OpenMaker-Dev/openmaker/issues/644)).
-
-Reports accept `kVertCenter` or `kVertBottom` on text and field objects
-when the normal text style and every conditional format agree with the
-flag (property 611, layout-model.md 5.2.1). The text is positioned once by the style.
-Missing or conflicting alignment, including both flags together,
-returns error 3. This agreement rule is inferred. FileMaker Pro's
-handling of conflicting settings has not been measured. Container images
-still use graphic alignment. The effects of these flags on containers
-are unmeasured.
-
-Reports also accept anchors, conditional formatting, tooltips, fixed
-parts, tab order (`kTabOrderOmit`), sliding and a line's start corner.
-Other flags refuse output. A line runs
+([#644](https://github.com/OpenMaker-Dev/openmaker/issues/644)). Common object flags other than the anchor, plain-text/tooltip,
+tab-order (`kTabOrderOmit`, which nothing printed shows) and slide-up bits,
+and on a line its start corner, refuse output. A line runs
 between the corners its start bits name, as Browse draws it (layout-model.md
 5.3.1), without Browse's half-width extension of its ends. Sliding up and left and Hide when
 printing print as [report sliding](report-sliding.md) describes, which also lists what of them is refused. The supported slice does not silently clip oversized
@@ -408,6 +398,15 @@ Measured against Pro's PDFs of five starter layouts, 13- and 16-point Arial:
   measured, but no long value in one was printed;
 - labels that are centered or right-aligned;
 - button labels that are centered, bottom-aligned or beside an icon.
+
+**Vertical alignment flags.** As an exception to the general object flag
+check, reports accept `kVertCenter` or `kVertBottom` on Text and Field
+objects when the normal text style and every conditional format agree
+with the flag (property 611, layout-model.md 5.2.1). The style positions
+the text once. Missing or conflicting alignment, including both flags
+together, returns error 3. This rule is inferred. FileMaker Pro's handling
+of conflicts is unmeasured. Container images still use graphic alignment.
+The effect of these flags on containers is unmeasured.
 
 **A label that overflows its text box** is cut there, as a field's text is,
 instead of refusing the report. Pro clips every label's text to its text box,
@@ -629,7 +628,7 @@ Still refused (error 3, before any output file or print job):
 - a group, or a group's member, set to slide up, and a member whose top is
   in another part than its group's: how FileMaker slides grouped objects is
   unmeasured;
-- what refuses any object: rotation, hide/label calculations, unknown
+- hide conditions on buttons and groups, rotation, label calculations, unknown
   flags, the rounded frames [Rounded frames](#rounded-frames) lists and the
   conditional formatting [Conditional formatting](#conditional-formatting)
   lists.
@@ -702,6 +701,39 @@ That FileMaker prints the window's front tab is inferred from its
 display; a panel a script brings to the front with Go to Object is the
 front one from that step on. FileMaker's printed tab output has not been
 compared.
+
+## Hide object when
+
+Preview, Save Records as PDF and Print evaluate a text or field object's
+hide condition on each printed instance of its part. The record is the
+one used for [conditional formatting](#conditional-formatting), including
+the first or last record of a page or group. The condition sees the
+physical page number and the object's UUID. When needed, `Self` reads
+the field value in its repetition or the text with its merges resolved.
+A true condition (including a FileMaker `?` result) leaves the object
+out of the page entirely, including its frame, text and container data.
+Its space remains. Hide when printing still takes precedence.
+
+The flag and mode checks follow [layout-model.md](re/layout-model.md)
+5.5.2. Apply in Find mode has no effect here. The record context and
+spacing are inferred. Printed results have not been compared with Pro.
+
+Each hide condition reads a snapshot of the report's variables.
+Assignments within that evaluation stay local to it. This lets a
+calculation that waits for data run again without applying side effects
+twice. FileMaker's handling of these assignments is unmeasured.
+An unanswered `Get` selector, such as `Get ( ScriptName )` without the
+script frame, leaves visibility unknown. As in Browse, nested ExecuteSQL
+evaluations do not report their own unknown answers.
+
+Preview waits for pending reads. A failed read, an unknown answer
+reported by the calculation host or an unreadable condition refuses
+the report (error 3 for PDF and Print). As a precaution, a mismatch
+between flag `0x4` and the stored formula also refuses output, even
+though FileMaker shows an object with the flag alone. Hide conditions
+inside portal rows or on other kinds of object are unsupported. A part
+with a hide condition and sliding is refused because how a hidden
+object affects its neighbors' positions is unmeasured.
 
 ## Conditional formatting
 
