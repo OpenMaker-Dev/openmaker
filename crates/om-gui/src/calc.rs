@@ -393,8 +393,10 @@ pub(crate) struct Calculations {
     retry_at: Option<std::time::Instant>,
     /// Needs the provider left unread because they would scan a whole
     /// table while a script ran on its thread (#1245): not failed, and
-    /// not asked again until the script yields ([`Self::ask_deferred`]).
-    /// The results drawn before stay drawn meanwhile.
+    /// not asked again until the script yields ([`Self::ask_deferred`])
+    /// or, as [`Self::failed`], the data they read changes (a key the
+    /// script changed may let the index answer). The results drawn before
+    /// stay drawn meanwhile.
     deferred: BTreeSet<CalcNeed>,
     /// Bodies already read by pending evaluations, retained across their
     /// subsequent branch downloads even over the soft byte budget.
@@ -715,6 +717,7 @@ impl Calculations {
         self.drop_host_lists();
         self.library_pins.get_mut().clear();
         self.failed.clear();
+        self.deferred.clear();
         self.field_overrides.clear();
         self.forget_results();
     }
@@ -764,6 +767,7 @@ impl Calculations {
         self.drop_host_lists();
         self.library_pins.get_mut().clear();
         self.failed.clear();
+        self.deferred.clear();
         self.field_overrides.clear();
         self.forget_results();
     }
@@ -846,6 +850,7 @@ impl Calculations {
         self.drop_host_lists();
         self.cache.get_mut().generation = refresh.generation;
         self.failed.clear();
+        self.deferred.clear();
         self.library_pins.get_mut().clear();
         for &id in &refresh.objects {
             let Some(object) = render.layout.objects.get(id) else {
@@ -1031,6 +1036,7 @@ impl Calculations {
                 refreshed = data.generation.is_some() && cache.generation != data.generation;
                 if refreshed {
                     self.failed.clear();
+                    self.deferred.clear();
                     self.library_pins.get_mut().clear();
                 }
                 cache.merge_with_members(data, self.library_pins.get_mut());
@@ -4124,43 +4130,84 @@ mod tests {
         assert!(calcs.awaiting_data());
     }
 
-    /// A need the provider left for when the script running on its thread
-    /// yields, because it would scan a whole table (#1245), is not failed:
-    /// the window does not ask for it again on every frame while the
-    /// script runs, keeps drawing the results it had, and asks for it
-    /// once the script pauses, waits at a dialog or ends.
+    /// A portal whose related set the provider left for when the script
+    /// running on its thread yields, because it would scan a whole table
+    /// (#1245): its need is not failed, is not asked for again on frames
+    /// that change nothing, and the results drawn before are kept. It is
+    /// asked for again once the script yields, or once its data changes:
+    /// a key the script commits that the index can answer brings the
+    /// portal's rows while the script still runs.
     #[test]
-    fn a_need_deferred_while_a_script_runs_is_asked_again_when_it_yields() {
-        let mut schema = portal_schema();
-        schema.add_field(TABLE, FieldDef::data(3, "Photo", ValueType::Container));
-        let calculation = formula(&schema, "Length ( Jobs::Photo )");
-        schema.add_field(
-            TABLE,
-            FieldDef::calculation(4, "Bytes", ValueType::Number, calculation, false),
-        );
+    fn a_portal_deferred_while_a_script_runs_is_asked_again_when_it_yields_or_its_data_changes() {
+        let schema = portal_schema();
+        let portal = portal_object();
         let mut calcs = Calculations::default();
-        assert!(evaluator(&calcs, &schema)
-            .named_field_value("Bytes", 1)
-            .is_none());
-        let needs = calcs.take_wanted();
-        assert!(!needs.is_empty());
-        let deferred = CalcData {
-            deferred: needs.clone(),
-            ..CalcData::default()
-        };
-        assert_eq!(calcs.accept_data(&needs, Ok(deferred)), None);
-        for _ in 0..2 {
-            assert!(evaluator(&calcs, &schema)
-                .named_field_value("Bytes", 1)
+        let ask = |calcs: &mut Calculations| {
+            assert!(evaluator(calcs, &schema)
+                .portal_records(&portal, 1)
                 .is_none());
-            assert!(calcs.take_wanted().is_empty(), "not asked while it runs");
+            calcs.take_wanted()
+        };
+        let needs = ask(&mut calcs);
+        assert_eq!(
+            needs,
+            [CalcNeed::RelatedIds {
+                from: OCCURRENCE,
+                record: 1,
+                to: ROW_OCCURRENCE
+            }]
+        );
+        let defer = |calcs: &mut Calculations, generation| {
+            let deferred = CalcData {
+                generation,
+                deferred: needs.clone(),
+                ..CalcData::default()
+            };
+            assert_eq!(calcs.accept_data(&needs, Ok(deferred)), None);
+        };
+        defer(&mut calcs, None);
+        for _ in 0..2 {
+            assert!(ask(&mut calcs).is_empty(), "not asked while it runs");
             assert!(calcs.awaiting_data(), "the last results are kept");
         }
         calcs.ask_deferred();
-        assert!(evaluator(&calcs, &schema)
-            .named_field_value("Bytes", 1)
-            .is_none());
-        assert_eq!(calcs.take_wanted(), needs, "asked again, not failed");
+        assert_eq!(ask(&mut calcs), needs, "asked again, not failed");
+
+        // The script commits the parent's key: the window's data changes.
+        defer(&mut calcs, None);
+        calcs.data_changed();
+        assert_eq!(ask(&mut calcs), needs, "asked again while it runs");
+        // A newer generation in another answer changes it too.
+        defer(&mut calcs, Some(1));
+        let row = CalcNeed::Record {
+            table: ROW_TABLE,
+            record: 10,
+        };
+        let newer = CalcData {
+            generation: Some(2),
+            ..CalcData::default()
+        };
+        calcs.accept_data(std::slice::from_ref(&row), Ok(newer));
+        assert_eq!(
+            ask(&mut calcs),
+            needs,
+            "asked again after a newer generation"
+        );
+        let mut answer = CalcData {
+            generation: Some(2),
+            ..CalcData::default()
+        };
+        answer
+            .related_ids
+            .insert((OCCURRENCE, 1, ROW_OCCURRENCE), Arc::from([10, 20]));
+        calcs.accept_data(&needs, Ok(answer));
+        assert_eq!(
+            evaluator(&calcs, &schema)
+                .portal_records(&portal, 1)
+                .unwrap()
+                .len(),
+            2
+        );
     }
 
     /// A read the window no longer needs stops (#987): the token stays the

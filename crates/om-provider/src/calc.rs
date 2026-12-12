@@ -1848,7 +1848,9 @@ impl NativeProvider {
         self.overlay_held_new(&schema, needs, &mut data, today);
         self.overlay_unsettled_related(&schema, &mut data, today)?;
         match failure {
-            Some(error) if data.is_empty() => Err(error),
+            // A deferred need is answered as deferred, never failed with
+            // the batch: the answer then carries the tables' failures.
+            Some(error) if data.is_empty() && data.deferred.is_empty() => Err(error),
             _ => {
                 data.failures = failures;
                 Ok((data, pending))

@@ -547,11 +547,13 @@ pub trait CalcSource {
         None
     }
 
-    /// A relationship scan is about to read every record of `table`,
-    /// having no rows kept for it ([`CalcSource::scan_rows`]). A source
-    /// that must not wait for that now refuses (1224: the related set
-    /// waits) and counts the refusal among its [`CalcSource::pending`]
-    /// reads; by default the scan goes ahead.
+    /// A relationship read is about to read `table`'s records in bulk:
+    /// every record of a hop's target table, having no rows kept for it
+    /// ([`CalcSource::scan_rows`]), or a previous hop's records past the
+    /// first ([`may_read_hop_records`]). A source that must not wait for
+    /// that now refuses (1224: the related set waits) and counts the
+    /// refusal among its [`CalcSource::pending`] reads; by default the
+    /// read goes ahead.
     fn may_scan_table(&self, _table: u64) -> Result<(), CalcError> {
         Ok(())
     }
@@ -698,6 +700,26 @@ pub fn relationship_missing() -> CalcError {
     CalcError::from_code(103).expect("nonzero")
 }
 
+/// Past a path's first hop, a relationship read needs the match fields of
+/// the records the previous hop related, `records` of `table`. More than
+/// one of them not held yet is a bulk read of that table, of every record
+/// of it after `×`, so [`CalcSource::may_scan_table`] decides it as it
+/// decides a hop's scan (#1245). A first hop reads its one record.
+pub fn may_read_hop_records<S: CalcSource + ?Sized>(
+    source: &S,
+    table: u64,
+    records: impl IntoIterator<Item = u64>,
+) -> Result<(), CalcError> {
+    let missing = records
+        .into_iter()
+        .filter(|&record| !source.has_record(table, record))
+        .nth(1);
+    match missing {
+        Some(_) => source.may_scan_table(table),
+        None => Ok(()),
+    }
+}
+
 /// The related set by scanning: for each hop of the path, the records of
 /// the next table that some record so far matches through every
 /// predicate (file-metadata.md 4.3). A predicate holds when some
@@ -828,6 +850,7 @@ fn scan_hop<S: CalcSource + ?Sized>(
     };
     let from_globals = source.globals(from.id)?;
     let to_globals = source.globals(to.id)?;
+    may_read_hop_records(source, from.id, sources.iter().copied())?;
     source.prefetch_records(from.id, sources);
     let mut keys: Vec<Vec<Vec<Value>>> = Vec::with_capacity(sources.len());
     for &r in sources {
