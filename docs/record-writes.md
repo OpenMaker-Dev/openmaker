@@ -1800,10 +1800,13 @@ can hold stale memberships for a record OpenMaker Server changes
 ([#448](https://github.com/OpenMaker-Dev/openmaker/issues/448)):
 - The first write that changes a field's value, after the server starts or
   the schema changes, compares each of the field's indexes with one built
-  from every stored record (`Store::index_agrees`).
+  from every stored record, first by the number of entries
+  (`engine::records::checked_index`), and keeps the
+  answer as the index's mark (docs/server-storage.md 5, "The
+  verified-index marks").
 - In an index that disagrees, every record the commit changes or deletes
   leaves the entries its new value does not give when the commit finishes
-  (`Store::sweep_index`). For example, an earlier build indexed `1.5`
+  (`engine::records::sweep_index`). For example, an earlier build indexed `1.5`
   as 1.5 in a German file. The current reader gives both `1.5` and `15,0`
   the key for 15. Editing the record from `1.5` to `15,0` moves its stored
   membership even though its computed keys are equal.
